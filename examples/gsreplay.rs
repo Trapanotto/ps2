@@ -8,7 +8,7 @@
 //! VRAM hash and, with `--every N`, the picture hash of every N-th frame (same FNV-1a as
 //! `bios --fbhash-every`).
 
-use ps2_core::gs::{self, Gs};
+use ps2_core::gs::Gs;
 use std::time::Instant;
 
 /// CPU time of the current thread in seconds (Windows; wall time elsewhere). Less sensitive to a
@@ -33,20 +33,7 @@ fn cpu_secs() -> f64 {
     T0.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-fn fnv(seed: u64, bytes: &[u8]) -> u64 {
-    let mut x = seed;
-    for b in bytes {
-        x ^= *b as u64;
-        x = x.wrapping_mul(0x100_0000_01b3);
-    }
-    x
-}
-
-fn fb_hash(w: u32, h: u32, fb: &[u8]) -> u64 {
-    let x = fnv(0xcbf2_9ce4_8422_2325, &w.to_le_bytes());
-    let x = fnv(x, &h.to_le_bytes());
-    fnv(x, fb)
-}
+use ps2_core::gs::replay::{fb_hash, fnv, replay_frame, FNV0};
 
 struct Opts {
     every: u32,
@@ -69,54 +56,33 @@ struct Seg {
 /// Replay from `pos` until `max_frames` more frames were displayed (or the end).
 fn replay(mut gs: Gs, dump: &[u8], mut pos: usize, first_frame: u32, max_frames: u32, opt: &Opts) -> Seg {
     let mut out = Vec::new();
-    let mut all = 0xcbf2_9ce4_8422_2325u64;
+    let mut all = FNV0;
     let mut frames = 0u32;
     let mut marks = Vec::new();
     let t = Instant::now();
     let c0 = cpu_secs();
-    while pos < dump.len() && frames < max_frames {
-        let tag = dump[pos];
-        pos += 1;
-        match tag {
-            gs::REC_GIF => {
-                let path = dump[pos] as usize;
-                let len = u32::from_le_bytes(dump[pos + 1..pos + 5].try_into().unwrap()) as usize;
-                pos += 5;
-                gs.gif_transfer_path(path, &dump[pos..pos + len]);
-                pos += len;
-            }
-            gs::REC_PRIV => {
-                let addr = u32::from_le_bytes(dump[pos..pos + 4].try_into().unwrap());
-                let val = u64::from_le_bytes(dump[pos + 4..pos + 12].try_into().unwrap());
-                pos += 12;
-                gs.write_priv(addr, val);
-            }
-            gs::REC_FRAME => {
-                let (w, h) = gs.render_display(&mut out);
-                frames += 1;
-                let n = first_frame + frames;
-                let fh = fb_hash(w, h, &out);
-                all = fnv(all, &fh.to_le_bytes());
-                if opt.every > 0 && n % opt.every == 0 {
-                    marks.push((n, fh));
-                }
-                if let Some((f, p)) = &opt.ppm {
-                    if *f == n {
-                        write_ppm(p, w, h, &out);
-                    }
-                }
-                gs.prof.trace = opt.trace == Some(n + 1);
-                if gs.prof.trace {
-                    println!("=== trace frame {}", n + 1);
-                }
-            }
-            _ => panic!("bad tag {tag} at {}", pos - 1),
+    while frames < max_frames {
+        let Some((w, h)) = replay_frame(&mut gs, dump, &mut pos, &mut out) else { break };
+        frames += 1;
+        let n = first_frame + frames;
+        let fh = fb_hash(w, h, &out);
+        all = fnv(all, &fh.to_le_bytes());
+        if opt.every > 0 && n % opt.every == 0 {
+            marks.push((n, fh));
         }
-    }
-    let wall = t.elapsed().as_secs_f64();
+        if let Some((f, p)) = &opt.ppm {
+            if *f == n {
+                write_ppm(p, w, h, &out);
+            }
+        }
+        gs.prof.trace = opt.trace == Some(n + 1);
+        if gs.prof.trace {
+            println!("=== trace frame {}", n + 1);
+        }
+    }    let wall = t.elapsed().as_secs_f64();
     let secs = cpu_secs() - c0;
     let vb: Vec<u8> = gs.vram_words().iter().flat_map(|w| w.to_le_bytes()).collect();
-    let vram = fnv(0xcbf2_9ce4_8422_2325, &vb);
+    let vram = fnv(FNV0, &vb);
     Seg { secs, wall, all, vram, frames, marks, gs, pos }
 }
 
@@ -203,6 +169,8 @@ fn main() {
             );
         }
         println!("    texture cache: {} hits, {} decodes", p.tex_cache.0, p.tex_cache.1);
+        let pc = |i: usize| PATHS[i].load(std::sync::atomic::Ordering::Relaxed);
+        println!("    sprites span/per-pixel {}/{}, triangles span/per-pixel {}/{}", pc(0), pc(1), pc(2), pc(3));
         for (i, name) in ["triangle", "sprite"].iter().enumerate() {
             let mut v: Vec<(usize, (u64, u64, u64))> =
                 p.feat[i].iter().copied().enumerate().filter(|e| e.1 .0 > 0).collect();

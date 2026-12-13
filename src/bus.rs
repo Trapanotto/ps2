@@ -51,6 +51,10 @@ pub struct Bus {
     pub io_unknown: HashMap<u32, (u32, u32, u32)>,
     /// Pages of EE RAM holding decoded EE code (block cache invalidation).
     pub code: crate::ee::block::CodePages,
+    /// Bumped by every EE I/O register write and every scheduler event: anything that may
+    /// change state the IOP can observe. The IOP's lazy idle mode is valid only while this
+    /// is unchanged (see `IopCpu::run`).
+    pub iop_epoch: u64,
 }
 
 #[inline]
@@ -74,6 +78,28 @@ impl Default for Bus {
 }
 
 impl Bus {
+    /// Side-effect-free read of a word of EE RAM/ROM for diagnostics (0 elsewhere).
+    pub fn peek32(&self, addr: u32) -> u32 {
+        let p = phys(addr) as usize;
+        let b = if p < RAM_SIZE { &self.ram[..] } else if p >= BIOS_BASE as usize { &self.bios[..] } else { return 0 };
+        let i = if p < RAM_SIZE { p } else { p - BIOS_BASE as usize };
+        b.get(i..i + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// Side-effect-free read of a word of IOP RAM/ROM for diagnostics (0 elsewhere).
+    pub fn iop_peek32(&self, addr: u32) -> u32 {
+        let p = (addr & 0x1FFF_FFFF) as usize;
+        if p < 0x80_0000 {
+            let i = p & (self.iop.ram.len() - 1);
+            return u32::from_le_bytes([self.iop.ram[i], self.iop.ram[i + 1], self.iop.ram[i + 2], self.iop.ram[i + 3]]);
+        }
+        if p >= BIOS_BASE as usize {
+            let i = p - BIOS_BASE as usize;
+            return self.bios.get(i..i + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+        }
+        0
+    }
+
     pub fn new() -> Self {
         Self {
             ram: vec![0; RAM_SIZE],
@@ -99,6 +125,7 @@ impl Bus {
             rdram_sdevid: 0,
             io_unknown: HashMap::new(),
             code: crate::ee::block::CodePages::new(),
+            iop_epoch: 0,
         }
     }
 
@@ -343,6 +370,7 @@ impl Bus {
     }
 
     fn io_write32(&mut self, p: u32, val: u32) {
+        self.iop_epoch = self.iop_epoch.wrapping_add(1);
         match p {
             0x1000_0000..=0x1000_1FFF => self.timers.write(p, val, &mut self.sched),
             0x1000_3000..=0x1000_37FF => self.gif.write(p, val),

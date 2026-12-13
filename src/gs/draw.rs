@@ -6,6 +6,7 @@
 
 use super::pixel::*;
 use super::prof::*;
+use super::span::{sprite_span, tri_span};
 use super::texcache::{block_span, texel_bounds};
 use super::vram::*;
 use super::Gs;
@@ -34,6 +35,7 @@ fn ceil_div(a: i64, b: i64) -> i64 {
 }
 /// `v.floor() as i32` without the libm call (x86-64 baseline has no SSE4.1 `roundsd`).
 /// Bit-identical for every input, including NaN (0) and out-of-range values (saturated).
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(super) fn ffloor(v: f64) -> i32 {
     let i = v as i32;
@@ -44,8 +46,15 @@ pub(super) fn ffloor(v: f64) -> i32 {
     }
 }
 
+/// WASM has a native `f64.floor`.
+#[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn cl8(v: f64) -> i32 {
+pub(super) fn ffloor(v: f64) -> i32 {
+    v.floor() as i32
+}
+
+#[inline(always)]
+pub(super) fn cl8(v: f64) -> i32 {
     (v as i32).clamp(0, 255)
 }
 #[inline(always)]
@@ -612,21 +621,21 @@ impl Gs {
 
 /// Sprite parameters for `sprite_fast` (computed exactly as in `draw_sprite`).
 pub(super) struct SpriteSpan {
-    px0: i32,
-    px1: i32,
-    py0: i32,
-    py1: i32,
-    y0: i64,
-    v0: f64,
-    dvdy: f64,
-    us: f64,
-    du: f64,
-    col: [i32; 4],
-    z: u32,
+    pub(super) px0: i32,
+    pub(super) px1: i32,
+    pub(super) py0: i32,
+    pub(super) py1: i32,
+    pub(super) y0: i64,
+    pub(super) v0: f64,
+    pub(super) dvdy: f64,
+    pub(super) us: f64,
+    pub(super) du: f64,
+    pub(super) col: [i32; 4],
+    pub(super) z: u32,
     /// The u sequence `us + k * du` is exactly representable in 16.16 fixed point (see
     /// `exact_fixed`): step `ufix` = (start, step) instead of f64 + floor.
-    fixed: bool,
-    ufix: (i64, i64),
+    pub(super) fixed: bool,
+    pub(super) ufix: (i64, i64),
 }
 
 /// If `start + k * step` (k < n) is exactly a 16.16 fixed-point value with magnitude < 2^30
@@ -648,93 +657,21 @@ fn exact_fixed(start: f64, step: f64, n: i64) -> Option<(i64, i64)> {
     Some((a, b))
 }
 
-/// The sprite's texture lies in memory the sprite does not write (so texels decoded ahead of
-/// drawing are still current when used).
-fn texture_disjoint(c: &DrawCtx, s: &SpriteSpan, zuse: bool) -> bool {
+/// The texture (all texels `wrap` can produce) lies in memory a primitive inside x <= `x1`,
+/// `y0..=y1` does not write.
+pub(super) fn texture_disjoint_rect(c: &DrawCtx, x1: u32, y0: u32, y1: u32, zuse: bool) -> bool {
     let t = &c.tex;
     let (xmax, ymax) = texel_bounds(t);
     let Some(tex) = block_span(t.swz, t.tbp, t.tbw, xmax, 0, ymax) else { return false };
     let overlaps = |r: Option<(u32, u32)>| r.map_or(true, |(a, b)| a < tex.1 && tex.0 < b);
-    if overlaps(block_span(c.fb_swz, c.fbp, c.fbw, s.px1 as u32, s.py0 as u32, s.py1 as u32)) {
+    if overlaps(block_span(c.fb_swz, c.fbp, c.fbw, x1, y0, y1)) {
         return false;
     }
-    !(zuse && overlaps(block_span(c.z_swz, c.zbp, c.fbw, s.px1 as u32, s.py0 as u32, s.py1 as u32)))
-}
-
-/// Textured sprite whose rows sample fewer texels than they have pixels (magnification): the
-/// texel rows a span needs are decoded once into linear buffers (shared between consecutive
-/// pixel rows that use the same texel rows), then filtered from there. Same wrap, texel decode
-/// and filter arithmetic as `sample_row`, so the result is identical.
-fn sprite_cached<const F: u32>(c: &DrawCtx, pal: &[u32; 256], vram: &mut Vram, s: &SpriteSpan, ui: &[i32], kmin: i32, nk: usize) {
-    let lin = F & F_LIN != 0;
-    let t = &c.tex;
-    let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
-    let mut ys = [i32::MIN; 2];
-    let mut bufs = [vec![0u32; nk], vec![0u32; nk]];
-    for py in s.py0..=s.py1 {
-        if !c.row_ok(py) {
-            continue;
-        }
-        let vv = ffloor(s.v0 + s.dvdy * (py as i64 * 16 - s.y0) as f64);
-        let (ty0, ty1, fv) = if lin {
-            let v = vv - 8;
-            (
-                wrap(v >> 4, t.wmt, t.h, t.minv, t.maxv),
-                wrap((v >> 4) + 1, t.wmt, t.h, t.minv, t.maxv),
-                (v & 15) as u32,
-            )
-        } else {
-            let y = wrap(vv >> 4, t.wmt, t.h, t.minv, t.maxv);
-            (y, y, 0)
-        };
-        // Make sure the needed texel rows are decoded (slot of ty0 first, then ty1).
-        let mut slot = [0usize; 2];
-        for (j, &y) in [ty0, ty1].iter().enumerate() {
-            if j == 1 && fv == 0 {
-                slot[1] = slot[0];
-                break;
-            }
-            if let Some(k) = ys.iter().position(|&v| v == y) {
-                slot[j] = k;
-                continue;
-            }
-            // Evict a slot that does not hold the other needed row.
-            let k = if j == 1 { 1 - slot[0] } else if ys[0] == ty1 && fv != 0 { 1 } else { 0 };
-            let r = t.swz.row(t.tbp, t.tbw, y as u32);
-            for (i, b) in bufs[k].iter_mut().enumerate() {
-                let x = wrap(kmin + i as i32, t.wms, t.w, t.minu, t.maxu) as u32;
-                *b = if F & F_T32 != 0 {
-                    row_texel::<true>(t, pal, vram, &r, x)
-                } else {
-                    row_texel::<false>(t, pal, vram, &r, x)
-                };
-            }
-            ys[k] = y;
-            slot[j] = k;
-        }
-        let (b0, b1) = (&bufs[slot[0]], &bufs[slot[1]]);
-        let fr = c.fb_swz.row(c.fbp, c.fbw, py as u32);
-        let zr = c.z_swz.row(c.zbp, c.fbw, py as u32);
-        for (i, px) in (s.px0..=s.px1).enumerate() {
-            let fa = fr.at32(px as u32);
-            let za = if zuse { zr.at32(px as u32) } else { 0 };
-            if F & F_ZTEST != 0 && !ztest_fast(c, vram, za, s.z) {
-                continue;
-            }
-            let texel = if lin {
-                let u = ui[i] - 8;
-                let k = ((u >> 4) - kmin) as usize;
-                bilinear((u & 15) as u32, fv, |dx, dy| (if dy { b1 } else { b0 })[k + dx as usize])
-            } else {
-                b0[((ui[i] >> 4) - kmin) as usize]
-            };
-            plot_fast::<F>(c, vram, fa, za, s.z, s.col, texel);
-        }
-    }
+    !(zuse && overlaps(block_span(c.z_swz, c.zbp, c.fbw, x1, y0, y1)))
 }
 
 /// Integer u (1/16 texel) of every pixel of a sprite row (the same for all rows).
-fn sprite_us(s: &SpriteSpan, n: usize) -> Vec<i32> {
+pub(super) fn sprite_us(s: &SpriteSpan, n: usize) -> Vec<i32> {
     let mut ui = Vec::with_capacity(n);
     let (mut u, mut ufix) = (s.us, s.ufix.0);
     for _ in 0..n {
@@ -745,107 +682,15 @@ fn sprite_us(s: &SpriteSpan, n: usize) -> Vec<i32> {
     ui
 }
 
-/// C32 / C24 texel at word address `a`.
-#[inline(always)]
-fn texel32(t: &TexCtx, vram: &Vram, a: u32) -> u32 {
-    let c = vram[a as usize & (VRAM_WORDS - 1)];
-    if t.kind == TexKind::C24 {
-        let c = c & 0xFF_FFFF;
-        let al = if t.aem && c == 0 { 0 } else { t.ta0 };
-        c | (al << 24)
-    } else {
-        c
-    }
-}
-
-/// Sprite with separable 32-bit frame / Z / texture layouts (`SepAddr`): every per-column part
-/// of the frame, Z and texel addresses (and the texel x coordinates and filter fractions) is
-/// computed once per sprite, every per-row part once per row. Texels are still read from VRAM
-/// at the pixel, so the result equals `sample_row` + `plot_fast` exactly.
-fn sprite_sep<const F: u32>(c: &DrawCtx, vram: &mut Vram, s: &SpriteSpan) {
-    let tme = F & F_TME != 0;
-    let lin = F & F_LIN != 0;
-    let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
-    let n = (s.px1 - s.px0 + 1) as usize;
-    let fbs = c.fb_swz.sep().unwrap();
-    let xf: Vec<u32> = (s.px0..=s.px1).map(|x| fbs.x_part(x as u32)).collect();
-    let zs = c.z_swz.sep();
-    let xz: Vec<u32> = if zuse { (s.px0..=s.px1).map(|x| zs.unwrap().x_part(x as u32)).collect() } else { Vec::new() };
-    let t = &c.tex;
-    let ts = if tme { t.swz.sep() } else { None };
-    let (mut xt0, mut xt1, mut fus) = (Vec::new(), Vec::new(), Vec::new());
-    if let Some(ts) = ts {
-        for u in sprite_us(s, n) {
-            let u = if lin { u - 8 } else { u };
-            let k = u >> 4;
-            xt0.push(ts.x_part(wrap(k, t.wms, t.w, t.minu, t.maxu) as u32));
-            if lin {
-                xt1.push(ts.x_part(wrap(k + 1, t.wms, t.w, t.minu, t.maxu) as u32));
-                fus.push((u & 15) as u8);
-            }
-        }
-    }
-    // MODULATE with a vertex colour of 1.0 (0x80) is DECAL: (t * 128) >> 7 == t.
-
-    let m = VRAM_WORDS as u32 - 1;
-    for py in s.py0..=s.py1 {
-        if !c.row_ok(py) {
-            continue;
-        }
-        let bf = fbs.y_part(c.fbp, c.fbw, py as u32);
-        let bz = if zuse { zs.unwrap().y_part(c.zbp, c.fbw, py as u32) } else { 0 };
-        let (mut bt0, mut bt1, mut fv) = (0, 0, 0);
-        if let Some(ts) = ts {
-            let vv = ffloor(s.v0 + s.dvdy * (py as i64 * 16 - s.y0) as f64);
-            let v = if lin { vv - 8 } else { vv };
-            bt0 = ts.y_part(t.tbp, t.tbw, wrap(v >> 4, t.wmt, t.h, t.minv, t.maxv) as u32);
-            if lin {
-                bt1 = ts.y_part(t.tbp, t.tbw, wrap((v >> 4) + 1, t.wmt, t.h, t.minv, t.maxv) as u32);
-                fv = (v & 15) as u32;
-            }
-        }
-        for i in 0..n {
-            let fa = bf.wrapping_add(xf[i]) & m;
-            let za = if zuse { bz.wrapping_add(xz[i]) & m } else { 0 };
-            if F & F_ZTEST != 0 && !ztest_fast(c, vram, za, s.z) {
-                continue;
-            }
-            let tx = if !tme {
-                0
-            } else if lin {
-                let (x0, x1) = (xt0[i], xt1[i]);
-                bilinear(fus[i] as u32, fv, |dx, dy| {
-                    texel32(t, vram, (if dy { bt1 } else { bt0 }).wrapping_add(if dx { x1 } else { x0 }))
-                })
-            } else {
-                texel32(t, vram, bt0.wrapping_add(xt0[i]))
-            };
-            plot_fast::<F>(c, vram, fa, za, s.z, s.col, tx);
-        }
-    }
-}
-
 fn sprite_fast<const F: u32>(c: &DrawCtx, pal: &[u32; 256], vram: &mut [u32], s: &SpriteSpan) {
     let vram: &mut Vram = vram.try_into().unwrap();
     let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
     let n = (s.px1 - s.px0 + 1) as usize;
-    let sep_ok = c.fb_swz.sep().is_some()
-        && (!zuse || c.z_swz.sep().is_some())
-        && (F & F_TME == 0 || (F & F_T32 != 0 && c.tex.swz.sep().is_some()));
-    if sep_ok && n >= 8 {
-        sprite_sep::<F>(c, vram, s);
+    if n >= 8 && sprite_span(c, pal, vram, s, F) {
+        count_path(0);
         return;
     }
-    if F & F_TME != 0 && n >= 16 && s.py1 > s.py0 {
-        let ui = sprite_us(s, n);
-        let (lo, hi) = ui.iter().fold((i32::MAX, i32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
-        let (kmin, kmax) = if F & F_LIN != 0 { (((lo - 8) >> 4), ((hi - 8) >> 4) + 1) } else { (lo >> 4, hi >> 4) };
-        let nk = (kmax as i64 - kmin as i64 + 1) as usize;
-        if nk <= n && texture_disjoint(c, s, zuse) {
-            sprite_cached::<F>(c, pal, vram, s, &ui, kmin, nk);
-            return;
-        }
-    }
+    count_path(1);
     for py in s.py0..=s.py1 {
         if !c.row_ok(py) {
             continue;
@@ -897,24 +742,24 @@ fn sprite_fast<const F: u32>(c: &DrawCtx, pal: &[u32; 256], vram: &mut [u32], s:
 
 /// Triangle setup for `tri_fast` (computed exactly as in `draw_triangle`).
 pub(super) struct TriSetup {
-    at0: Attrs,
-    gx: Attrs,
-    gy: Attrs,
-    sx: Attrs,
-    z0: f64,
-    zgx: f64,
-    zgy: f64,
-    zsx: f64,
-    x0: f64,
-    y0: f64,
-    ys: i64,
-    ye: i64,
-    edges: [(i64, i64, i64, i64, i64); 3],
+    pub(super) at0: Attrs,
+    pub(super) gx: Attrs,
+    pub(super) gy: Attrs,
+    pub(super) sx: Attrs,
+    pub(super) z0: f64,
+    pub(super) zgx: f64,
+    pub(super) zgy: f64,
+    pub(super) zsx: f64,
+    pub(super) x0: f64,
+    pub(super) y0: f64,
+    pub(super) ys: i64,
+    pub(super) ye: i64,
+    pub(super) edges: [(i64, i64, i64, i64, i64); 3],
 }
 
 /// Covered pixel range [lo, hi] of row `py` (empty if lo > hi).
 #[inline(always)]
-fn tri_row_bounds(c: &DrawCtx, edges: &[(i64, i64, i64, i64, i64); 3], py: i64) -> (i64, i64) {
+pub(super) fn tri_row_bounds(c: &DrawCtx, edges: &[(i64, i64, i64, i64, i64); 3], py: i64) -> (i64, i64) {
     let py16 = py * 16;
     let mut lo = c.sc[0] as i64;
     let mut hi = c.sc[2] as i64;
@@ -941,6 +786,11 @@ fn tri_row_bounds(c: &DrawCtx, edges: &[(i64, i64, i64, i64, i64); 3], py: i64) 
 fn tri_fast<const F: u32>(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut [u32], s: &TriSetup) -> u64 {
     let vram: &mut Vram = vram.try_into().unwrap();
     let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
+    if let Some(n) = tri_span(c, pal, lin, vram, s, F) {
+        count_path(2);
+        return n;
+    }
+    count_path(3);
     let tme = F & F_TME != 0;
     let mut n = 0u64;
     for py in s.ys..=s.ye {

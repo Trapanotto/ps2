@@ -28,6 +28,30 @@ fn circuit_pixel(vram: &[u32], dispfb: u64, x: u32, y: u32) -> u32 {
     }
 }
 
+/// `circuit_pixel` for x = 0..row.len() of line `y`.
+fn circuit_row(vram: &[u32], dispfb: u64, y: u32, row: &mut [u32]) {
+    let fbp = ((dispfb & 0x1FF) as u32) << 5;
+    let fbw = ((dispfb >> 9) & 0x3F) as u32;
+    let psm = ((dispfb >> 15) & 0x1F) as u32;
+    let dbx = ((dispfb >> 32) & 0x7FF) as u32;
+    let dby = ((dispfb >> 43) & 0x7FF) as u32;
+    if psm == PSMCT32 || psm == PSMCT24 {
+        if let Some(sep) = swizzle(PSMCT32).sep() {
+            let base = sep.y_part(fbp, fbw, dby + y);
+            let m = sep.mask();
+            let or = if psm == PSMCT24 { 0x80 << 24 } else { 0 };
+            let and = if psm == PSMCT24 { 0xFF_FFFF } else { !0 };
+            for (x, p) in row.iter_mut().enumerate() {
+                *p = (vram[(base.wrapping_add(sep.x_part(dbx + x as u32)) & m) as usize] & and) | or;
+            }
+            return;
+        }
+    }
+    for (x, p) in row.iter_mut().enumerate() {
+        *p = circuit_pixel(vram, dispfb, x as u32, y);
+    }
+}
+
 impl Gs {
     pub(super) fn compose_display(&mut self, out: &mut Vec<u8>) -> (u32, u32) {
         let pmode = self.preg[0];
@@ -67,15 +91,20 @@ impl Gs {
 
         out.clear();
         out.resize((w * h * 4) as usize, 0);
-        let mut i = 0usize;
+        let mut row1 = vec![0u32; w as usize];
+        let mut row2 = vec![bg; w as usize];
+        let use2 = en2 && !slbg;
         for y in 0..h {
             let sy = src_line(y);
-            for x in 0..w {
-                let back = if en2 && !slbg { circuit_pixel(vram, dispfb2, x, sy) } else { bg };
-                let c = if en1 {
-                    let c1 = circuit_pixel(vram, dispfb1, x, sy);
+            if use2 {
+                circuit_row(vram, dispfb2, sy, &mut row2);
+            }
+            let o = &mut out[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+            if en1 {
+                circuit_row(vram, dispfb1, sy, &mut row1);
+                for ((px, &c1), &back) in o.chunks_exact_mut(4).zip(&row1).zip(&row2) {
                     let a = if mmod { alp } else { ((c1 >> 24) * 2).min(255) };
-                    if a == 255 {
+                    let c = if a == 255 {
                         c1
                     } else {
                         let mut o = 0u32;
@@ -85,18 +114,15 @@ impl Gs {
                             o |= ((s * a + d * (255 - a)) / 255) << sh;
                         }
                         o
-                    }
-                } else {
-                    back
-                };
-                out[i] = c as u8;
-                out[i + 1] = (c >> 8) as u8;
-                out[i + 2] = (c >> 16) as u8;
-                out[i + 3] = 255;
-                i += 4;
+                    };
+                    px.copy_from_slice(&(c | 0xFF00_0000).to_le_bytes());
+                }
+            } else {
+                for (px, &back) in o.chunks_exact_mut(4).zip(&row2) {
+                    px.copy_from_slice(&(back | 0xFF00_0000).to_le_bytes());
+                }
             }
-        }
-        (w, h)
+        }        (w, h)
     }
 }
 

@@ -107,3 +107,12 @@ impl Prof {
         *self = Prof { enabled: e, ..Default::default() };
     }
 }
+
+/// Diagnostics: primitives drawn by the span pipeline / the per-pixel fast path
+/// ([sprite span, sprite per-pixel, triangle span, triangle per-pixel]).
+pub static PATHS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[inline(always)]
+pub fn count_path(i: usize) {
+    PATHS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}

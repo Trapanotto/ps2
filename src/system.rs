@@ -91,6 +91,70 @@ pub enum EeMode {
     Block,
 }
 
+/// Optional run-loop profile (native builds only; on wasm32 only the counters work).
+#[derive(Default, Clone, Debug)]
+pub struct SysProf {
+    pub enabled: bool,
+    /// Wall-clock ns spent in `Ee::run`/`step` (includes device work triggered by EE stores,
+    /// e.g. VIF1/GIF DMA), in `IopCpu::run`, and in event handlers.
+    pub ns_ee: u64,
+    pub ns_iop: u64,
+    pub ns_ev: u64,
+    /// EE run calls, IOP catch-up calls, events by kind (`Event` discriminant order).
+    pub ee_calls: u64,
+    pub iop_calls: u64,
+    pub events: [u64; 11],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Stamp = Option<std::time::Instant>;
+#[cfg(target_arch = "wasm32")]
+type Stamp = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn stamp(on: bool) -> Stamp {
+    if on { Some(std::time::Instant::now()) } else { None }
+}
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn stamp(_on: bool) -> Stamp {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn lap(t: Stamp, acc: &mut u64) {
+    if let Some(t) = t {
+        *acc += t.elapsed().as_nanos() as u64;
+    }
+}
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn lap(_t: Stamp, _acc: &mut u64) {}
+
+/// Run-loop phase published for an external sampling profiler when `SysProf::enabled`.
+pub static PROF_PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub const PH_OTHER: u32 = 0;
+pub const PH_EE: u32 = 1;
+pub const PH_IOP: u32 = 2;
+pub const PH_EV: u32 = 3;
+pub const PH_DISPLAY: u32 = 4;
+
+fn event_index(ev: Event) -> usize {
+    match ev {
+        Event::HBlank => 0,
+        Event::Timer(_) => 1,
+        Event::Dmac(_) => 2,
+        Event::Hle(_) => 3,
+        Event::IopTimer(_) => 4,
+        Event::IopDma(_) => 5,
+        Event::Sif(_) => 6,
+        Event::Cdvd(_) => 7,
+        Event::Spu2(_) => 8,
+        Event::Sio2(_) => 9,
+        Event::Vif(_) => 10,
+    }
+}
+
 pub struct System {
     pub ee: Ee,
     pub iop: IopCpu,
@@ -107,6 +171,7 @@ pub struct System {
     pub fb_width: u32,
     pub fb_height: u32,
     frame_done: bool,
+    pub prof: SysProf,
 }
 
 impl Default for System {
@@ -132,6 +197,7 @@ impl System {
             fb_width: 0,
             fb_height: 0,
             frame_done: false,
+            prof: SysProf::default(),
         }
     }
 
@@ -157,6 +223,7 @@ impl System {
         let mode = self.ee_mode;
         let quantum = if mode == EeMode::Block { IOP_QUANTUM } else { EE_CYCLES_PER_IOP_CYCLE as i64 };
         let iop = self.iop_enabled;
+        self.iop.lazy_idle = mode == EeMode::Block;
         loop {
             let now = self.bus.sched.now();
             let next = self.bus.sched.next_timestamp();
@@ -177,18 +244,31 @@ impl System {
                 self.bus.sched.set_now(t);
                 break;
             }
+            let t = stamp(self.prof.enabled);
+            self.phase(PH_EE);
+            let mut iop_parked = false;
             let cycles = match mode {
                 EeMode::Step => self.ee.step(&mut self.bus),
                 EeMode::BlockExact => self.ee.run(&mut self.bus, now + 1, 0, 0),
                 EeMode::Block if iop => {
-                    let budget = (IOP_QUANTUM - self.iop_debt).max(1) as u64;
+                    // IOP parked in a verified idle loop: nothing it can observe changes
+                    // before the next event or EE I/O write, so the EE need not stop for it.
+                    iop_parked = self.iop.idle_period(&self.bus).is_some();
+                    let budget = if iop_parked { u64::MAX } else { (IOP_QUANTUM - self.iop_debt).max(1) as u64 };
                     self.ee.run(&mut self.bus, next, budget, budget)
                 }
                 EeMode::Block => self.ee.run(&mut self.bus, next, u64::MAX, u64::MAX),
             };
+            lap(t, &mut self.prof.ns_ee);
+            self.phase(PH_OTHER);
+            self.prof.ee_calls += 1;
             self.bus.sched.advance(cycles as u64);
             if self.iop_enabled {
                 self.iop_debt += cycles as i64;
+                if iop_parked && self.iop_debt > 0 {
+                    let n = (self.iop_debt / EE_CYCLES_PER_IOP_CYCLE as i64) as u32;
+                    self.iop_debt -= self.iop.advance_idle(n) as i64 * EE_CYCLES_PER_IOP_CYCLE as i64;
+                }
                 if self.iop_debt >= quantum || self.ee.iop_sync {
                     self.catch_up_iop();
                 }
@@ -200,16 +280,34 @@ impl System {
             self.catch_up_iop();
         }
         while let Some((ts, ev)) = self.bus.sched.pop_due() {
+            let t = stamp(self.prof.enabled);
+            self.prof.events[event_index(ev)] += 1;
+            self.bus.iop_epoch = self.bus.iop_epoch.wrapping_add(1);
+            self.phase(PH_EV);
             self.handle_event(ts, ev);
+            self.phase(PH_OTHER);
+            lap(t, &mut self.prof.ns_ev);
         }
     }
+    #[inline(always)]
+    fn phase(&self, p: u32) {
+        if self.prof.enabled {
+            PROF_PHASE.store(p, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
 
     /// Run the IOP for the whole EE-cycle debt (stops at the first IOP instruction boundary
     /// at or after it; the debt may become slightly negative).
     fn catch_up_iop(&mut self) {
         let n = self.iop_debt / EE_CYCLES_PER_IOP_CYCLE as i64;
         if n > 0 {
+            let t = stamp(self.prof.enabled);
+            self.phase(PH_IOP);
             let c = self.iop.run(&mut self.bus, n as u32);
+            self.phase(PH_OTHER);
+            lap(t, &mut self.prof.ns_iop);
+            self.prof.iop_calls += 1;
             self.iop_debt -= c as i64 * EE_CYCLES_PER_IOP_CYCLE as i64;
         }
     }
@@ -243,7 +341,9 @@ impl System {
         while !self.frame_done {
             self.run_slice();
         }
+        self.phase(PH_DISPLAY);
         let (w, h) = self.bus.gs.render_display(&mut self.fb);
+        self.phase(PH_OTHER);
         self.fb_width = w;
         self.fb_height = h;
     }

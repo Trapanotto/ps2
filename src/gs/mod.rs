@@ -17,6 +17,8 @@ mod pixel;
 pub mod prof;
 mod texcache;
 mod regs;
+pub mod replay;
+mod span;
 mod transfer;
 pub mod vram;
 #[cfg(test)]

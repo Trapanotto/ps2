@@ -35,11 +35,13 @@ fn main() {
         (0x47, 0x30000),                                       // TEST: ZTE, ALWAYS
         (0x42, 0x44),                                          // ALPHA
         (0x14, 0x61),                                          // TEX1: linear
-        (0x08, 0),                                             // CLAMP repeat
-        (0x06, 0x8000 | (10 << 14) | (1 << 20) | (10 << 26) | (9 << 30) | (1 << 34)), // CT24 1024x512 at 0x8000
+        (0x08, 5),                                             // CLAMP clamp
+        // CT24 1024x512 at block 0x2600 (disjoint from frame 0.. and Z 0x1400..)
+        (0x06, 0x2600 | (10 << 14) | (1 << 20) | (10 << 26) | (9 << 30) | (1 << 34)),
     ];
     let cases: Vec<(&str, u64, (f32, f32), (f32, f32))> = vec![
         ("flat sprite zwr", 6, (0.0, 0.0), (0.0, 0.0)),
+        ("flat sprite blend zwr", 6 | 0x40, (0.0, 0.0), (0.0, 0.0)),
         ("tex bilin sprite 1:1 zwr", 6 | 0x10 | 0x100, (0.5, 0.5), (640.5, 448.5)),
         ("tex bilin sprite 2:1 zwr", 6 | 0x10 | 0x100, (0.5, 0.5), (320.5, 224.5)),
         ("tex bilin sprite blend 1:1 zwr", 6 | 0x10 | 0x40 | 0x100, (0.5, 0.5), (640.5, 448.5)),
@@ -94,4 +96,42 @@ fn main() {
         best = best.min(t.elapsed().as_secs_f64());
     }
     println!("{:<34} {:>7.2} ns/px", "tex bilin persp tri blend ztest", best * 1e9 / (640.0 * 448.0));
+
+    // BIOS intro-like: strips of 2D quads (~55x29 px) with STQ (constant Q), a 64x64 CT16
+    // texture (decoded-texture cache), Gouraud with constant colour, additive FIX blend, Z test
+    // GEQUAL without Z write.
+    let mut gs = Gs::new();
+    gs.generic_only = generic;
+    gs.gif_transfer(&ad(&base));
+    gs.gif_transfer(&ad(&[
+        (0x4E, 0xa0 | (1 << 32)),
+        (0x47, 0x50000),
+        (0x42, 0x68 | (0x14 << 32)),
+        (0x08, 0),
+        (0x06, 0x3000 | (1 << 14) | (2 << 20) | (6 << 26) | (6 << 30) | (1 << 34)),
+    ]));
+    let mut regs = vec![(0x00, 4 | 0x08 | 0x10 | 0x40)];
+    let q = 0.0089f32;
+    for row in 0..14 {
+        for col in 0..12 {
+            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let x = (col as f32 + dx) * 54.6;
+                let y = (row as f32 + dy) * 28.7;
+                regs.push((0x02, st((col as f32 + dx) * 0.0044, (row as f32 + dy) * 0.0044)));
+                regs.push((0x01, 0x8000_0000 | ((q.to_bits() as u64) << 32)));
+                regs.push((if dx == 0.0 && dy == 0.0 { 0x05 } else { 0x05 }, xyz(x, y, 100)));
+            }
+            // restart the strip for the next quad
+            regs.push((0x00, 4 | 0x08 | 0x10 | 0x40));
+        }
+    }
+    let pk = ad(&regs);
+    let px = 640.0 * 448.0 * (12.0 * 54.6 / 640.0f64).min(1.0) * (14.0 * 28.7 / 448.0f64).min(1.0);
+    let mut best = f64::MAX;
+    for _ in 0..reps {
+        let t = Instant::now();
+        gs.gif_transfer(&pk);
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    println!("{:<34} {:>7.2} ns/px", "intro-like tri strips", best * 1e9 / px);
 }

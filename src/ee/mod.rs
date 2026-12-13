@@ -54,6 +54,9 @@ pub struct Ee {
     /// A load inside the current block read a device register that idle detection must
     /// not assume constant.
     pub(crate) io_impure: bool,
+    /// Set with a hard exit whose state is complete and that does not affect interrupts or
+    /// the schedule (not-taken likely branch): `run` may keep chaining.
+    pub(crate) blk_cont: bool,
     /// The EE accessed SIF registers: the run loop should catch the IOP up now.
     pub iop_sync: bool,
     /// Maximum instructions per predecoded block; 0 disables block execution (`run` then
@@ -66,6 +69,14 @@ pub struct Ee {
     /// Statistics: blocks executed / instructions run through blocks / idle skips / cycles
     /// skipped.
     pub stats: block::Stats,
+    /// Diagnostics: per block start pc, (executions, cycles, host TSC ticks incl. device work). `None` (default) disables it.
+    pub hot: Option<Box<std::collections::HashMap<u32, (u64, u64, u64)>>>,
+    /// Diagnostics: publish each block's pc in `block::PROF_PC`.
+    pub sample: bool,
+    /// Diagnostics: instructions (opcode word) that ended a block with a hard exit.
+    pub hard_hist: Option<Box<std::collections::HashMap<u32, u64>>>,
+    /// Diagnostics: I/O store addresses (each ends the block chain).
+    pub io_hist: Option<Box<std::collections::HashMap<u32, u64>>>,
 }
 
 impl Default for Ee {
@@ -96,11 +107,16 @@ impl Ee {
             blk_target: 0,
             count_base: 0,
             io_impure: false,
+            blk_cont: false,
             iop_sync: false,
             block_max: block::DEFAULT_BLOCK_MAX,
             idle_skip: true,
             blocks: block::BlockCache::default(),
             stats: block::Stats::default(),
+            hot: None,
+            sample: false,
+            hard_hist: None,
+            io_hist: None,
         };
         ee.reset();
         ee

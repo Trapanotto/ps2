@@ -129,9 +129,19 @@ pub struct IopCpu {
     pub delay_slot: bool,
     /// IOP cycles skipped by idle-loop detection in `run` (diagnostics).
     pub idle_cycles: u64,
+    /// Diagnostics: instructions executed by `run`, `run` calls.
+    pub insns: u64,
+    pub runs: u64,
+    /// Diagnostics: instructions executed per pc (`None` disables).
+    pub hot: Option<Box<std::collections::HashMap<u32, u64>>>,
     /// Set by anything that makes an instruction non-repeatable (store, I/O or scratchpad
     /// access, COP0 write, exception, TTY hook); used by idle-loop detection.
     taint: bool,
+    /// Block mode (set by `System`): remember a verified idle loop across `run` calls and
+    /// fast-forward it until an IOP-visible input changes (`Bus::iop_epoch`, interrupt line).
+    pub lazy_idle: bool,
+    /// Verified idle loop: (head pc, cycles per iteration, `Bus::iop_epoch` at verification).
+    idle: Option<(u32, u32, u64)>,
 }
 
 /// Register state captured at the start of a candidate idle loop.
@@ -163,7 +173,7 @@ impl IopCpu {
         let mut cop0 = [0u32; 32];
         cop0[12] = STATUS_BEV;
         cop0[15] = IOP_PRID;
-        Self { gpr: [0; 32], pc: 0xBFC0_0000, next_pc: 0xBFC0_0004, hi: 0, lo: 0, cop0, delay_slot: false, idle_cycles: 0, taint: false }
+        Self { gpr: [0; 32], pc: 0xBFC0_0000, next_pc: 0xBFC0_0004, hi: 0, lo: 0, cop0, delay_slot: false, idle_cycles: 0, insns: 0, runs: 0, hot: None, taint: false, lazy_idle: false, idle: None }
     }
 
     /// Execute one instruction (or take an interrupt/exception) and return the IOP cycles
@@ -195,10 +205,19 @@ impl IopCpu {
         };
         let mut have = false;
         let mut cool = 0u32;
+        self.runs += 1;
+        if self.idle_period(bus).is_some() {
+            return self.advance_idle(min_cycles);
+        }
+        self.idle = None;
         while done < min_cycles {
             let pc_before = self.pc;
             let was_delay = self.delay_slot;
             done += self.step_core(bus);
+            self.insns += 1;
+            if let Some(h) = &mut self.hot {
+                *h.entry(pc_before).or_insert(0) += 1;
+            }
             let pc = self.pc;
             if have {
                 if pc == snap.pc && !self.delay_slot {
@@ -212,6 +231,15 @@ impl IopCpu {
                         && self.gpr == snap.gpr
                     {
                         let c = done - snap.done;
+                        if self.lazy_idle && c > 0 && !bus.iop.intc.pending() {
+                            // Remember the loop; finish this call on an iteration boundary
+                            // (up to one iteration past `min_cycles`).
+                            self.idle = Some((snap.pc, c, bus.iop_epoch));
+                            if done < min_cycles {
+                                done += self.advance_idle(min_cycles - done);
+                            }
+                            return done;
+                        }
                         let k = (min_cycles - done) / c.max(1);
                         if k > 0 {
                             let skip = k * c;
@@ -247,6 +275,39 @@ impl IopCpu {
             }
         }
         done
+    }
+
+    /// Cycles per iteration of the remembered idle loop if the IOP is parked at its head
+    /// and nothing it can observe has changed since it was verified (lazy mode only).
+    #[inline]
+    pub fn idle_period(&self, bus: &Bus) -> Option<u32> {
+        match self.idle {
+            Some((pc, c, epoch))
+                if self.lazy_idle
+                    && pc == self.pc
+                    && !self.delay_slot
+                    && epoch == bus.iop_epoch
+                    && !bus.iop.intc.pending() =>
+            {
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    /// Fast-forward the remembered idle loop by whole iterations covering at least
+    /// `cycles` (the caller has checked `idle_period` at the time the span started).
+    /// Returns the IOP cycles consumed (0 when no loop is remembered).
+    #[inline]
+    pub fn advance_idle(&mut self, cycles: u32) -> u32 {
+        match self.idle {
+            Some((_, c, _)) => {
+                let d = cycles.div_ceil(c) * c;
+                self.idle_cycles += d as u64;
+                d
+            }
+            None => 0,
+        }
     }
 
     /// Register/pc dump for diagnostics.

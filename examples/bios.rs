@@ -137,6 +137,101 @@ fn print_gs(sys: &System) {
     );
 }
 
+
+/// `--sysprof`: run-loop breakdown (EE / IOP / events), hot EE blocks and IOP pcs.
+fn print_sys_prof(sys: &System, frames: u32, wall: f64, per_frame: &[(f64, f64)], share: f64) {
+    use ps2_core::gs::prof::*;
+    let p = &sys.prof;
+    if !p.enabled {
+        return;
+    }
+    let g = &sys.bus.gs.prof;
+    let gfx = if g.enabled { (g.ns[P_DMA_VIF1] + g.ns[P_DMA_GIF] + g.ns[P_DMA_OTHER] + g.ns[P_DISPLAY]) as f64 / 1e6 } else { 0.0 };
+    let f = frames.max(1) as f64;
+    let ms = |ns: u64| ns as f64 / 1e6 / f;
+    println!("--- system profile (ms/frame): wall {:.2} | gfx {:.2} | EE run {:.2} (minus in-EE gfx DMA ~{:.2}) | IOP {:.2} | events {:.2} | other {:.2}",
+        wall * 1e3 / f, gfx / f, ms(p.ns_ee), ms(p.ns_ee) - (g.ns[P_DMA_VIF1] + g.ns[P_DMA_GIF] + g.ns[P_DMA_OTHER]) as f64 / 1e6 / f,
+        ms(p.ns_iop), ms(p.ns_ev), wall * 1e3 / f - (p.ns_ee + p.ns_iop + p.ns_ev) as f64 / 1e6 / f - g.ns[P_DISPLAY] as f64 / 1e6 / f);
+    let gdma = (g.ns[P_DMA_VIF1] + g.ns[P_DMA_GIF] + g.ns[P_DMA_OTHER]) as f64 / 1e6 / f;
+    println!("    x{:.2} (contention-corrected ms/frame): wall {:.2} | gfx {:.2} | non-gfx {:.2} = EE-minus-gfx {:.2} + IOP {:.2} + events {:.2} + rest {:.2}",
+        share, wall * 1e3 / f * share, gfx / f * share, (wall * 1e3 - gfx) / f * share, (ms(p.ns_ee) - gdma) * share, ms(p.ns_iop) * share, ms(p.ns_ev) * share,
+        ((wall * 1e3 - gfx) / f - (ms(p.ns_ee) - gdma) - ms(p.ns_iop) - ms(p.ns_ev)) * share);
+    let s = &sys.ee.stats;
+    println!("    EE: runs/frame {:.0} blocks/frame {:.0} instrs/frame {:.0} generic {:.1}% stepped/frame {:.0} cycles/frame {:.0} idle-skipped {:.1}% decoded {} revalidated {} flushes {}",
+        s.runs as f64 / f, s.blocks as f64 / f, s.instrs as f64 / f, s.generic as f64 * 100.0 / s.instrs.max(1) as f64,
+        s.stepped as f64 / f, sys.bus.sched.now() as f64 / f, s.idle_cycles as f64 * 100.0 / sys.bus.sched.now().max(1) as f64,
+        s.decoded, s.revalidated, s.flushes);
+    let mut g: Vec<(usize, u64)> = s.generic_ops.iter().copied().enumerate().filter(|e| e.1 > 0).collect();
+    g.sort_by(|a, b| b.1.cmp(&a.1));
+    let g: Vec<String> = g.iter().take(10).map(|(o, n)| format!("{:02x}:{:.0}", o, *n as f64 / f)).collect();
+    println!("    EE generic by opcode (per frame): {} | chain exits/frame hard/soft/limit/budget {:?} code stores {:.0}", g.join(" "), s.exits.map(|x| (x as f64 / f) as u64), s.code_stores as f64 / f);
+    println!("    IOP: runs/frame {:.0} instrs/frame {:.0} idle-skipped cycles/frame {:.0} ns/instr {:.1}",
+        sys.iop.runs as f64 / f, sys.iop.insns as f64 / f, sys.iop.idle_cycles as f64 / f, p.ns_iop as f64 / sys.iop.insns.max(1) as f64);
+    const EV: [&str; 11] = ["hblank", "timer", "dmac", "hle", "ioptimer", "iopdma", "sif", "cdvd", "spu2", "sio2", "vif"];
+    let ev: Vec<String> = EV.iter().zip(p.events.iter()).filter(|e| *e.1 > 0).map(|(n, c)| format!("{n} {:.1}", *c as f64 / f)).collect();
+    println!("    events/frame: {} | EE calls/frame {:.0} IOP calls/frame {:.0}", ev.join(", "), p.ee_calls as f64 / f, p.iop_calls as f64 / f);
+    // Non-graphics ms per frame: worst 30-frame window.
+    let side: Vec<f64> = per_frame.iter().map(|&(w, g)| w - g).collect();
+    let mut worst = (0.0, 0);
+    for i in 0..side.len().saturating_sub(30) {
+        let a = side[i..i + 30].iter().sum::<f64>() / 30.0;
+        if a > worst.0 {
+            worst = (a, i);
+        }
+    }
+    println!("    non-gfx ms/frame: avg {:.2}, worst 30-frame window {:.2} at frame {}", side.iter().sum::<f64>() / side.len().max(1) as f64, worst.0, worst.1);
+    let w: Vec<String> = side.chunks(25).map(|c| format!("{:.1}", c.iter().sum::<f64>() / c.len() as f64)).collect();
+    println!("    non-gfx ms/frame per 25 frames: {}", w.join(" "));
+    if let Some(h) = &sys.ee.hot {
+        let mut v: Vec<(&u32, &(u64, u64, u64))> = h.iter().collect();
+        v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
+        let tot: u64 = h.values().map(|x| x.2).sum();
+        let ntop: usize = std::env::var("HOT_N").ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+        println!("    hot EE blocks by host time (pc, execs/frame, cycles/frame, host ms/frame, share of block time):");
+        for (pc, (n, c, t)) in v.iter().take(ntop) {
+            println!("      {:08x} {:>10.0} {:>10.0} {:>7.2} {:5.1}%", pc, *n as f64 / f, *c as f64 / f, *t as f64 / 3.7e6 / f, *t as f64 * 100.0 / tot.max(1) as f64);
+            let mut a = **pc;
+            for _ in 0..12 {
+                let op = sys.bus.peek32(a);
+                println!("          {:08x}: {}", a, disassemble(op, a));
+                a += 4;
+                if op >> 26 == 2 || op >> 26 == 3 || (op >> 26 == 0 && (op & 0x3E) == 8) {
+                    let op = sys.bus.peek32(a);
+                    println!("          {:08x}: {}", a, disassemble(op, a));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(h) = &sys.ee.hard_hist {
+        let mut v: Vec<(&u32, &u64)> = h.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        println!("    EE hard block exits by instruction (per frame):");
+        for (op, n) in v.iter().take(12) {
+            println!("      {:08x} {:>8.0}  {}", op, **n as f64 / f, disassemble(**op, 0));
+        }
+    }
+    if let Some(h) = &sys.ee.io_hist {
+        let mut v: Vec<(&u32, &u64)> = h.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        let v: Vec<String> = v.iter().take(16).map(|(a, n)| format!("{:08x}:{:.0}", a, **n as f64 / f)).collect();
+        println!("    EE I/O stores ending a chain (addr:per frame): {}", v.join(" "));
+    }
+    if let Some(h) = &sys.iop.hot {
+        let mut v: Vec<(&u32, &u64)> = h.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        println!("    hot IOP pcs (instrs/frame):");
+        for (pc, n) in v.iter().take(30) {
+            println!("      {:08x} {:>10.0}  {}", pc, **n as f64 / f, disassemble(sys.bus.iop_peek32(**pc), **pc));
+        }
+    }
+}
+
+fn gfx_ns(sys: &System) -> u64 {
+    use ps2_core::gs::prof::*;
+    let g = &sys.bus.gs.prof.ns;
+    g[P_DMA_VIF1] + g[P_DMA_GIF] + g[P_DMA_OTHER] + g[P_DISPLAY]
+}
 fn print_gs_prof(sys: &System) {
     use ps2_core::gs::prof::*;
     let p = &sys.bus.gs.prof;
@@ -183,6 +278,7 @@ fn main() {
     let mut quiet = false;
     let mut fbhash = false;
     let mut prof = false;
+    let mut sysprof = false;
     let mut gsdump: Option<String> = None;
     let mut fbhash_every: u32 = 0;
     let mut args = std::env::args().skip(1);
@@ -204,6 +300,7 @@ fn main() {
             "--quiet" => quiet = true,
             "--fbhash" => fbhash = true,
             "--prof" => prof = true,
+            "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
@@ -218,7 +315,17 @@ fn main() {
     }
     let mut sys = System::new();
     sys.boot_bios(&data);
-    sys.bus.gs.prof.enabled = prof;
+    sys.bus.gs.prof.enabled = prof || sysprof;
+    if sysprof {
+        sys.prof.enabled = true;
+        if std::env::args().any(|a| a == "--hot") {
+            sys.ee.hot = Some(Default::default());
+            sys.iop.hot = Some(Default::default());
+            sys.ee.hard_hist = Some(Default::default());
+            sys.ee.io_hist = Some(Default::default());
+        }
+    }
+    let mut per_frame: Vec<(f64, f64)> = Vec::new();
     if gsdump.is_some() {
         sys.bus.gs.rec = Some(Vec::new());
     }
@@ -228,10 +335,21 @@ fn main() {
         _ => ps2_core::system::EeMode::Block,
     };
     let mut last_pc = 0;
+    let sampler = std::env::args().any(|a| a == "--sample").then(|| {
+        sys.prof.enabled = true;
+        sys.ee.sample = true;
+        Sampler::start()
+    });
     let t0 = std::time::Instant::now();
+    let (c0, s0) = (cpu::cycles(), tsc());
     for f in 0..frames {
         sys.bus.pad_buttons = presses.iter().filter(|p| f >= p.0 && f < p.0 + 10).fold(0, |a, p| a | p.1);
+        let (tf, g0) = (std::time::Instant::now(), gfx_ns(&sys));
+        if f == std::env::var("SAMPLE_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0) {
+            SAMPLING.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         sys.run_frame();
+        per_frame.push((tf.elapsed().as_secs_f64() * 1e3, (gfx_ns(&sys) - g0) as f64 / 1e6));
         if sys.ee.halted {
             println!("EE halted in frame {f}");
             break;
@@ -255,12 +373,19 @@ fn main() {
         }
     }
     let wall = t0.elapsed().as_secs_f64();
+    let (c1, s1) = (cpu::cycles(), tsc());
+    let share = if s1 > s0 && c1 > c0 { ((c1 - c0) as f64 / (s1 - s0) as f64).min(1.0) } else { 1.0 };
+    println!("--- thread ran {:.0}% of the wall time (contention); scaled ms/frame below = wall x share", share * 100.0);
     println!("--- {frames} frames in {:.3} s ({:.2} ms/frame)", wall, wall * 1000.0 / frames.max(1) as f64);
-    println!("--- EE mode {:?}: {:?}", sys.ee_mode, sys.ee.stats);
+    println!("--- EE mode {:?}: blocks {} instrs {} idle_cycles {} runs {}", sys.ee_mode, sys.ee.stats.blocks, sys.ee.stats.instrs, sys.ee.stats.idle_cycles, sys.ee.stats.runs);
     if fbhash {
         println!("--- fbhash {:016x}", fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
     }
     print_gs_prof(&sys);
+    print_sys_prof(&sys, frames, wall, &per_frame, share);
+    if let Some(s) = sampler {
+        print_samples(&sys, s.finish(), frames);
+    }
     if let (Some(p), Some(r)) = (&gsdump, &sys.bus.gs.rec) {
         std::fs::write(p, r).expect("write gs dump");
         println!("--- wrote GS dump {p} ({} bytes)", r.len());
@@ -325,4 +450,98 @@ fn main() {
         write_png(std::path::Path::new(&p), &sys);
         println!("wrote {p}");
     }
+}
+
+/// `--sample`: a background thread samples the run-loop phase and the current EE block pc
+/// every ~20 us (low overhead; time inside device work started by an EE store is attributed
+/// to the storing block).
+static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Sampler {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    h: std::thread::JoinHandle<std::collections::HashMap<(u32, u32), u64>>,
+}
+
+impl Sampler {
+    fn start() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let h = std::thread::spawn(move || {
+            let mut m = std::collections::HashMap::new();
+            let mut t = std::time::Instant::now();
+            while !s2.load(Relaxed) {
+                while t.elapsed().as_micros() < 20 {
+                    std::hint::spin_loop();
+                }
+                t = std::time::Instant::now();
+                if !SAMPLING.load(Relaxed) {
+                    continue;
+                }
+                let ph = ps2_core::system::PROF_PHASE.load(Relaxed);
+                let pc = if ph == 1 { ps2_core::ee::block::PROF_PC.load(Relaxed) } else { 0 };
+                *m.entry((ph, pc)).or_insert(0u64) += 1;
+            }
+            m
+        });
+        Sampler { stop, h }
+    }
+    fn finish(self) -> std::collections::HashMap<(u32, u32), u64> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.h.join().unwrap()
+    }
+}
+
+fn print_samples(sys: &System, m: std::collections::HashMap<(u32, u32), u64>, frames: u32) {
+    let tot: u64 = m.values().sum();
+    let mut ph = [0u64; 5];
+    for (&(p, _), &n) in &m {
+        ph[p.min(4) as usize] += n;
+    }
+    let pct = |n: u64| n as f64 * 100.0 / tot.max(1) as f64;
+    println!(
+        "--- samples {tot}: EE {:.1}% IOP {:.1}% events {:.1}% display {:.1}% other {:.1}%",
+        pct(ph[1]), pct(ph[2]), pct(ph[3]), pct(ph[4]), pct(ph[0])
+    );
+    let mut v: Vec<(u32, u64)> = m.iter().filter(|e| e.0 .0 == 1).map(|(k, n)| (k.1, *n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let n: usize = std::env::var("HOT_N").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+    println!("    EE blocks by samples (pc, % of all samples, first instructions):");
+    for (pc, c) in v.iter().take(n) {
+        let ops: Vec<String> = (0..4).map(|k| disassemble(sys.bus.peek32(pc + 4 * k), pc + 4 * k)).collect();
+        println!("      {:08x} {:5.2}%  {}", pc, pct(*c), ops.join(" ; "));
+    }
+    let _ = frames;
+}
+
+/// Share of the wall time this thread actually ran (CPU contention correction for the
+/// profiles; 1.0 where unavailable).
+#[cfg(windows)]
+mod cpu {
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn QueryThreadCycleTime(h: isize, cycles: *mut u64) -> i32;
+    }
+    pub fn cycles() -> u64 {
+        let mut c = 0u64;
+        unsafe {
+            QueryThreadCycleTime(GetCurrentThread(), &mut c);
+        }
+        c
+    }
+}
+#[cfg(not(windows))]
+mod cpu {
+    pub fn cycles() -> u64 {
+        0
+    }
+}
+
+fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
 }

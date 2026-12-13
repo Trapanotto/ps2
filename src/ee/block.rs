@@ -38,7 +38,7 @@
 //! data share a page) and only re-decoded if an instruction really changed. BIOS ROM blocks
 //! never change.
 
-use super::cop0::{exc, COMPARE, COUNT, ST_EIE, ST_ERL, ST_EXL, ST_IE, ST_IM7, STATUS};
+use super::cop0::{exc, CAUSE, COMPARE, COUNT, ST_EIE, ST_ERL, ST_EXL, ST_IE, ST_IM7, STATUS};
 use super::{mem, Ee};
 use crate::bus::{Bus, BIOS_BASE, RAM_SIZE};
 
@@ -174,7 +174,9 @@ struct Entry {
     gen: u32,
     start: u32,
     len: u16,
-    /// Loop body candidate for idle detection: only ALU ops, loads and branches.
+    /// Length of the prefix through the first branch's delay slot (idle-loop candidate).
+    plen: u16,
+    /// Loop body candidate for idle detection (the prefix): only ALU ops, loads, branches.
     pure_: bool,
     /// GPRs written by the block (only meaningful when `pure_`).
     wmask: u32,
@@ -183,7 +185,7 @@ struct Entry {
     fails: u8,
 }
 
-const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, pure_: false, wmask: 0, fails: 0 };
+const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, plen: 0, pure_: false, wmask: 0, fails: 0 };
 const IDLE_GIVE_UP: u8 = 8;
 
 #[derive(Default)]
@@ -202,6 +204,32 @@ pub struct Stats {
     pub flushes: u64,
     pub idle_skips: u64,
     pub idle_cycles: u64,
+    /// `run` calls / calls that fell back to `step` / instructions through `h_generic`.
+    pub runs: u64,
+    pub stepped: u64,
+    pub generic: u64,
+    /// `h_generic` instructions by primary opcode & 31 (COP0/1/2 = 0x10-0x12, MMI 0x1C; LQC2/SQC2 fold to 0x16/0x1E).
+    pub generic_ops: [u64; 32],
+    /// Chain exits: hard (exception/pc change), soft (I/O or code store, COP0, ...), limit
+    /// (event / Compare), budget (IOP quantum).
+    pub exits: [u64; 4],
+    /// Stores into pages holding decoded code (each ends the chain).
+    pub code_stores: u64,
+}
+/// Start pc of the block being executed, published for an external sampling profiler
+/// (`examples/bios.rs --sample`) when `Ee::sample` is set.
+pub static PROF_PC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+
+/// Time-stamp counter for the optional hot-block profile (0 where unavailable).
+#[inline(always)]
+pub(crate) fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
 }
 
 // ---- register helpers ---------------------------------------------------------------------
@@ -303,6 +331,9 @@ fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
 fn store_slow_post(ee: &mut Ee, a: u32) {
     if mem::is_io(a) {
         soft_exit(ee);
+        if let Some(h) = &mut ee.io_hist {
+            *h.entry(a).or_insert(0) += 1;
+        }
         if is_sif(a) {
             ee.iop_sync = true;
         }
@@ -344,6 +375,7 @@ macro_rules! st_fn {
                         // Self-modifying code: re-dispatch so the next instruction is
                         // fetched from the (re-validated) cache.
                         soft_exit(ee);
+                        ee.stats.code_stores += 1;
                     }
                 }
                 None => $slow(ee, bus, a, v, now),
@@ -549,7 +581,9 @@ fn likely_skip(ee: &mut Ee, i: &Ins) {
     ee.branch_pending = false;
     ee.pc = i.pc.wrapping_add(8);
     ee.next_pc = i.pc.wrapping_add(12);
+    // Nothing else changed: the chain may go on at pc + 8 (see `Ee::run`).
     hard_exit(ee);
+    ee.blk_cont = true;
 }
 
 br!(h_beq, |ee, i| r64(ee, i.rs) == r64(ee, i.rt));
@@ -687,9 +721,61 @@ store!(h_swc1, 3, |ee, bus, i, a, now| {
     st32(ee, bus, a, v, now)
 });
 
+
+// Coprocessor / MMI instructions that touch only CPU / VU0 registers: no exceptions, no
+// pc change, no device or timing effects, so they need none of `h_generic`'s bookkeeping.
+#[inline(always)]
+fn h_cop1(ee: &mut Ee, _bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    let c = super::fpu::execute(ee, i.op);
+    ee.gpr[0] = 0;
+    now + c as u64
+}
+#[inline(always)]
+fn h_mmi(ee: &mut Ee, _bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    let c = super::mmi::execute(ee, i.op);
+    ee.gpr[0] = 0;
+    now + c as u64
+}
+/// QMFC2 / CFC2 / QMTC2 / CTC2 (not FBRST, CMSAR1) and VU0 macro instructions (not
+/// VCALLMS[R], BC2x).
+#[inline(always)]
+fn h_cop2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    let c = crate::vu::cop2(ee, bus, i.op);
+    ee.gpr[0] = 0;
+    now + c as u64
+}
+/// MFC0: brings Count up to date first (it may read Count or Cause.IP7).
+#[inline(never)]
+fn h_mfc0(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    ee.tick_count((now - ee.count_base) as u32);
+    ee.count_base = now;
+    let c = ee.op_cop0(bus, i.op);
+    ee.gpr[0] = 0;
+    now + c as u64
+}
+#[inline(always)]
+fn h_lqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
+    let v = ld128(ee, bus, a, now);
+    let ft = (i.rt & 31) as usize;
+    if ft != 0 {
+        bus.vu0.vf[ft] = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
+    }
+    now + 1
+}
+#[inline(always)]
+fn h_sqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
+    let f = bus.vu0.vf[(i.rt & 31) as usize];
+    let v = f[0] as u128 | (f[1] as u128) << 32 | (f[2] as u128) << 64 | (f[3] as u128) << 96;
+    st128(ee, bus, a, v, now);
+    now + 1
+}
 /// Everything else: run the reference interpreter with the exact `step` state.
 #[inline(never)]
 fn h_generic(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    ee.stats.generic += 1;
+    ee.stats.generic_ops[((i.op >> 26) & 31) as usize] += 1;
     bus.sched.set_now(now);
     ee.tick_count((now - ee.count_base) as u32);
     ee.count_base = now;
@@ -751,6 +837,7 @@ handlers!(
     h_addi, h_daddi, h_beq, h_bne, h_blez, h_bgtz, h_bltz, h_bgez, h_beql, h_bnel, h_blezl,
     h_bgtzl, h_bltzl, h_bgezl, h_bltzal, h_bgezal, h_bltzall, h_bgezall, h_j, h_jal, h_jr, h_jalr,
     h_lb, h_lbu, h_lh, h_lhu, h_lw, h_lwu, h_ld, h_lq, h_lwc1, h_sb, h_sh, h_sw, h_sd, h_sq, h_swc1,
+    h_cop1, h_mmi, h_cop2, h_mfc0, h_lqc2, h_sqc2,
 );
 
 // ---- decoder ------------------------------------------------------------------------------
@@ -942,27 +1029,38 @@ fn decode(op: u32, pc: u32) -> Dec {
             d.ins.imm = op << 16;
             alu!(H::h_lui, rt)
         }
+        0x10 if rs == 0x00 => set!(H::h_mfc0, false, 0), // MFC0: no side effects
+        // MTC0 to a register that does not affect interrupts or the Count/Compare limit
+        // (EPC, BadVAddr, ...): interpreter, but the block goes on.
+        0x10 if rs == 0x04 && !matches!(rd as usize, COUNT | COMPARE | STATUS | CAUSE) => {}
         0x10 => {
-            // COP0: always through the interpreter, always ends the block.
+            // Other COP0: through the interpreter, always ends the block.
             d.ins.flags |= F_EXIT;
             d.kind = if rs == 0x08 { Kind::Branch } else { Kind::Term };
         }
         0x11 => {
             if rs == 0x08 {
                 d.kind = Kind::Branch; // BC1x
+            } else {
+                set!(H::h_cop1, false, 0)
             }
         }
         0x12 => {
             if rs == 0x08 {
                 d.kind = Kind::Branch; // BC2x
-            } else if rs == 0x06 || (rs >= 0x10 && matches!(op & 63, 0x38 | 0x39)) {
-                d.ins.flags |= F_EXIT; // CTC2 (may start VU1), VCALLMS/VCALLMSR
+            } else if (rs == 0x06 && matches!(rd, 28 | 31)) || (rs >= 0x10 && matches!(op & 63, 0x38 | 0x39)) {
+                d.ins.flags |= F_EXIT; // CTC2 FBRST/CMSAR1 (reset / start VU1), VCALLMS/VCALLMSR
+            } else if matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) || rs >= 0x10 {
+                set!(H::h_cop2, false, 0)
             }
         }
+        0x1C => set!(H::h_mmi, false, 0),
+        0x36 => set!(H::h_lqc2, false, 0),
+        0x3E => set!(H::h_sqc2, false, 0),
         0x18 => trap!(H::h_daddi, rt),
         0x19 => alu!(H::h_daddiu, rt),
-        0x1A | 0x1B | 0x22 | 0x26 | 0x36 => d.ins.flags |= F_MEM, // LDL LDR LWL LWR LQC2
-        0x2A | 0x2C | 0x2D | 0x2E | 0x3E => d.ins.flags |= F_MEM | F_STORE, // SWL SDL SDR SWR SQC2
+        0x1A | 0x1B | 0x22 | 0x26 => d.ins.flags |= F_MEM, // LDL LDR LWL LWR
+        0x2A | 0x2C | 0x2D | 0x2E => d.ins.flags |= F_MEM | F_STORE, // SWL SDL SDR SWR
         0x1E => load!(H::h_lq),
         0x20 => load!(H::h_lb),
         0x21 => load!(H::h_lh),
@@ -1008,6 +1106,7 @@ impl Ee {
             return self.step(bus);
         }
         let start = bus.sched.now();
+        self.stats.runs += 1;
         // Stop where `step` would see Count reach Compare with the timer interrupt enabled.
         // (Count advances in lock-step with the clock; MTC0 Count/Compare ends the chain.)
         let mut lim = limit;
@@ -1028,6 +1127,7 @@ impl Ee {
             let Some(e) = self.lookup(bus, self.pc, &mut arena) else {
                 if first {
                     self.blocks.arena = arena;
+                    self.stats.stepped += 1;
                     return self.step(bus);
                 }
                 break;
@@ -1035,7 +1135,17 @@ impl Ee {
             first = false;
             let idle;
             let bstart = now;
+            if self.sample {
+                PROF_PC.store(e.pc, core::sync::atomic::Ordering::Relaxed);
+            }
+            let t0 = if self.hot.is_some() { tsc() } else { 0 };
             (now, idle) = self.exec(bus, &arena, e, now, lim);
+            if let Some(h) = &mut self.hot {
+                let v = h.entry(e.pc).or_insert((0, 0, 0));
+                v.0 += 1;
+                v.1 += now - bstart;
+                v.2 += tsc() - t0;
+            }
             if let Some(same) = idle {
                 let m = &mut self.blocks.map[(e.pc >> 2) as usize & MAP_MASK];
                 m.fails = if same { 0 } else { m.fails + 1 };
@@ -1056,8 +1166,17 @@ impl Ee {
                 }
                 break;
             }
+            if self.blk_cont {
+                // Not-taken likely branch: state is complete, keep chaining.
+                self.blk_cont = false;
+                self.blk_hard = false;
+                self.blk_limit = lim;
+            }
             if self.blk_limit == 0 || self.iop_sync || self.halted || now >= stop {
-                break; // soft/hard exit (let the run loop re-evaluate), limit or budget
+                // soft/hard exit (let the run loop re-evaluate), limit or budget
+                let r = if self.blk_hard { 0 } else if self.blk_limit == 0 { 1 } else if now >= lim { 2 } else { 3 };
+                self.stats.exits[r] += 1;
+                break;
             }
         }
         self.blocks.arena = arena;
@@ -1114,6 +1233,8 @@ impl Ee {
         let start = arena.len();
         let mut pure_ = true;
         let mut wmask = 0u32;
+        // Idle-loop candidate = the prefix up to the first branch's delay slot.
+        let mut plen = 0usize;
         let page = pc >> PAGE_SHIFT;
         let mut a = pc;
         loop {
@@ -1147,17 +1268,32 @@ impl Ee {
                     slot.ins.flags |= F_DELAY;
                     arena.push(br);
                     arena.push(slot.ins);
-                    pure_ &= d.pure_ && slot.pure_;
-                    wmask |= d.wmask | slot.wmask;
-                    break;
+                    if plen == 0 {
+                        pure_ &= d.pure_ && slot.pure_;
+                        wmask |= d.wmask | slot.wmask;
+                        plen = arena.len() - start;
+                    }
+                    // Superblock: a non-likely conditional branch falls through into the
+                    // rest of the block; when taken, `exec` leaves after the delay slot.
+                    let cond = matches!(
+                        br.h,
+                        H::h_beq | H::h_bne | H::h_blez | H::h_bgtz | H::h_bltz | H::h_bgez | H::h_bltzal | H::h_bgezal
+                    );
+                    if !cond {
+                        break;
+                    }
+                    a = ds.wrapping_add(4);
                 }
             }
         }
         let len = arena.len() - start;
+        if plen == 0 {
+            plen = len;
+        }
         if wmask.count_ones() as usize > MAX_WREGS {
             pure_ = false;
         }
-        Entry { pc, gen, start: start as u32, len: len as u16, pure_, wmask, fails: 0 }
+        Entry { pc, gen, start: start as u32, len: len as u16, plen: plen as u16, pure_, wmask, fails: 0 }
     }
 
     /// Execute one block starting at cycle `now`; returns the cycle after its last executed
@@ -1187,13 +1323,22 @@ impl Ee {
         let mut k = 0;
         loop {
             let i = &ins[k];
+            PROF_PC.store(i.pc, core::sync::atomic::Ordering::Relaxed); // TEMP
             now = dispatch(i.h, self, bus, i, now);
             k += 1;
             if now >= self.blk_limit || k >= n {
                 break;
             }
+            if i.flags & F_DELAY != 0 && self.blk_target != i.pc.wrapping_add(4) {
+                break; // taken branch inside a superblock
+            }
         }
         let last = &ins[k - 1];
+        if self.blk_hard {
+            if let Some(h) = &mut self.hard_hist {
+                *h.entry(last.op).or_insert(0) += 1;
+            }
+        }
         if !self.blk_hard {
             self.cur_pc = last.pc;
             if last.flags & F_BRANCH != 0 {
@@ -1220,7 +1365,7 @@ impl Ee {
         // Idle loop: the whole pure body ran, branched back to its own start, read no
         // time-dependent device register and left every register it writes unchanged.
         let mut is_idle = None;
-        if idle && !self.blk_hard && k == n && self.pc == e.pc && !self.io_impure {
+        if idle && !self.blk_hard && k == e.plen as usize && self.pc == e.pc && !self.io_impure {
             let mut m = e.wmask;
             let mut j = 0;
             let mut same = true;
@@ -1441,6 +1586,31 @@ mod tests {
                             _ => (3 << 26) | (((BASE + 4 * t) >> 2) & 0x03FF_FFFF),
                         }
                     }
+                    7 => {
+                        // coprocessor / MMI ops with specialised handlers
+                        let (f1, f2, f3) = (rs, rt, (r >> 44) as u32 % 32);
+                        match (r >> 52) % 19 {
+                            16 => (0x10 << 26) | (4 << 21) | (rt << 16) | (14 << 11), // mtc0 EPC
+                            17 => (0x12 << 26) | (6 << 21) | (rt << 16) | ((1 + f3 % 15) << 11), // ctc2 vi
+                            18 => (0x12 << 26) | (2 << 21) | (rd << 16) | ((f3 % 16) << 11), // cfc2
+                            0 => (0x10 << 26) | (rd << 16) | (9 << 11),  // mfc0 Count
+                            1 => (0x10 << 26) | (rd << 16) | (13 << 11), // mfc0 Cause
+                            2 => (0x11 << 26) | (4 << 21) | (rt << 16) | (f1 << 11), // mtc1
+                            3 => (0x11 << 26) | (rd << 16) | (f1 << 11),             // mfc1
+                            4 => (0x11 << 26) | (0x10 << 21) | (f2 << 16) | (f1 << 11) | (f3 << 6), // add.s
+                            5 => (0x11 << 26) | (0x10 << 21) | (f2 << 16) | (f1 << 11) | (f3 << 6) | 2, // mul.s
+                            6 => (0x11 << 26) | (0x14 << 21) | (f1 << 11) | (f3 << 6) | 0x20, // cvt.s.w
+                            7 => (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (0x12 << 6) | 0x09, // pand
+                            8 => (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | 0x08, // paddw
+                            9 => (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | 0x18, // mult1
+                            10 => (0x1C << 26) | (rd << 11) | 0x10,                          // mfhi1
+                            11 => (0x12 << 26) | (5 << 21) | (rt << 16) | (f1 << 11),        // qmtc2
+                            12 => (0x12 << 26) | (1 << 21) | (rd << 16) | (f1 << 11),        // qmfc2
+                            13 => (0x12 << 26) | (1 << 25) | (0xF << 21) | (f2 << 16) | (f1 << 11) | (f3 << 6) | 0x28, // vadd
+                            14 => i(0x36, 1, f1, (imm & 0xF0) as i32),                      // lqc2
+                            _ => i(0x3E, 1, f1, (imm & 0xF0) as i32),                       // sqc2
+                        }
+                    }
                     _ => 0,
                 };
                 prog.push(w);
@@ -1480,7 +1650,8 @@ mod tests {
             assert_eq!(abus.sched.now(), bbus.sched.now(), "{ctx}: cycles");
             assert_eq!((a.pc, a.next_pc, a.branch_pending), (b.pc, b.next_pc, b.branch_pending), "{ctx}: pc");
             assert_eq!(a.gpr, b.gpr, "{ctx}: gpr");
-            assert_eq!((a.hi, a.lo, a.fpr), (b.hi, b.lo, b.fpr), "{ctx}: hi/lo/fpr");
+            assert_eq!((a.hi, a.lo, a.fpr, a.fcr31), (b.hi, b.lo, b.fpr, b.fcr31), "{ctx}: hi/lo/fpr");
+            assert_eq!((abus.vu0.vf, abus.vu0.vi), (bbus.vu0.vf, bbus.vu0.vi), "{ctx}: vu0");
             assert_eq!(a.cop0, b.cop0, "{ctx}: cop0");
             assert_eq!(&abus.ram[0x2_0000..0x2_0200], &bbus.ram[0x2_0000..0x2_0200], "{ctx}: data");
             total_blocks += b.stats.blocks;

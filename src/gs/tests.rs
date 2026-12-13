@@ -686,8 +686,13 @@ fn fast_pipeline_matches_generic() {
             let s = (r.below(2000) as f32 - 500.0) / 1000.0;
             let t = (r.below(2000) as f32 - 500.0) / 1000.0;
             regs.push((0x02, s.to_bits() as u64 | (t.to_bits() as u64) << 32));
-            regs.push((RGBAQ, rgba(r.next() as u8, r.next() as u8, r.next() as u8, r.next() as u8) & 0xFFFF_FFFF
-                | (((0.5 + r.below(1000) as f32 / 500.0).to_bits() as u64) << 32)));
+            // Often the neutral MODULATE colour 0x80 (with a random alpha).
+            let c = if r.below(3) == 0 {
+                rgba(0x80, 0x80, 0x80, if r.below(2) == 0 { 0x80 } else { r.next() as u8 })
+            } else {
+                rgba(r.next() as u8, r.next() as u8, r.next() as u8, r.next() as u8)
+            };
+            regs.push((RGBAQ, c & 0xFFFF_FFFF | (((0.5 + r.below(1000) as f32 / 500.0).to_bits() as u64) << 32)));
             regs.push((UV, r.below(0x1400) | (r.below(0x1400) << 16)));
             let x = r.below(150 * 16) as u64;
             let y = r.below(150 * 16) as u64;
@@ -795,6 +800,23 @@ fn fast_sprite_feedback_matches_generic() {
         b.gif_transfer(&pk);
         assert!(a.vram == b.vram, "filter {filt} v0 {v0}");
     }
+    // One row (y = 31, the last row of the first page row), bilinear between texel rows 31 and
+    // 32 and between each pixel and its left neighbour: the overlap check must include texel
+    // row 31 (the second tap row 32 is in the next page row).
+    let tex0 = (10 << 14) | (10 << 26) | (9 << 30) | (1 << 34) | (1 << 35);
+    let pk = ad(&[
+        (TEX0_1, tex0),
+        (0x14, 1 << 5),
+        (0x08, 1 | (1 << 2)),
+        (PRIM, 6 | 0x10 | 0x100),
+        (UV, ((32 * 16) << 16) | 16),
+        (XYZ2, xyz(1, 31, 0)),
+        (UV, ((33 * 16) << 16) | (16 + 60 * 16)),
+        (XYZ2, xyz(61, 32, 0)),
+    ]);
+    a.gif_transfer(&pk);
+    b.gif_transfer(&pk);
+    assert!(a.vram == b.vram, "row 31 smear");
 }
 
 /// Triangle drawn with UV texel coordinates covering the top-left 32x32 pixels with texels
@@ -942,6 +964,40 @@ fn separable_addressing_matches_addr() {
             let bw = r.below(64) as u32;
             let (x, y) = (r.below(4096) as u32, r.below(4096) as u32);
             assert_eq!(sp.y_part(bp, bw, y).wrapping_add(sp.x_part(x)) & sp.mask(), s.addr(bp, bw, x, y), "psm {psm:#x}");
+        }
+    }
+}
+
+/// Gouraud triangles where only some channels vary along x (the others are constant per row)
+/// must match the generic pipeline, untextured and modulating a texture.
+#[test]
+fn gouraud_partial_gradients_match_generic() {
+    let mut a = setup();
+    let mut b = setup();
+    b.generic_only = true;
+    let tex: Vec<u8> = (0..32 * 32 * 4).map(|i| (i * 37 + 11) as u8).collect();
+    for g in [&mut a, &mut b] {
+        upload(g, 0x3000, 1, 0, 32, 32, &tex);
+    }
+    let tex0 = 0x3000u64 | (1 << 14) | (5 << 26) | (5 << 30) | (1 << 34);
+    let cases = [
+        (0x80, 0x80, 0x80, [0x10u8, 0x90, 0xF0]),
+        (0x20, 0x40, 0x60, [0x80, 0x80, 0x80]),
+    ];
+    for (k, &(r, g_, bl, alphas)) in cases.iter().enumerate() {
+        for tme in [0u64, 0x10] {
+            let mut regs = vec![(TEX0_1, tex0), (PRIM, 3 | 0x08 | tme | 0x100)];
+            let vs = [(2u32, 2u32), (120, 10), (30, 90)];
+            for (i, &(x, y)) in vs.iter().enumerate() {
+                let (rr, gg) = if k == 1 { (r + i as u8 * 50, g_) } else { (r, g_) };
+                regs.push((RGBAQ, rgba(rr, gg, bl, alphas[i])));
+                regs.push((UV, ((y * 8) << 16 | x * 8) as u64));
+                regs.push((XYZ2, xyz(x, y, 0)));
+            }
+            let pk = ad(&regs);
+            a.gif_transfer(&pk);
+            b.gif_transfer(&pk);
+            assert!(a.vram == b.vram, "case {k} tme {tme}");
         }
     }
 }
