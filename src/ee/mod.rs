@@ -1,0 +1,132 @@
+//! Emotion Engine (R5900) CPU.
+//!
+//! PC model: while an instruction at address A executes, `pc == A + 4` (the delay
+//! slot / next instruction) and `next_pc == A + 8`. A taken branch sets
+//! `next_pc = target`; a not-taken "likely" branch skips the delay slot with
+//! `pc = next_pc; next_pc += 4`.
+
+pub mod block;
+pub mod cop0;
+pub mod disasm;
+pub mod fpu;
+pub mod interpreter;
+pub(crate) mod mem;
+pub mod mmi;
+
+pub struct Ee {
+    /// 128-bit general purpose registers. gpr[0] must always read 0.
+    pub gpr: [u128; 32],
+    pub pc: u32,
+    pub next_pc: u32,
+    /// HI/LO; bits 64..128 hold HI1/LO1.
+    pub hi: u128,
+    pub lo: u128,
+    /// Shift amount register (MFSA/MTSA, QFSRV).
+    pub sa: u32,
+    /// COP0 registers (Status=12, Cause=13, EPC=14, Count=9, Compare=11, PRId=15, ...).
+    pub cop0: [u32; 32],
+    /// FPU registers as raw IEEE-754 single bit patterns.
+    pub fpr: [u32; 32],
+    /// FPU accumulator (raw bits).
+    pub facc: u32,
+    /// FPU control/status register (FCR31).
+    pub fcr31: u32,
+    /// True while the instruction being executed sits in a branch delay slot.
+    pub in_delay_slot: bool,
+    /// Set by the instruction that is a branch, consumed by `step` to flag the next one.
+    pub branch_pending: bool,
+    /// CPU stopped (HLE Exit or fatal error).
+    pub halted: bool,
+    /// Address of the instruction currently (or most recently) executing; used for EPC
+    /// and diagnostics.
+    pub cur_pc: u32,
+    /// Block executor state (see `block.rs`). Execution of the current block stops at the
+    /// first instruction boundary where the cycle counter reaches `blk_limit`; handlers set
+    /// it to 0 to end the block early ("soft exit").
+    pub(crate) blk_limit: u64,
+    /// Set together with `blk_limit = 0` when a handler already left the CPU in the exact
+    /// post-instruction state (exception, likely branch not taken, control flow change).
+    pub(crate) blk_hard: bool,
+    /// Target of the branch/jump whose delay slot is executing in the current block.
+    pub(crate) blk_target: u32,
+    /// Cycle counter value up to which COP0 Count has been advanced inside a block.
+    pub(crate) count_base: u64,
+    /// A load inside the current block read a device register that idle detection must
+    /// not assume constant.
+    pub(crate) io_impure: bool,
+    /// The EE accessed SIF registers: the run loop should catch the IOP up now.
+    pub iop_sync: bool,
+    /// Maximum instructions per predecoded block; 0 disables block execution (`run` then
+    /// falls back to `step`).
+    pub block_max: usize,
+    /// Enable idle-loop fast-forwarding in `run`.
+    pub idle_skip: bool,
+    /// Decoded block cache (allocated on first use).
+    pub(crate) blocks: block::BlockCache,
+    /// Statistics: blocks executed / instructions run through blocks / idle skips / cycles
+    /// skipped.
+    pub stats: block::Stats,
+}
+
+impl Default for Ee {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ee {
+    pub fn new() -> Self {
+        let mut ee = Self {
+            gpr: [0; 32],
+            pc: 0,
+            next_pc: 0,
+            hi: 0,
+            lo: 0,
+            sa: 0,
+            cop0: [0; 32],
+            fpr: [0; 32],
+            facc: 0,
+            fcr31: 0,
+            in_delay_slot: false,
+            branch_pending: false,
+            halted: false,
+            cur_pc: 0,
+            blk_limit: 0,
+            blk_hard: false,
+            blk_target: 0,
+            count_base: 0,
+            io_impure: false,
+            iop_sync: false,
+            block_max: block::DEFAULT_BLOCK_MAX,
+            idle_skip: true,
+            blocks: block::BlockCache::default(),
+            stats: block::Stats::default(),
+        };
+        ee.reset();
+        ee
+    }
+
+    /// Jump with no delay slot (used by boot code, exceptions, HLE).
+    pub fn set_pc(&mut self, pc: u32) {
+        self.pc = pc;
+        self.next_pc = pc.wrapping_add(4);
+        self.in_delay_slot = false;
+        self.branch_pending = false;
+    }
+
+    /// Conditional PC-relative branch helper, to be called while executing the branch
+    /// instruction (see PC model above). `offset` is the sign-extended 16-bit immediate.
+    #[inline]
+    pub fn branch(&mut self, taken: bool, offset: i16, likely: bool) {
+        if taken {
+            self.next_pc = self.pc.wrapping_add(((offset as i32) << 2) as u32);
+            self.branch_pending = true;
+        } else if likely {
+            self.pc = self.next_pc;
+            self.next_pc = self.next_pc.wrapping_add(4);
+        } else {
+            // Not taken: the following instruction is still architecturally a delay slot.
+            self.branch_pending = true;
+        }
+    }
+}

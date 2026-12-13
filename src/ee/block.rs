@@ -1,0 +1,1490 @@
+//! Predecoded basic blocks for the EE (see the run-loop contract at the top of `system.rs`).
+//!
+//! A block is a straight-line run of instructions starting at a virtual PC. It ends after
+//! the delay slot of the first branch/jump, after SYSCALL/BREAK/any COP0 instruction, at a
+//! 4 KiB page boundary or after `Ee::block_max` instructions (a branch may take its delay
+//! slot one past that). Blocks never start in a delay slot (`run` falls back to `step` while
+//! `branch_pending` is set) and never span pages; a branch whose delay slot would be in the
+//! next page or is itself a branch/terminator ends the block *before* the branch (`step`
+//! executes it).
+//!
+//! Each instruction is stored as a handler index (`H`, dispatched by one `match`) plus
+//! pre-extracted operands; instructions without a specialised handler (COP0/1/2, MMI,
+//! unaligned and r0-destination loads, traps, ...) run through the reference interpreter
+//! (`h_generic`) with the exact `step` state set up around them. Handlers
+//! take the current cycle counter `now` (the value `sched.now()` would have *before* the
+//! instruction under `step`) and return it advanced by the instruction's cost, so the clock is
+//! exact at every instruction boundary. Before any access that leaves plain memory the
+//! handler stores `now` into the scheduler, so device registers see the exact cycle. COP0
+//! Count is brought up to date before every instruction that falls back to the generic
+//! interpreter (MFC0 Count, MTC0 Compare, ...) and at the end of the block.
+//!
+//! Exactness w.r.t. `step`: `run` checks interrupts before each block exactly like `step`
+//! does before each instruction. Inside a block nothing can raise an interrupt line or move
+//! the next event: device writes, COP0 instructions, stores into decoded code and CTC2 /
+//! VCALLMS end the block right after the instruction ("soft exit"), and the block stops at
+//! the first instruction boundary where the clock reaches the next scheduler event or the
+//! cycle at which Count reaches Compare (`limit`). Exceptions, not-taken likely branches and
+//! generic instructions that redirect control flow (ERET, HLE syscalls) leave the CPU in the
+//! exact post-instruction state and end the block ("hard exit"). Hence, with the IOP not
+//! running, block execution is cycle- and state-identical to stepping (the HLE demo state
+//! hash must not change); the only timing difference in BIOS mode is the batched IOP.
+//!
+//! Invalidation: blocks are keyed by virtual PC in a direct-mapped table and validated on
+//! entry against the generation of the physical page they were decoded from
+//! (`CodePages`). Any write into a page holding decoded code bumps the generation (CPU
+//! stores, DMA into RAM incl. SIF0 and fromSPR, ELF loading via `invalidate_all`). A block
+//! whose page changed is first re-checked word by word against memory (cheap when code and
+//! data share a page) and only re-decoded if an instruction really changed. BIOS ROM blocks
+//! never change.
+
+use super::cop0::{exc, COMPARE, COUNT, ST_EIE, ST_ERL, ST_EXL, ST_IE, ST_IM7, STATUS};
+use super::{mem, Ee};
+use crate::bus::{Bus, BIOS_BASE, RAM_SIZE};
+
+/// Page size of the decoded-code tracking (4 KiB).
+pub const PAGE_SHIFT: u32 = 12;
+const NPAGES: usize = RAM_SIZE >> PAGE_SHIFT;
+
+/// Default maximum block length (instructions, excluding a trailing delay slot).
+pub const DEFAULT_BLOCK_MAX: usize = 64;
+const MAP_BITS: u32 = 16;
+const MAP_MASK: usize = (1 << MAP_BITS) - 1;
+/// Decoded-instruction arena capacity; when full the whole cache is flushed.
+const ARENA_CAP: usize = 1 << 17;
+/// Idle detection compares at most this many registers written by the loop body.
+const MAX_WREGS: usize = 8;
+/// Upper bound for one idle fast-forward (keeps `run`'s u32 cycle result in range).
+const MAX_SKIP: u64 = 1 << 28;
+const INVALID_PC: u32 = 1;
+
+// ---- decoded-code page tracking -----------------------------------------------------------
+
+/// Per-4-KiB-page tracking of decoded code in EE RAM. `flags[p] != 0` means blocks were
+/// decoded from page `p` since its generation last changed; any write to such a page bumps
+/// `gen[p]`, which invalidates (lazily, on block entry) every block decoded from it.
+pub struct CodePages {
+    flags: Box<[u8; NPAGES]>,
+    gen: Box<[u32; NPAGES]>,
+}
+
+impl Default for CodePages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodePages {
+    pub fn new() -> Self {
+        Self { flags: Box::new([0; NPAGES]), gen: Box::new([0; NPAGES]) }
+    }
+
+    /// A store hit physical RAM address `p` (< RAM_SIZE). Returns true if the page held
+    /// decoded code (now invalidated).
+    #[inline(always)]
+    pub fn note_write(&mut self, p: u32) -> bool {
+        let pg = (p >> PAGE_SHIFT) as usize & (NPAGES - 1);
+        if self.flags[pg] != 0 {
+            self.invalidate_page(pg);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_page(&mut self, pg: usize) {
+        self.flags[pg] = 0;
+        self.gen[pg] = self.gen[pg].wrapping_add(1);
+    }
+
+    /// A write of `len` bytes starting at RAM address `p` (wrapping at the end of RAM, as
+    /// DMA does).
+    pub fn note_write_range(&mut self, p: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = (p as usize & (RAM_SIZE - 1)) >> PAGE_SHIFT;
+        let n = ((p as usize & ((1 << PAGE_SHIFT) - 1)) + len - 1) / (1 << PAGE_SHIFT) + 1;
+        for k in 0..n.min(NPAGES) {
+            let pg = (first + k) & (NPAGES - 1);
+            if self.flags[pg] != 0 {
+                self.invalidate_page(pg);
+            }
+        }
+    }
+
+    /// Invalidate every page (ELF loading, cache flushes).
+    pub fn invalidate_all(&mut self) {
+        for pg in 0..NPAGES {
+            if self.flags[pg] != 0 {
+                self.invalidate_page(pg);
+            }
+        }
+    }
+
+    /// Mark the page holding `p` as containing decoded code; returns its generation.
+    #[inline]
+    fn mark(&mut self, p: u32) -> u32 {
+        let pg = (p >> PAGE_SHIFT) as usize & (NPAGES - 1);
+        self.flags[pg] = 1;
+        self.gen[pg]
+    }
+
+    #[inline(always)]
+    fn gen(&self, p: u32) -> u32 {
+        self.gen[(p >> PAGE_SHIFT) as usize & (NPAGES - 1)]
+    }
+
+    #[inline(always)]
+    pub fn has_code(&self, p: u32) -> bool {
+        self.flags[(p >> PAGE_SHIFT) as usize & (NPAGES - 1)] != 0
+    }
+}
+
+// ---- block cache --------------------------------------------------------------------------
+
+// Handlers (`H`, see `dispatch`) execute one decoded instruction. `now` is the cycle counter
+// before the instruction; the result is the counter after it.
+
+const F_DELAY: u8 = 1; // instruction sits in a delay slot
+const F_BRANCH: u8 = 2; // branch/jump: the next instruction in the block is its delay slot
+const F_EXIT: u8 = 4; // generic: end the block after it
+const F_MEM: u8 = 8; // generic memory access (address = rs + simm)
+const F_STORE: u8 = 16; // generic store
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ins {
+    h: H,
+    op: u32,
+    pc: u32,
+    /// Immediate: sign- or zero-extended per opcode, LUI value, or branch/jump target.
+    imm: u32,
+    rs: u8,
+    rt: u8,
+    rd: u8,
+    sa: u8,
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    pc: u32,
+    gen: u32,
+    start: u32,
+    len: u16,
+    /// Loop body candidate for idle detection: only ALU ops, loads and branches.
+    pure_: bool,
+    /// GPRs written by the block (only meaningful when `pure_`).
+    wmask: u32,
+    /// Consecutive iterations of a pure self-loop that changed a register (counting loops):
+    /// after `IDLE_GIVE_UP` the idle check is skipped for this block.
+    fails: u8,
+}
+
+const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, pure_: false, wmask: 0, fails: 0 };
+const IDLE_GIVE_UP: u8 = 8;
+
+#[derive(Default)]
+pub(crate) struct BlockCache {
+    map: Vec<Entry>,
+    arena: Vec<Ins>,
+}
+
+/// Block-engine statistics (diagnostics only).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Stats {
+    pub blocks: u64,
+    pub instrs: u64,
+    pub decoded: u64,
+    pub revalidated: u64,
+    pub flushes: u64,
+    pub idle_skips: u64,
+    pub idle_cycles: u64,
+}
+
+// ---- register helpers ---------------------------------------------------------------------
+
+const HI64: u128 = !(u64::MAX as u128);
+
+#[inline(always)]
+fn r64(ee: &Ee, r: u8) -> u64 {
+    ee.gpr[(r & 31) as usize] as u64
+}
+#[inline(always)]
+fn r32(ee: &Ee, r: u8) -> u32 {
+    ee.gpr[(r & 31) as usize] as u32
+}
+#[inline(always)]
+fn w64(ee: &mut Ee, r: u8, v: u64) {
+    let r = (r & 31) as usize;
+    ee.gpr[r] = (ee.gpr[r] & HI64) | v as u128;
+}
+#[inline(always)]
+fn w32(ee: &mut Ee, r: u8, v: u32) {
+    w64(ee, r, sx(v));
+}
+#[inline(always)]
+fn sx(v: u32) -> u64 {
+    v as i32 as i64 as u64
+}
+#[inline(always)]
+fn set_lo_hi32(ee: &mut Ee, lo: u32, hi: u32) {
+    ee.lo = (ee.lo & HI64) | sx(lo) as u128;
+    ee.hi = (ee.hi & HI64) | sx(hi) as u128;
+}
+
+// ---- exits --------------------------------------------------------------------------------
+
+/// Establish the exact `step` state for "instruction `i` is executing".
+#[inline(always)]
+fn setup_state(ee: &mut Ee, i: &Ins) -> u32 {
+    ee.cur_pc = i.pc;
+    let delay = i.flags & F_DELAY != 0;
+    ee.in_delay_slot = delay;
+    ee.branch_pending = false;
+    let pc = if delay { ee.blk_target } else { i.pc.wrapping_add(4) };
+    ee.pc = pc;
+    ee.next_pc = pc.wrapping_add(4);
+    pc
+}
+
+#[inline(always)]
+fn hard_exit(ee: &mut Ee) {
+    ee.blk_hard = true;
+    ee.blk_limit = 0;
+}
+
+#[inline(always)]
+fn soft_exit(ee: &mut Ee) {
+    ee.blk_limit = 0;
+}
+
+#[cold]
+#[inline(never)]
+fn raise(ee: &mut Ee, bus: &mut Bus, i: &Ins, code: u32, now: u64) -> u64 {
+    setup_state(ee, i);
+    let c = ee.exception(bus, code, i.op);
+    hard_exit(ee);
+    now + c as u64
+}
+
+#[cold]
+#[inline(never)]
+fn addr_err(ee: &mut Ee, bus: &mut Bus, i: &Ins, store: bool, a: u32, now: u64) -> u64 {
+    setup_state(ee, i);
+    let c = ee.address_error(bus, store, a, i.op);
+    hard_exit(ee);
+    now + c as u64
+}
+
+#[inline(always)]
+fn is_sif(a: u32) -> bool {
+    (a & 0x1FFF_FF00) == 0x1000_F200
+}
+
+/// Bookkeeping before a load that leaves plain RAM.
+#[inline(never)]
+fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
+    bus.sched.set_now(now);
+    if mem::is_io(a) {
+        if !mem::io_is_idle_safe(a) {
+            ee.io_impure = true;
+        }
+        if is_sif(a) {
+            ee.iop_sync = true;
+        }
+    }
+}
+
+/// Bookkeeping after a store that left plain RAM: device writes end the block.
+#[inline(never)]
+fn store_slow_post(ee: &mut Ee, a: u32) {
+    if mem::is_io(a) {
+        soft_exit(ee);
+        if is_sif(a) {
+            ee.iop_sync = true;
+        }
+    }
+}
+
+macro_rules! ld_fn {
+    ($name:ident, $slow:ident, $t:ty, $n:expr, $read:ident) => {
+        #[inline(always)]
+        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
+            let p = (a & 0x1FFF_FFFF) as usize;
+            match bus.ram.get(p..p + $n) {
+                Some(b) => <$t>::from_le_bytes(b.try_into().unwrap()),
+                None => $slow(ee, bus, a, now),
+            }
+        }
+        #[inline(never)]
+        fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
+            load_slow_pre(ee, bus, a, now);
+            bus.$read(a)
+        }
+    };
+}
+ld_fn!(ld8, ld8_slow, u8, 1, read8);
+ld_fn!(ld16, ld16_slow, u16, 2, read16);
+ld_fn!(ld32, ld32_slow, u32, 4, read32);
+ld_fn!(ld64, ld64_slow, u64, 8, read64);
+ld_fn!(ld128, ld128_slow, u128, 16, read128);
+
+macro_rules! st_fn {
+    ($name:ident, $slow:ident, $t:ty, $n:expr, $write:ident) => {
+        #[inline(always)]
+        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
+            let p = (a & 0x1FFF_FFFF) as usize;
+            match bus.ram.get_mut(p..p + $n) {
+                Some(b) => {
+                    b.copy_from_slice(&v.to_le_bytes());
+                    if bus.code.note_write(p as u32) {
+                        // Self-modifying code: re-dispatch so the next instruction is
+                        // fetched from the (re-validated) cache.
+                        soft_exit(ee);
+                    }
+                }
+                None => $slow(ee, bus, a, v, now),
+            }
+        }
+        #[inline(never)]
+        fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
+            bus.sched.set_now(now);
+            bus.$write(a, v);
+            store_slow_post(ee, a);
+        }
+    };
+}
+st_fn!(st8, st8_slow, u8, 1, write8);
+st_fn!(st16, st16_slow, u16, 2, write16);
+st_fn!(st32, st32_slow, u32, 4, write32);
+st_fn!(st64, st64_slow, u64, 8, write64);
+st_fn!(st128, st128_slow, u128, 16, write128);
+
+// ---- handlers -----------------------------------------------------------------------------
+
+macro_rules! op1 {
+    ($name:ident, $cost:expr, |$ee:ident, $i:ident| $body:expr) => {
+        #[inline(always)]
+        fn $name($ee: &mut Ee, _bus: &mut Bus, $i: &Ins, now: u64) -> u64 {
+            $body;
+            now + $cost
+        }
+    };
+}
+
+#[inline(always)]
+fn h_nop1(_: &mut Ee, _: &mut Bus, _: &Ins, now: u64) -> u64 {
+    now + 1
+}
+#[inline(always)]
+fn h_nop2(_: &mut Ee, _: &mut Bus, _: &Ins, now: u64) -> u64 {
+    now + 2
+}
+
+// I-type ALU
+op1!(h_addiu, 1, |ee, i| w32(ee, i.rt, r32(ee, i.rs).wrapping_add(i.imm)));
+op1!(h_daddiu, 1, |ee, i| w64(ee, i.rt, r64(ee, i.rs).wrapping_add(sx(i.imm))));
+op1!(h_slti, 1, |ee, i| w64(ee, i.rt, ((r64(ee, i.rs) as i64) < (sx(i.imm) as i64)) as u64));
+op1!(h_sltiu, 1, |ee, i| w64(ee, i.rt, (r64(ee, i.rs) < sx(i.imm)) as u64));
+op1!(h_andi, 1, |ee, i| w64(ee, i.rt, r64(ee, i.rs) & i.imm as u64));
+op1!(h_ori, 1, |ee, i| w64(ee, i.rt, r64(ee, i.rs) | i.imm as u64));
+op1!(h_xori, 1, |ee, i| w64(ee, i.rt, r64(ee, i.rs) ^ i.imm as u64));
+op1!(h_lui, 1, |ee, i| w32(ee, i.rt, i.imm));
+
+// R-type ALU
+op1!(h_sll, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rt) << (i.sa & 31)));
+op1!(h_srl, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rt) >> (i.sa & 31)));
+op1!(h_sra, 1, |ee, i| w32(ee, i.rd, ((r32(ee, i.rt) as i32) >> (i.sa & 31)) as u32));
+op1!(h_sllv, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rt) << (r32(ee, i.rs) & 31)));
+op1!(h_srlv, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rt) >> (r32(ee, i.rs) & 31)));
+op1!(h_srav, 1, |ee, i| w32(ee, i.rd, ((r32(ee, i.rt) as i32) >> (r32(ee, i.rs) & 31)) as u32));
+op1!(h_dsllv, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rt) << (r32(ee, i.rs) & 63)));
+op1!(h_dsrlv, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rt) >> (r32(ee, i.rs) & 63)));
+op1!(h_dsrav, 1, |ee, i| w64(ee, i.rd, ((r64(ee, i.rt) as i64) >> (r32(ee, i.rs) & 63)) as u64));
+op1!(h_dsll, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rt) << (i.sa & 63)));
+op1!(h_dsrl, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rt) >> (i.sa & 63)));
+op1!(h_dsra, 1, |ee, i| w64(ee, i.rd, ((r64(ee, i.rt) as i64) >> (i.sa & 63)) as u64));
+op1!(h_movz, 1, |ee, i| if r64(ee, i.rt) == 0 {
+    w64(ee, i.rd, r64(ee, i.rs))
+});
+op1!(h_movn, 1, |ee, i| if r64(ee, i.rt) != 0 {
+    w64(ee, i.rd, r64(ee, i.rs))
+});
+op1!(h_mfhi, 1, |ee, i| w64(ee, i.rd, ee.hi as u64));
+op1!(h_mflo, 1, |ee, i| w64(ee, i.rd, ee.lo as u64));
+op1!(h_mthi, 1, |ee, i| ee.hi = (ee.hi & HI64) | r64(ee, i.rs) as u128);
+op1!(h_mtlo, 1, |ee, i| ee.lo = (ee.lo & HI64) | r64(ee, i.rs) as u128);
+op1!(h_addu, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rs).wrapping_add(r32(ee, i.rt))));
+op1!(h_subu, 1, |ee, i| w32(ee, i.rd, r32(ee, i.rs).wrapping_sub(r32(ee, i.rt))));
+op1!(h_daddu, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rs).wrapping_add(r64(ee, i.rt))));
+op1!(h_dsubu, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rs).wrapping_sub(r64(ee, i.rt))));
+op1!(h_and, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rs) & r64(ee, i.rt)));
+op1!(h_or, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rs) | r64(ee, i.rt)));
+op1!(h_xor, 1, |ee, i| w64(ee, i.rd, r64(ee, i.rs) ^ r64(ee, i.rt)));
+op1!(h_nor, 1, |ee, i| w64(ee, i.rd, !(r64(ee, i.rs) | r64(ee, i.rt))));
+op1!(h_slt, 1, |ee, i| w64(ee, i.rd, ((r64(ee, i.rs) as i64) < (r64(ee, i.rt) as i64)) as u64));
+op1!(h_sltu, 1, |ee, i| w64(ee, i.rd, (r64(ee, i.rs) < r64(ee, i.rt)) as u64));
+
+op1!(h_mult, 4, |ee, i| {
+    let p = (r32(ee, i.rs) as i32 as i64).wrapping_mul(r32(ee, i.rt) as i32 as i64);
+    set_lo_hi32(ee, p as u32, (p >> 32) as u32);
+    if i.rd != 0 {
+        w32(ee, i.rd, p as u32);
+    }
+});
+op1!(h_multu, 4, |ee, i| {
+    let p = (r32(ee, i.rs) as u64) * (r32(ee, i.rt) as u64);
+    set_lo_hi32(ee, p as u32, (p >> 32) as u32);
+    if i.rd != 0 {
+        w32(ee, i.rd, p as u32);
+    }
+});
+op1!(h_div, 37, |ee, i| {
+    let n = r32(ee, i.rs) as i32;
+    let d = r32(ee, i.rt) as i32;
+    let (q, r) = if d == 0 { (if n < 0 { 1 } else { -1 }, n) } else { (n.wrapping_div(d), n.wrapping_rem(d)) };
+    set_lo_hi32(ee, q as u32, r as u32);
+});
+op1!(h_divu, 37, |ee, i| {
+    let n = r32(ee, i.rs);
+    let d = r32(ee, i.rt);
+    let (q, r) = if d == 0 { (u32::MAX, n) } else { (n / d, n % d) };
+    set_lo_hi32(ee, q, r);
+});
+
+// Trapping arithmetic (destination != r0; r0 destinations use the generic path).
+#[inline(always)]
+fn h_add(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r32(ee, i.rs) as i32).checked_add(r32(ee, i.rt) as i32) {
+        Some(v) => {
+            w32(ee, i.rd, v as u32);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+#[inline(always)]
+fn h_sub(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r32(ee, i.rs) as i32).checked_sub(r32(ee, i.rt) as i32) {
+        Some(v) => {
+            w32(ee, i.rd, v as u32);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+#[inline(always)]
+fn h_dadd(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r64(ee, i.rs) as i64).checked_add(r64(ee, i.rt) as i64) {
+        Some(v) => {
+            w64(ee, i.rd, v as u64);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+#[inline(always)]
+fn h_dsub(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r64(ee, i.rs) as i64).checked_sub(r64(ee, i.rt) as i64) {
+        Some(v) => {
+            w64(ee, i.rd, v as u64);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+#[inline(always)]
+fn h_addi(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r32(ee, i.rs) as i32).checked_add(i.imm as i32) {
+        Some(v) => {
+            w32(ee, i.rt, v as u32);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+#[inline(always)]
+fn h_daddi(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    match (r64(ee, i.rs) as i64).checked_add(sx(i.imm) as i64) {
+        Some(v) => {
+            w64(ee, i.rt, v as u64);
+            now + 1
+        }
+        None => raise(ee, bus, i, exc::OV, now),
+    }
+}
+
+// Branches: `imm` holds the taken target; the not-taken continuation is `pc + 8`.
+macro_rules! br {
+    ($name:ident, |$ee:ident, $i:ident| $cond:expr) => {
+        #[inline(always)]
+        fn $name($ee: &mut Ee, _bus: &mut Bus, $i: &Ins, now: u64) -> u64 {
+            $ee.blk_target = if $cond { $i.imm } else { $i.pc.wrapping_add(8) };
+            now + 1
+        }
+    };
+}
+macro_rules! brl {
+    ($name:ident, |$ee:ident, $i:ident| $cond:expr) => {
+        #[inline(always)]
+        fn $name($ee: &mut Ee, _bus: &mut Bus, $i: &Ins, now: u64) -> u64 {
+            if $cond {
+                $ee.blk_target = $i.imm;
+            } else {
+                likely_skip($ee, $i);
+            }
+            now + 1
+        }
+    };
+}
+
+/// Likely branch not taken: the delay slot is nullified (`step`: pc = A + 8).
+#[inline(never)]
+fn likely_skip(ee: &mut Ee, i: &Ins) {
+    ee.cur_pc = i.pc;
+    ee.in_delay_slot = false;
+    ee.branch_pending = false;
+    ee.pc = i.pc.wrapping_add(8);
+    ee.next_pc = i.pc.wrapping_add(12);
+    hard_exit(ee);
+}
+
+br!(h_beq, |ee, i| r64(ee, i.rs) == r64(ee, i.rt));
+br!(h_bne, |ee, i| r64(ee, i.rs) != r64(ee, i.rt));
+br!(h_blez, |ee, i| (r64(ee, i.rs) as i64) <= 0);
+br!(h_bgtz, |ee, i| (r64(ee, i.rs) as i64) > 0);
+br!(h_bltz, |ee, i| (r64(ee, i.rs) as i64) < 0);
+br!(h_bgez, |ee, i| (r64(ee, i.rs) as i64) >= 0);
+brl!(h_beql, |ee, i| r64(ee, i.rs) == r64(ee, i.rt));
+brl!(h_bnel, |ee, i| r64(ee, i.rs) != r64(ee, i.rt));
+brl!(h_blezl, |ee, i| (r64(ee, i.rs) as i64) <= 0);
+brl!(h_bgtzl, |ee, i| (r64(ee, i.rs) as i64) > 0);
+brl!(h_bltzl, |ee, i| (r64(ee, i.rs) as i64) < 0);
+brl!(h_bgezl, |ee, i| (r64(ee, i.rs) as i64) >= 0);
+// Link variants: the condition is evaluated before ra is written (rs may be ra).
+br!(h_bltzal, |ee, i| {
+    let t = (r64(ee, i.rs) as i64) < 0;
+    w32(ee, 31, i.pc.wrapping_add(8));
+    t
+});
+br!(h_bgezal, |ee, i| {
+    let t = (r64(ee, i.rs) as i64) >= 0;
+    w32(ee, 31, i.pc.wrapping_add(8));
+    t
+});
+brl!(h_bltzall, |ee, i| {
+    let t = (r64(ee, i.rs) as i64) < 0;
+    w32(ee, 31, i.pc.wrapping_add(8));
+    t
+});
+brl!(h_bgezall, |ee, i| {
+    let t = (r64(ee, i.rs) as i64) >= 0;
+    w32(ee, 31, i.pc.wrapping_add(8));
+    t
+});
+
+op1!(h_j, 1, |ee, i| ee.blk_target = i.imm);
+op1!(h_jal, 1, |ee, i| {
+    w32(ee, 31, i.pc.wrapping_add(8));
+    ee.blk_target = i.imm;
+});
+op1!(h_jr, 1, |ee, i| ee.blk_target = r32(ee, i.rs));
+op1!(h_jalr, 1, |ee, i| {
+    let t = r32(ee, i.rs);
+    w32(ee, i.rd, i.pc.wrapping_add(8));
+    ee.blk_target = t;
+});
+
+// Loads / stores. Destination r0 loads use the generic path.
+macro_rules! load {
+    ($name:ident, $mask:expr, |$ee:ident, $bus:ident, $i:ident, $a:ident, $now:ident| $body:expr) => {
+        #[inline(always)]
+        fn $name($ee: &mut Ee, $bus: &mut Bus, $i: &Ins, $now: u64) -> u64 {
+            let $a = r32($ee, $i.rs).wrapping_add($i.imm);
+            if $a & $mask != 0 {
+                return addr_err($ee, $bus, $i, false, $a, $now);
+            }
+            $body;
+            $now + 2
+        }
+    };
+}
+load!(h_lb, 0, |ee, bus, i, a, now| {
+    let v = ld8(ee, bus, a, now);
+    w64(ee, i.rt, v as i8 as i64 as u64)
+});
+load!(h_lbu, 0, |ee, bus, i, a, now| {
+    let v = ld8(ee, bus, a, now);
+    w64(ee, i.rt, v as u64)
+});
+load!(h_lh, 1, |ee, bus, i, a, now| {
+    let v = ld16(ee, bus, a, now);
+    w64(ee, i.rt, v as i16 as i64 as u64)
+});
+load!(h_lhu, 1, |ee, bus, i, a, now| {
+    let v = ld16(ee, bus, a, now);
+    w64(ee, i.rt, v as u64)
+});
+load!(h_lw, 3, |ee, bus, i, a, now| {
+    let v = ld32(ee, bus, a, now);
+    w32(ee, i.rt, v)
+});
+load!(h_lwu, 3, |ee, bus, i, a, now| {
+    let v = ld32(ee, bus, a, now);
+    w64(ee, i.rt, v as u64)
+});
+load!(h_ld, 7, |ee, bus, i, a, now| {
+    let v = ld64(ee, bus, a, now);
+    w64(ee, i.rt, v)
+});
+load!(h_lq, 0, |ee, bus, i, a, now| {
+    let v = ld128(ee, bus, a & !15, now);
+    ee.gpr[(i.rt & 31) as usize] = v
+});
+load!(h_lwc1, 3, |ee, bus, i, a, now| {
+    let v = ld32(ee, bus, a, now);
+    ee.fpr[(i.rt & 31) as usize] = v
+});
+
+macro_rules! store {
+    ($name:ident, $mask:expr, |$ee:ident, $bus:ident, $i:ident, $a:ident, $now:ident| $body:expr) => {
+        #[inline(always)]
+        fn $name($ee: &mut Ee, $bus: &mut Bus, $i: &Ins, $now: u64) -> u64 {
+            let $a = r32($ee, $i.rs).wrapping_add($i.imm);
+            if $a & $mask != 0 {
+                return addr_err($ee, $bus, $i, true, $a, $now);
+            }
+            $body;
+            $now + 2
+        }
+    };
+}
+store!(h_sb, 0, |ee, bus, i, a, now| {
+    let v = r32(ee, i.rt) as u8;
+    st8(ee, bus, a, v, now)
+});
+store!(h_sh, 1, |ee, bus, i, a, now| {
+    let v = r32(ee, i.rt) as u16;
+    st16(ee, bus, a, v, now)
+});
+store!(h_sw, 3, |ee, bus, i, a, now| {
+    let v = r32(ee, i.rt);
+    st32(ee, bus, a, v, now)
+});
+store!(h_sd, 7, |ee, bus, i, a, now| {
+    let v = r64(ee, i.rt);
+    st64(ee, bus, a, v, now)
+});
+store!(h_sq, 0, |ee, bus, i, a, now| {
+    let v = ee.gpr[(i.rt & 31) as usize];
+    st128(ee, bus, a & !15, v, now)
+});
+store!(h_swc1, 3, |ee, bus, i, a, now| {
+    let v = ee.fpr[(i.rt & 31) as usize];
+    st32(ee, bus, a, v, now)
+});
+
+/// Everything else: run the reference interpreter with the exact `step` state.
+#[inline(never)]
+fn h_generic(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    bus.sched.set_now(now);
+    ee.tick_count((now - ee.count_base) as u32);
+    ee.count_base = now;
+    let mut exit = i.flags & F_EXIT != 0;
+    if i.flags & F_MEM != 0 {
+        let a = r32(ee, i.rs).wrapping_add(i.imm);
+        if mem::is_io(a) {
+            exit |= i.flags & F_STORE != 0;
+            if is_sif(a) {
+                ee.iop_sync = true;
+            }
+            if !mem::io_is_idle_safe(a) {
+                ee.io_impure = true;
+            }
+        } else if i.flags & F_STORE != 0 {
+            let p = a & 0x1FFF_FFFF;
+            exit |= (p as usize) < RAM_SIZE && bus.code.has_code(p);
+        }
+    }
+    let pc = setup_state(ee, i);
+    let c = ee.execute_generic(bus, i.op);
+    ee.gpr[0] = 0;
+    if i.flags & F_BRANCH != 0 && ee.branch_pending {
+        // Branch (taken or not, non-likely or taken likely): the delay slot follows.
+        ee.blk_target = ee.next_pc;
+        ee.branch_pending = false;
+    } else if ee.pc != pc || ee.next_pc != pc.wrapping_add(4) || ee.branch_pending || ee.halted {
+        // Exception, nullified delay slot, ERET, HLE context switch, ...
+        hard_exit(ee);
+    } else if exit {
+        soft_exit(ee);
+    }
+    now + c as u64
+}
+
+// ---- dispatch -----------------------------------------------------------------------------
+
+// Handlers are selected through a `match` (one jump table, handlers inlined into the block
+// loop) rather than function pointers: in WebAssembly this avoids a `call_indirect` plus a
+// function prologue per guest instruction.
+macro_rules! handlers {
+    ($($name:ident),* $(,)?) => {
+        #[allow(non_camel_case_types, clippy::enum_variant_names)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(u8)]
+        pub(crate) enum H { $($name),* }
+
+        #[inline(always)]
+        fn dispatch(h: H, ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+            match h { $(H::$name => $name(ee, bus, i, now)),* }
+        }
+    };
+}
+handlers!(
+    h_generic, h_nop1, h_nop2, h_addiu, h_daddiu, h_slti, h_sltiu, h_andi, h_ori, h_xori, h_lui,
+    h_sll, h_srl, h_sra, h_sllv, h_srlv, h_srav, h_dsllv, h_dsrlv, h_dsrav, h_dsll, h_dsrl, h_dsra,
+    h_movz, h_movn, h_mfhi, h_mflo, h_mthi, h_mtlo, h_addu, h_subu, h_daddu, h_dsubu, h_and, h_or,
+    h_xor, h_nor, h_slt, h_sltu, h_mult, h_multu, h_div, h_divu, h_add, h_sub, h_dadd, h_dsub,
+    h_addi, h_daddi, h_beq, h_bne, h_blez, h_bgtz, h_bltz, h_bgez, h_beql, h_bnel, h_blezl,
+    h_bgtzl, h_bltzl, h_bgezl, h_bltzal, h_bgezal, h_bltzall, h_bgezall, h_j, h_jal, h_jr, h_jalr,
+    h_lb, h_lbu, h_lh, h_lhu, h_lw, h_lwu, h_ld, h_lq, h_lwc1, h_sb, h_sh, h_sw, h_sd, h_sq, h_swc1,
+);
+
+// ---- decoder ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Branch,
+    /// Ends the block after this instruction; cannot sit in a delay slot.
+    Term,
+}
+
+struct Dec {
+    ins: Ins,
+    kind: Kind,
+    pure_: bool,
+    wmask: u32,
+}
+
+fn decode(op: u32, pc: u32) -> Dec {
+    let rs = ((op >> 21) & 31) as u8;
+    let rt = ((op >> 16) & 31) as u8;
+    let rd = ((op >> 11) & 31) as u8;
+    let sa = ((op >> 6) & 31) as u8;
+    let simm = op as i16 as i32 as u32;
+    let mut d = Dec {
+        ins: Ins { h: H::h_generic, op, pc, imm: simm, rs, rt, rd, sa, flags: 0 },
+        kind: Kind::Plain,
+        pure_: false,
+        wmask: 0,
+    };
+    let btarget = pc.wrapping_add(4).wrapping_add(simm << 2);
+    macro_rules! set {
+        ($h:expr, $pure:expr, $w:expr) => {{
+            d.ins.h = $h;
+            d.pure_ = $pure;
+            d.wmask = $w;
+        }};
+    }
+    // Non-trapping ALU op writing `$r`: a write to r0 is a no-op.
+    macro_rules! alu {
+        ($h:expr, $r:expr) => {{
+            if $r == 0 {
+                set!(H::h_nop1, true, 0)
+            } else {
+                set!($h, true, 1u32 << $r)
+            }
+        }};
+    }
+    // Trapping op writing `$r` (r0 destination -> generic).
+    macro_rules! trap {
+        ($h:expr, $r:expr) => {{
+            if $r != 0 {
+                set!($h, true, 1u32 << $r)
+            }
+        }};
+    }
+    macro_rules! branch {
+        ($h:expr, $w:expr) => {{
+            d.ins.imm = btarget;
+            d.kind = Kind::Branch;
+            set!($h, true, $w)
+        }};
+    }
+    macro_rules! load {
+        ($h:expr) => {{
+            if rt != 0 {
+                set!($h, true, 1u32 << rt)
+            } else {
+                d.ins.flags |= F_MEM
+            }
+        }};
+    }
+    match op >> 26 {
+        0x00 => match op & 63 {
+            0x00 => alu!(H::h_sll, rd),
+            0x02 => alu!(H::h_srl, rd),
+            0x03 => alu!(H::h_sra, rd),
+            0x04 => alu!(H::h_sllv, rd),
+            0x06 => alu!(H::h_srlv, rd),
+            0x07 => alu!(H::h_srav, rd),
+            0x08 => {
+                d.kind = Kind::Branch;
+                set!(H::h_jr, true, 0)
+            }
+            0x09 => {
+                d.kind = Kind::Branch;
+                if rd == 0 {
+                    set!(H::h_jr, true, 0)
+                } else {
+                    set!(H::h_jalr, true, 1u32 << rd)
+                }
+            }
+            0x0A => alu!(H::h_movz, rd),
+            0x0B => alu!(H::h_movn, rd),
+            0x0C | 0x0D => {
+                // SYSCALL / BREAK (HLE syscalls may change interrupt state)
+                d.kind = Kind::Term;
+                d.ins.flags |= F_EXIT;
+            }
+            0x0F => set!(H::h_nop2, true, 0),      // SYNC
+            0x10 => alu!(H::h_mfhi, rd),
+            0x11 => set!(H::h_mthi, false, 0),
+            0x12 => alu!(H::h_mflo, rd),
+            0x13 => set!(H::h_mtlo, false, 0),
+            0x14 => alu!(H::h_dsllv, rd),
+            0x16 => alu!(H::h_dsrlv, rd),
+            0x17 => alu!(H::h_dsrav, rd),
+            0x18 => set!(H::h_mult, false, 0),
+            0x19 => set!(H::h_multu, false, 0),
+            0x1A => set!(H::h_div, false, 0),
+            0x1B => set!(H::h_divu, false, 0),
+            0x20 => trap!(H::h_add, rd),
+            0x21 => alu!(H::h_addu, rd),
+            0x22 => trap!(H::h_sub, rd),
+            0x23 => alu!(H::h_subu, rd),
+            0x24 => alu!(H::h_and, rd),
+            0x25 => alu!(H::h_or, rd),
+            0x26 => alu!(H::h_xor, rd),
+            0x27 => alu!(H::h_nor, rd),
+            0x2A => alu!(H::h_slt, rd),
+            0x2B => alu!(H::h_sltu, rd),
+            0x2C => trap!(H::h_dadd, rd),
+            0x2D => alu!(H::h_daddu, rd),
+            0x2E => trap!(H::h_dsub, rd),
+            0x2F => alu!(H::h_dsubu, rd),
+            0x38 => alu!(H::h_dsll, rd),
+            0x3A => alu!(H::h_dsrl, rd),
+            0x3B => alu!(H::h_dsra, rd),
+            0x3C => {
+                d.ins.sa = sa + 32;
+                alu!(H::h_dsll, rd)
+            }
+            0x3E => {
+                d.ins.sa = sa + 32;
+                alu!(H::h_dsrl, rd)
+            }
+            0x3F => {
+                d.ins.sa = sa + 32;
+                alu!(H::h_dsra, rd)
+            }
+            _ => {} // MFSA/MTSA, traps, reserved: generic
+        },
+        0x01 => match rt {
+            0x00 => branch!(H::h_bltz, 0),
+            0x01 => branch!(H::h_bgez, 0),
+            0x02 => branch!(H::h_bltzl, 0),
+            0x03 => branch!(H::h_bgezl, 0),
+            0x10 => branch!(H::h_bltzal, 1 << 31),
+            0x11 => branch!(H::h_bgezal, 1 << 31),
+            0x12 => branch!(H::h_bltzall, 1 << 31),
+            0x13 => branch!(H::h_bgezall, 1 << 31),
+            _ => {} // traps, MTSAB/MTSAH: generic
+        },
+        0x02 | 0x03 => {
+            d.ins.imm = (pc.wrapping_add(4) & 0xF000_0000) | ((op & 0x03FF_FFFF) << 2);
+            d.kind = Kind::Branch;
+            if op >> 26 == 2 {
+                set!(H::h_j, true, 0)
+            } else {
+                set!(H::h_jal, true, 1 << 31)
+            }
+        }
+        0x04 => branch!(H::h_beq, 0),
+        0x05 => branch!(H::h_bne, 0),
+        0x06 => branch!(H::h_blez, 0),
+        0x07 => branch!(H::h_bgtz, 0),
+        0x14 => branch!(H::h_beql, 0),
+        0x15 => branch!(H::h_bnel, 0),
+        0x16 => branch!(H::h_blezl, 0),
+        0x17 => branch!(H::h_bgtzl, 0),
+        0x08 => trap!(H::h_addi, rt),
+        0x09 => alu!(H::h_addiu, rt),
+        0x0A => alu!(H::h_slti, rt),
+        0x0B => alu!(H::h_sltiu, rt),
+        0x0C => {
+            d.ins.imm = op & 0xFFFF;
+            alu!(H::h_andi, rt)
+        }
+        0x0D => {
+            d.ins.imm = op & 0xFFFF;
+            alu!(H::h_ori, rt)
+        }
+        0x0E => {
+            d.ins.imm = op & 0xFFFF;
+            alu!(H::h_xori, rt)
+        }
+        0x0F => {
+            d.ins.imm = op << 16;
+            alu!(H::h_lui, rt)
+        }
+        0x10 => {
+            // COP0: always through the interpreter, always ends the block.
+            d.ins.flags |= F_EXIT;
+            d.kind = if rs == 0x08 { Kind::Branch } else { Kind::Term };
+        }
+        0x11 => {
+            if rs == 0x08 {
+                d.kind = Kind::Branch; // BC1x
+            }
+        }
+        0x12 => {
+            if rs == 0x08 {
+                d.kind = Kind::Branch; // BC2x
+            } else if rs == 0x06 || (rs >= 0x10 && matches!(op & 63, 0x38 | 0x39)) {
+                d.ins.flags |= F_EXIT; // CTC2 (may start VU1), VCALLMS/VCALLMSR
+            }
+        }
+        0x18 => trap!(H::h_daddi, rt),
+        0x19 => alu!(H::h_daddiu, rt),
+        0x1A | 0x1B | 0x22 | 0x26 | 0x36 => d.ins.flags |= F_MEM, // LDL LDR LWL LWR LQC2
+        0x2A | 0x2C | 0x2D | 0x2E | 0x3E => d.ins.flags |= F_MEM | F_STORE, // SWL SDL SDR SWR SQC2
+        0x1E => load!(H::h_lq),
+        0x20 => load!(H::h_lb),
+        0x21 => load!(H::h_lh),
+        0x23 => load!(H::h_lw),
+        0x24 => load!(H::h_lbu),
+        0x25 => load!(H::h_lhu),
+        0x27 => load!(H::h_lwu),
+        0x37 => load!(H::h_ld),
+        0x31 => set!(H::h_lwc1, false, 0),
+        0x1F => set!(H::h_sq, false, 0),
+        0x28 => set!(H::h_sb, false, 0),
+        0x29 => set!(H::h_sh, false, 0),
+        0x2B => set!(H::h_sw, false, 0),
+        0x3F => set!(H::h_sd, false, 0),
+        0x39 => set!(H::h_swc1, false, 0),
+        0x2F | 0x33 => set!(H::h_nop1, true, 0), // CACHE, PREF
+        _ => {}                               // MMI, reserved: generic
+    }
+    d
+}
+
+// ---- execution ----------------------------------------------------------------------------
+
+impl Ee {
+    /// Run predecoded blocks back to back and return the EE cycles consumed (or execute a
+    /// single instruction / interrupt entry through `step` when no block applies). The
+    /// scheduler clock is NOT advanced (the caller does that, as with `step`).
+    ///
+    /// * `limit`: execution stops at the first instruction boundary at or after this cycle
+    ///   (the next scheduler event) - the same boundary at which a `step` loop stops.
+    /// * `budget`: no new block is started once this many cycles have run (IOP quantum).
+    /// * `idle_cap`: maximum cycles one idle-loop fast-forward may cover.
+    ///
+    /// Interrupts are checked once on entry; chaining further blocks without re-checking is
+    /// exact because every instruction that can change Status or an interrupt line ends the
+    /// chain, events only happen at `limit`, and the IOP only runs between calls.
+    pub fn run(&mut self, bus: &mut Bus, limit: u64, budget: u64, idle_cap: u64) -> u32 {
+        if let Some(c) = self.check_interrupts(bus) {
+            self.tick_count(c);
+            return c;
+        }
+        if self.block_max == 0 || self.branch_pending {
+            return self.step(bus);
+        }
+        let start = bus.sched.now();
+        // Stop where `step` would see Count reach Compare with the timer interrupt enabled.
+        // (Count advances in lock-step with the clock; MTC0 Count/Compare ends the chain.)
+        let mut lim = limit;
+        if !bus.hle.enabled {
+            let st = self.cop0[STATUS];
+            if st & (ST_IE | ST_EXL | ST_ERL | ST_EIE) == (ST_IE | ST_EIE) && st & ST_IM7 != 0 {
+                let d = self.cop0[COMPARE].wrapping_sub(self.cop0[COUNT]);
+                let d = if d == 0 { 1u64 << 32 } else { d as u64 };
+                lim = lim.min(start + d);
+            }
+        }
+        let stop = lim.min(start.saturating_add(budget)).min(start + MAX_SKIP);
+        self.count_base = start;
+        let mut arena = std::mem::take(&mut self.blocks.arena);
+        let mut now = start;
+        let mut first = true;
+        loop {
+            let Some(e) = self.lookup(bus, self.pc, &mut arena) else {
+                if first {
+                    self.blocks.arena = arena;
+                    return self.step(bus);
+                }
+                break;
+            };
+            first = false;
+            let idle;
+            let bstart = now;
+            (now, idle) = self.exec(bus, &arena, e, now, lim);
+            if let Some(same) = idle {
+                let m = &mut self.blocks.map[(e.pc >> 2) as usize & MAP_MASK];
+                m.fails = if same { 0 } else { m.fails + 1 };
+            }
+            let idle = idle == Some(true);
+            if idle {
+                // Fast-forward whole iterations up to just before the stop point; the last
+                // partial iteration runs normally (next call) and stops exactly at `lim`.
+                let iter = now - bstart;
+                let cap = lim.min(start.saturating_add(idle_cap)).min(start + MAX_SKIP);
+                if iter > 0 && now < cap {
+                    let skip = (cap - now - 1) / iter * iter;
+                    if skip > 0 {
+                        now += skip;
+                        self.stats.idle_skips += 1;
+                        self.stats.idle_cycles += skip;
+                    }
+                }
+                break;
+            }
+            if self.blk_limit == 0 || self.iop_sync || self.halted || now >= stop {
+                break; // soft/hard exit (let the run loop re-evaluate), limit or budget
+            }
+        }
+        self.blocks.arena = arena;
+        self.tick_count((now - self.count_base) as u32);
+        bus.sched.set_now(start);
+        (now - start) as u32
+    }
+
+    fn lookup(&mut self, bus: &mut Bus, pc: u32, arena: &mut Vec<Ins>) -> Option<Entry> {
+        if pc & 3 != 0 || pc >= 0xFFFF_8000 || self.branch_pending {
+            return None;
+        }
+        let p = pc & 0x1FFF_FFFF;
+        let ram = (p as usize) < RAM_SIZE;
+        let gen = if ram {
+            bus.code.gen(p)
+        } else if p >= BIOS_BASE && ((p - BIOS_BASE) as usize) < bus.bios.len() {
+            0
+        } else {
+            return None;
+        };
+        if self.blocks.map.is_empty() {
+            self.blocks.map = vec![EMPTY; MAP_MASK + 1];
+            *arena = Vec::with_capacity(ARENA_CAP);
+        }
+        let idx = (pc >> 2) as usize & MAP_MASK;
+        let e = self.blocks.map[idx];
+        if e.pc == pc {
+            if e.gen == gen {
+                return (e.len > 0).then_some(e);
+            }
+            if e.len > 0 && same_code(bus, &arena[e.start as usize..e.start as usize + e.len as usize]) {
+                let mut e = e;
+                e.gen = bus.code.mark(p);
+                self.blocks.map[idx] = e;
+                self.stats.revalidated += 1;
+                return Some(e);
+            }
+        }
+        if arena.len() + self.block_max + 2 > ARENA_CAP {
+            self.blocks.map.fill(EMPTY);
+            arena.clear();
+            self.stats.flushes += 1;
+        }
+        let e = self.build(bus, pc, ram, arena);
+        self.blocks.map[idx] = e;
+        (e.len > 0).then_some(e)
+    }
+
+    fn build(&mut self, bus: &mut Bus, pc: u32, ram: bool, arena: &mut Vec<Ins>) -> Entry {
+        self.stats.decoded += 1;
+        let p = pc & 0x1FFF_FFFF;
+        let gen = if ram { bus.code.mark(p) } else { 0 };
+        let start = arena.len();
+        let mut pure_ = true;
+        let mut wmask = 0u32;
+        let page = pc >> PAGE_SHIFT;
+        let mut a = pc;
+        loop {
+            if arena.len() - start >= self.block_max || a >> PAGE_SHIFT != page {
+                break;
+            }
+            let d = decode(mem::rd32(bus, a), a);
+            match d.kind {
+                Kind::Plain => {
+                    arena.push(d.ins);
+                    pure_ &= d.pure_;
+                    wmask |= d.wmask;
+                    a = a.wrapping_add(4);
+                }
+                Kind::Term => {
+                    arena.push(d.ins);
+                    pure_ = false;
+                    break;
+                }
+                Kind::Branch => {
+                    let ds = a.wrapping_add(4);
+                    if ds >> PAGE_SHIFT != page {
+                        break;
+                    }
+                    let mut slot = decode(mem::rd32(bus, ds), ds);
+                    if slot.kind != Kind::Plain {
+                        break;
+                    }
+                    let mut br = d.ins;
+                    br.flags |= F_BRANCH;
+                    slot.ins.flags |= F_DELAY;
+                    arena.push(br);
+                    arena.push(slot.ins);
+                    pure_ &= d.pure_ && slot.pure_;
+                    wmask |= d.wmask | slot.wmask;
+                    break;
+                }
+            }
+        }
+        let len = arena.len() - start;
+        if wmask.count_ones() as usize > MAX_WREGS {
+            pure_ = false;
+        }
+        Entry { pc, gen, start: start as u32, len: len as u16, pure_, wmask, fails: 0 }
+    }
+
+    /// Execute one block starting at cycle `now`; returns the cycle after its last executed
+    /// instruction and whether it proved to be an idle loop (see `system.rs`).
+    #[inline(always)]
+    fn exec(&mut self, bus: &mut Bus, arena: &[Ins], e: Entry, now: u64, lim: u64) -> (u64, Option<bool>) {
+        self.blk_limit = lim;
+        self.blk_hard = false;
+
+        // Idle detection: snapshot the registers a pure loop body writes.
+        let idle = e.pure_ && self.idle_skip && e.fails < IDLE_GIVE_UP;
+        let mut snap = [0u128; MAX_WREGS];
+        if idle {
+            self.io_impure = false;
+            let mut m = e.wmask;
+            let mut k = 0;
+            while m != 0 {
+                snap[k] = self.gpr[m.trailing_zeros() as usize];
+                m &= m - 1;
+                k += 1;
+            }
+        }
+
+        let ins = &arena[e.start as usize..e.start as usize + e.len as usize];
+        let n = ins.len();
+        let mut now = now;
+        let mut k = 0;
+        loop {
+            let i = &ins[k];
+            now = dispatch(i.h, self, bus, i, now);
+            k += 1;
+            if now >= self.blk_limit || k >= n {
+                break;
+            }
+        }
+        let last = &ins[k - 1];
+        if !self.blk_hard {
+            self.cur_pc = last.pc;
+            if last.flags & F_BRANCH != 0 {
+                // Stopped between a branch and its delay slot: `step` runs the slot.
+                self.pc = last.pc.wrapping_add(4);
+                self.next_pc = self.blk_target;
+                self.branch_pending = true;
+                self.in_delay_slot = false;
+            } else if last.flags & F_DELAY != 0 {
+                self.pc = self.blk_target;
+                self.next_pc = self.blk_target.wrapping_add(4);
+                self.branch_pending = false;
+                self.in_delay_slot = true;
+            } else {
+                self.pc = last.pc.wrapping_add(4);
+                self.next_pc = last.pc.wrapping_add(8);
+                self.branch_pending = false;
+                self.in_delay_slot = false;
+            }
+        }
+        self.stats.blocks += 1;
+        self.stats.instrs += k as u64;
+
+        // Idle loop: the whole pure body ran, branched back to its own start, read no
+        // time-dependent device register and left every register it writes unchanged.
+        let mut is_idle = None;
+        if idle && !self.blk_hard && k == n && self.pc == e.pc && !self.io_impure {
+            let mut m = e.wmask;
+            let mut j = 0;
+            let mut same = true;
+            while m != 0 {
+                same &= snap[j] == self.gpr[m.trailing_zeros() as usize];
+                m &= m - 1;
+                j += 1;
+            }
+            is_idle = Some(same);
+        }
+        (now, is_idle)
+    }
+}
+
+fn same_code(bus: &Bus, ins: &[Ins]) -> bool {
+    ins.iter().all(|i| {
+        let p = (i.pc & 0x1FFF_FFFF) as usize;
+        bus.ram.get(p..p + 4).is_some_and(|b| u32::from_le_bytes(b.try_into().unwrap()) == i.op)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cop0::{CAUSE, CAUSE_BD, EPC, ST_BEV};
+    use super::*;
+
+    const BASE: u32 = 0x8000_1000;
+    fn i(opc: u32, rs: u32, rt: u32, imm: i32) -> u32 {
+        (opc << 26) | (rs << 21) | (rt << 16) | (imm as u32 & 0xFFFF)
+    }
+    fn addiu(rt: u32, rs: u32, imm: i32) -> u32 {
+        i(0x09, rs, rt, imm)
+    }
+    fn sw(rt: u32, off: i32, base: u32) -> u32 {
+        i(0x2B, base, rt, off)
+    }
+    fn j(t: u32) -> u32 {
+        (2 << 26) | ((t >> 2) & 0x03FF_FFFF)
+    }
+
+    fn setup(prog: &[u32]) -> (Ee, Bus) {
+        let mut ee = Ee::new();
+        let mut bus = Bus::new();
+        for (k, w) in prog.iter().enumerate() {
+            bus.write32(BASE + 4 * k as u32, *w);
+        }
+        ee.cop0[STATUS] = 0;
+        ee.set_pc(BASE);
+        (ee, bus)
+    }
+
+    /// Run blocks until `pc == end` (at most `n` calls).
+    fn run_to(ee: &mut Ee, bus: &mut Bus, end: u32, n: usize) {
+        for _ in 0..n {
+            if ee.pc == end {
+                return;
+            }
+            let c = ee.run(bus, u64::MAX, u64::MAX, 0);
+            bus.sched.advance(c as u64);
+        }
+    }
+
+    #[test]
+    fn store_then_execute_next_instruction() {
+        // sw r2, 8(r1) overwrites the instruction two words later, inside the same block.
+        let (mut ee, mut bus) = setup(&[sw(2, 8, 1), 0, addiu(3, 0, 1), addiu(4, 0, 9), j(BASE + 16), 0]);
+        ee.gpr[1] = BASE as u128;
+        ee.gpr[2] = addiu(3, 0, 7) as u128;
+        run_to(&mut ee, &mut bus, BASE + 16, 10);
+        assert_eq!(ee.gpr[3], 7, "the overwritten instruction executed in its new form");
+        assert_eq!(ee.gpr[4], 9);
+        assert!(ee.stats.blocks >= 2, "store into decoded code ended the block");
+    }
+
+    #[test]
+    fn external_overwrite_and_same_page_data_writes() {
+        // loop: addiu r3, r3, 1 ; addiu r5, r5, 1 ; bne r5, r6, loop ; nop ; j self ; nop
+        let prog = [addiu(3, 3, 1), addiu(5, 5, 1), i(0x05, 5, 6, -3), 0, j(BASE + 16), 0];
+        let (mut ee, mut bus) = setup(&prog);
+        ee.gpr[6] = 4;
+        run_to(&mut ee, &mut bus, BASE + 16, 100);
+        assert_eq!(ee.gpr[3], 4);
+        // A data write into the same page: blocks are re-validated, not re-decoded.
+        let decoded = ee.stats.decoded;
+        bus.write32(BASE + 0x800, 0x1234);
+        ee.set_pc(BASE);
+        ee.gpr[5] = 0;
+        run_to(&mut ee, &mut bus, BASE + 16, 100);
+        assert_eq!(ee.gpr[3], 8);
+        assert_eq!(ee.stats.decoded, decoded);
+        assert!(ee.stats.revalidated > 0);
+        // Overwrite an instruction from outside (as a loader would): new behaviour.
+        bus.write32(BASE, addiu(3, 3, 100));
+        ee.set_pc(BASE);
+        ee.gpr[5] = 0;
+        run_to(&mut ee, &mut bus, BASE + 16, 100);
+        assert_eq!(ee.gpr[3], 408);
+        // DMA-style writes (no CPU store) invalidate too.
+        let w = addiu(3, 3, 1000).to_le_bytes();
+        bus.ram[0x1000..0x1004].copy_from_slice(&w);
+        bus.code.note_write_range(0x1000, 16);
+        ee.set_pc(BASE);
+        ee.gpr[5] = 0;
+        run_to(&mut ee, &mut bus, BASE + 16, 100);
+        assert_eq!(ee.gpr[3], 4408);
+    }
+
+    #[test]
+    fn exceptions_inside_blocks() {
+        // Faulting load in a delay slot: EPC = branch, BD set.
+        let (mut ee, mut bus) = setup(&[i(0x04, 0, 0, 4), i(0x23, 1, 3, 2)]);
+        ee.gpr[1] = 0x2000;
+        ee.cop0[STATUS] = ST_BEV;
+        let c = ee.run(&mut bus, u64::MAX, u64::MAX, 0);
+        assert_eq!(c, 1 + 4);
+        assert_eq!(ee.pc, 0xBFC0_0380);
+        assert_eq!(ee.cop0[EPC], BASE);
+        assert!(ee.cop0[CAUSE] & CAUSE_BD != 0);
+        // Misaligned load in the middle of a block: EPC = the load, earlier work done.
+        let (mut ee, mut bus) = setup(&[addiu(2, 0, 5), i(0x23, 1, 3, 2), addiu(4, 0, 1)]);
+        ee.gpr[1] = 0x2000;
+        let c = ee.run(&mut bus, u64::MAX, u64::MAX, 0);
+        assert_eq!(c, 1 + 4);
+        assert_eq!(ee.gpr[2], 5);
+        assert_eq!(ee.gpr[4], 0);
+        assert_eq!(ee.cop0[EPC], BASE + 4);
+        assert_eq!(ee.cop0[CAUSE] & CAUSE_BD, 0);
+        assert_eq!(ee.pc, 0x8000_0180);
+        assert_eq!(ee.cop0[COUNT], 5);
+    }
+
+    #[test]
+    fn limit_stops_between_branch_and_delay_slot() {
+        // addiu ; beq (taken) ; delay addiu ; ... target
+        let prog = [addiu(2, 0, 1), i(0x04, 0, 0, 2), addiu(3, 0, 2), addiu(4, 0, 3), addiu(5, 0, 4)];
+        let (mut ee, mut bus) = setup(&prog);
+        let c = ee.run(&mut bus, 2, u64::MAX, 0);
+        assert_eq!(c, 2);
+        assert!(ee.branch_pending && ee.pc == BASE + 8 && ee.next_pc == BASE + 16);
+        bus.sched.advance(2);
+        // The delay slot runs through `step`, then execution continues at the target.
+        let c = ee.run(&mut bus, u64::MAX, u64::MAX, 0);
+        bus.sched.advance(c as u64);
+        assert!(ee.in_delay_slot && ee.pc == BASE + 16 && ee.gpr[3] == 2);
+        let c = ee.run(&mut bus, u64::MAX, 1, 0);
+        bus.sched.advance(c as u64);
+        assert_eq!((ee.gpr[4], ee.gpr[5]), (0, 4));
+    }
+
+    /// Differential fuzz: random programs (ALU, mult/div, HI/LO, loads/stores incl. unaligned
+    /// and faulting ones, all branch kinds with delay slots, J/JAL) run through `step` and
+    /// through the block engine must end in identical states at the same cycle.
+    #[test]
+    fn fuzz_block_vs_step() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const DATA: u32 = 0x8002_0000;
+        const N: u32 = 96;
+        let handler = [
+            (0x10 << 26) | (26 << 16) | (14 << 11),            // mfc0 k0, EPC
+            addiu(26, 26, 4),                                  // skip the faulting instruction
+            (0x10 << 26) | (4 << 21) | (26 << 16) | (14 << 11), // mtc0 k0, EPC
+            (0x10 << 26) | (0x10 << 21) | 0x18,                // eret
+        ];
+        let mut total_blocks = 0;
+        for round in 0..1000 {
+            let mut prog = Vec::new();
+            for k in 0..N {
+                let r = rnd();
+                let rd = 3 + (r >> 8) as u32 % 29; // never r0/r1/r2
+                let rs = (r >> 16) as u32 % 32;
+                let rt = (r >> 24) as u32 % 32;
+                let imm = (r >> 32) as i32 as i16 as i32;
+                let w = match r % 8 {
+                    0 | 1 => {
+                        const F: [u32; 37] = [
+                            0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16,
+                            0x17, 0x18, 0x19, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A,
+                            0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x38, 0x3A, 0x3B, 0x3C,
+                        ];
+                        let f = F[(r >> 40) as usize % F.len()];
+                        (rs << 21) | (rt << 16) | (rd << 11) | (((r >> 48) as u32 & 31) << 6) | f
+                    }
+                    2 | 3 => {
+                        const O: [u32; 11] = [0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x0F];
+                        i(O[(r >> 40) as usize % O.len()], rs, rd, imm)
+                    }
+                    4 => {
+                        // loads relative to r1 (data), some unaligned / faulting
+                        const O: [u32; 13] = [0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x37, 0x1E, 0x31, 0x1A, 0x1B, 0x22, 0x26];
+                        i(O[(r >> 40) as usize % O.len()], 1, rd, (imm & 0xFF) as i32)
+                    }
+                    5 => {
+                        const O: [u32; 10] = [0x28, 0x29, 0x2B, 0x3F, 0x1F, 0x39, 0x2A, 0x2E, 0x2C, 0x2D];
+                        i(O[(r >> 40) as usize % O.len()], 1, rt, (imm & 0xFF) as i32)
+                    }
+                    6 => {
+                        // branch within the program (target = any instruction)
+                        let t = (r >> 40) as u32 % N;
+                        let off = t as i32 - (k as i32 + 1);
+                        match (r >> 52) % 12 {
+                            0 => i(0x04, rs, rt, off),
+                            1 => i(0x05, rs, rt, off),
+                            2 => i(0x06, rs, 0, off),
+                            3 => i(0x07, rs, 0, off),
+                            4 => i(0x14, rs, rt, off),
+                            5 => i(0x15, rs, rt, off),
+                            6 => i(0x16, rs, 0, off),
+                            7 => i(0x17, rs, 0, off),
+                            8 => i(1, rs, [0, 1, 2, 3][(r >> 60) as usize % 4], off),
+                            9 => i(1, rs, [0x10, 0x11, 0x12, 0x13][(r >> 60) as usize % 4], off),
+                            10 => j(BASE + 4 * t),
+                            _ => (3 << 26) | (((BASE + 4 * t) >> 2) & 0x03FF_FFFF),
+                        }
+                    }
+                    _ => 0,
+                };
+                prog.push(w);
+            }
+            prog.push(j(BASE));
+            prog.push(0);
+            let mk = || {
+                let (mut ee, mut bus) = setup(&prog);
+                for (k, w) in handler.iter().enumerate() {
+                    bus.write32(0x8000_0180 + 4 * k as u32, *w);
+                }
+                for k in 0..64 {
+                    bus.write32(DATA + 4 * k, (k * 0x9E37_79B9) ^ 0xA5A5_0000);
+                }
+                let mut s = 0x0F0F_1234_5678u64 ^ round;
+                for r in 3..32 {
+                    s = s.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                    ee.gpr[r] = (s as u128) << 64 | (s >> (r % 40)) as u128;
+                }
+                ee.gpr[1] = DATA as u128;
+                ee.hi = 0x55;
+                ee.lo = 0xAA;
+                (ee, bus)
+            };
+            const C: u64 = 4000;
+            let (mut a, mut abus) = mk();
+            while abus.sched.now() < C {
+                let c = a.step(&mut abus);
+                abus.sched.advance(c as u64);
+            }
+            let (mut b, mut bbus) = mk();
+            while bbus.sched.now() < C {
+                let c = b.run(&mut bbus, C, u64::MAX, u64::MAX);
+                bbus.sched.advance(c as u64);
+            }
+            let ctx = format!("round {round}");
+            assert_eq!(abus.sched.now(), bbus.sched.now(), "{ctx}: cycles");
+            assert_eq!((a.pc, a.next_pc, a.branch_pending), (b.pc, b.next_pc, b.branch_pending), "{ctx}: pc");
+            assert_eq!(a.gpr, b.gpr, "{ctx}: gpr");
+            assert_eq!((a.hi, a.lo, a.fpr), (b.hi, b.lo, b.fpr), "{ctx}: hi/lo/fpr");
+            assert_eq!(a.cop0, b.cop0, "{ctx}: cop0");
+            assert_eq!(&abus.ram[0x2_0000..0x2_0200], &bbus.ram[0x2_0000..0x2_0200], "{ctx}: data");
+            total_blocks += b.stats.blocks;
+        }
+        assert!(total_blocks > 10_000, "{total_blocks}");
+    }
+}

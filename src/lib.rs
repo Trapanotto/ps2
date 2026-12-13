@@ -1,0 +1,21 @@
+//! PS2 emulator core (cycle-counted interpreter + event scheduler).
+//!
+//! Ownership: `System { ee: Ee, bus: Bus }`. `Bus` owns RAM and every device.
+//! Time base: EE cycles (294.912 MHz), kept in `bus.sched`.
+
+pub mod bus;
+pub mod dmac;
+pub mod ee;
+pub mod elf;
+pub mod gif;
+pub mod gs;
+pub mod hle;
+pub mod intc;
+pub mod iop;
+pub mod scheduler;
+pub mod system;
+pub mod sif;
+pub mod timers;
+pub mod vif;
+pub mod vu;
+pub mod wasm_api;

@@ -1,0 +1,3 @@
+/target
+/web/ps2_core.wasm
+*.bin

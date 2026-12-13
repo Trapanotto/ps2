@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS2-Emulator</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #2a313c;
+    --text: #e6edf3;
+    --muted: #8b96a5;
+    --accent: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+  }
+  main {
+    max-width: 1000px;
+    margin: 0 auto;
+    padding: 20px 16px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 14px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .screen-wrap { display: flex; justify-content: center; }
+  canvas#screen {
+    display: block;
+    width: min(100%, 960px);
+    height: auto;
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    image-rendering: pixelated;
+  }
+  .status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .status b { color: var(--text); font-weight: 600; }
+  .note { margin: -6px 0 0; color: var(--muted); font-size: 12.5px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .panel h2 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 16px; margin: 0; }
+  .legend div { display: flex; justify-content: space-between; gap: 8px; }
+  .legend dt { color: var(--muted); }
+  .legend dd { margin: 0; }
+  kbd {
+    font-family: ui-monospace, Consolas, monospace;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+  pre#tty {
+    margin: 0;
+    height: 260px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #c9d1d9;
+  }
+  pre#tty .iop { color: #7ee2b8; }
+  #dropOverlay {
+    position: fixed;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(13, 17, 23, .82);
+    border: 3px dashed var(--accent);
+    font-size: 20px;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #dropOverlay.show { display: flex; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>PS2-Emulator</h1>
+    <div class="buttons">
+      <button id="loadBtn" type="button">ELF laden</button>
+      <button id="biosBtn" type="button">BIOS laden</button>
+      <button id="demo" type="button">Demo starten</button>
+      <button id="pause" type="button">Pause/Weiter</button>
+      <button id="reset" type="button">Reset</button>
+      <input id="file" type="file" accept=".elf,application/octet-stream" hidden>
+      <input id="biosFile" type="file" accept=".bin,.rom,application/octet-stream" hidden>
+    </div>
+  </header>
+  <p class="note">BIOS-Dateien werden nur lokal im Browser verarbeitet. Verwende ausschließlich den Dump deiner eigenen Konsole.</p>
+
+  <div class="screen-wrap">
+    <canvas id="screen" width="640" height="448"></canvas>
+  </div>
+
+  <div class="status" id="status">
+    <span>Zustand: <b id="stState">–</b></span>
+    <span>FPS: <b id="stFps">–</b></span>
+    <span>Geschwindigkeit: <b id="stSpeed">–</b></span>
+    <span>EE-PC: <b id="stPc">–</b></span>
+    <span>IOP-PC: <b id="stIopPc">–</b></span>
+    <span>Zyklen: <b id="stCycles">–</b></span>
+  </div>
+
+  <section class="panel">
+    <h2>Tastenbelegung (DualShock)</h2>
+    <dl class="legend">
+      <div><dt>Pfeiltasten</dt><dd>D-Pad</dd></div>
+      <div><dt><kbd>X</kbd></dt><dd>Kreuz</dd></div>
+      <div><dt><kbd>C</kbd></dt><dd>Kreis</dd></div>
+      <div><dt><kbd>S</kbd></dt><dd>Viereck</dd></div>
+      <div><dt><kbd>D</kbd></dt><dd>Dreieck</dd></div>
+      <div><dt><kbd>Q</kbd></dt><dd>L1</dd></div>
+      <div><dt><kbd>W</kbd></dt><dd>R1</dd></div>
+      <div><dt><kbd>Enter</kbd></dt><dd>Start</dd></div>
+      <div><dt><kbd>Shift</kbd></dt><dd>Select</dd></div>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <h2>Emulator-Ausgabe (TTY)</h2>
+    <pre id="tty" aria-live="polite"></pre>
+  </section>
+</main>
+
+<div id="dropOverlay">ELF (.elf) oder BIOS (.bin/.rom) hier ablegen</div>
+
+<script type="module" src="./main.js"></script>
+</body>
+</html>

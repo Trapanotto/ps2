@@ -1,0 +1,284 @@
+// UI logic on the main thread. The emulator core runs in worker.js.
+
+const LOG_MAX_LINES = 2000;
+
+// DualShock bit per physical key (KeyboardEvent.code, layout independent).
+const KEY_BITS = {
+  ArrowUp: 4,     // D-Pad Up
+  ArrowRight: 5,  // D-Pad Right
+  ArrowDown: 6,   // D-Pad Down
+  ArrowLeft: 7,   // D-Pad Left
+  KeyX: 14,       // Cross
+  KeyC: 13,       // Circle
+  KeyS: 15,       // Square
+  KeyD: 12,       // Triangle
+  KeyQ: 10,       // L1
+  KeyW: 11,       // R1
+  Enter: 3,       // Start
+  NumpadEnter: 3, // Start
+  ShiftLeft: 0,   // Select
+  ShiftRight: 0,  // Select
+};
+const ARROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+const ELF_EXT = /\.elf$/i;
+const BIOS_EXT = /\.(bin|rom)$/i;
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('screen');
+const ctx = canvas.getContext('2d');
+const fileInput = $('file');
+const biosInput = $('biosFile');
+const demoBtn = $('demo');
+const pauseBtn = $('pause');
+const resetBtn = $('reset');
+const logEl = $('tty');
+const overlay = $('dropOverlay');
+const el = {
+  state: $('stState'),
+  fps: $('stFps'),
+  speed: $('stSpeed'),
+  pc: $('stPc'),
+  iopPc: $('stIopPc'),
+  cycles: $('stCycles'),
+};
+
+let logLines = 0;
+let iopAtLineStart = true;
+let lastName = '';
+let paused = false;
+let buttons = 0;
+
+const worker = new Worker('./worker.js', { type: 'module' });
+worker.onmessage = (ev) => onWorkerMessage(ev.data);
+worker.onerror = (ev) => appendLog(`[fehler] Worker: ${ev.message || 'unbekannter Fehler'}\n`);
+
+// ---- log ------------------------------------------------------------------
+
+function countNewlines(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+// Each chunk becomes one <span>; the log is capped at LOG_MAX_LINES lines by
+// dropping the oldest spans.
+function appendLog(text, cls = '') {
+  if (!text) return;
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = text;
+  span._lines = countNewlines(text);
+  logEl.append(span);
+  logLines += span._lines;
+  while (logLines > LOG_MAX_LINES && logEl.firstChild) {
+    const old = logEl.firstChild;
+    logLines -= old._lines || 0;
+    old.remove();
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// Adds "[IOP] " at the start of every line. Tracks whether the chunk starts
+// mid-line, because the IOP output arrives in arbitrary chunks.
+function prefixIopLines(text) {
+  const parts = text.split('\n');
+  let out = '';
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i > 0) {
+      out += '\n';
+      iopAtLineStart = true;
+    }
+    if (part === '' && i === parts.length - 1) break; // nothing after the last newline yet
+    if (iopAtLineStart) {
+      out += '[IOP] ';
+      iopAtLineStart = false;
+    }
+    out += part;
+  }
+  return out;
+}
+
+// ---- worker messages --------------------------------------------------------
+
+function onWorkerMessage(msg) {
+  switch (msg.type) {
+    case 'ready':
+      appendLog('[system] Emulatorkern bereit.\n');
+      break;
+    case 'frame':
+      drawFrame(msg);
+      break;
+    case 'tty':
+      if (msg.source === 'iop') appendLog(prefixIopLines(msg.text), 'iop');
+      else appendLog(msg.text, 'ee');
+      break;
+    case 'stats':
+      updateStats(msg);
+      break;
+    case 'loaded':
+      if (msg.kind === 'bios') {
+        if (msg.ok) appendLog(`[lader] BIOS ${lastName || ''} gebootet.\n`);
+        else appendLog('[lader] BIOS konnte nicht gebootet werden.\n');
+      } else if (msg.ok) {
+        appendLog(`[lader] ${lastName || 'Programm'} geladen (${msg.size} Bytes).\n`);
+      } else {
+        appendLog('[lader] ELF konnte nicht geladen werden.\n');
+      }
+      break;
+    case 'log':
+      appendLog(msg.text);
+      break;
+    case 'error':
+      appendLog(`\n[fehler] ${msg.message}\n`);
+      break;
+    default:
+      appendLog(`[worker] unbekannte Nachricht: ${msg.type}\n`);
+  }
+}
+
+function drawFrame({ rgba, width, height }) {
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+}
+
+function stateText(s) {
+  if (s.errored) return 'Fehler';
+  if (!s.hasProgram) return 'kein Programm';
+  if (s.paused) return 'pausiert';
+  if (s.halted) return 'angehalten';
+  return 'läuft';
+}
+
+const hex32 = (v) => `0x${(v >>> 0).toString(16).padStart(8, '0')}`;
+
+function updateStats(s) {
+  paused = s.paused;
+  pauseBtn.textContent = paused ? 'Weiter' : 'Pause';
+  el.state.textContent = stateText(s);
+  el.fps.textContent = s.fps.toFixed(1);
+  el.speed.textContent = `${s.speed.toFixed(1)} %`;
+  el.pc.textContent = hex32(s.pc);
+  // The IOP only runs meaningfully under a BIOS boot.
+  el.iopPc.textContent = s.bios && s.hasProgram && !s.errored ? hex32(s.iopPc) : '–';
+  el.cycles.textContent = Math.round(s.cycles).toLocaleString('de-DE');
+}
+
+// ---- loading ----------------------------------------------------------------
+
+function sendImage(type, buf, name, label) {
+  lastName = name;
+  appendLog(`[lader] lade ${label} ${name} (${buf.byteLength} Bytes) ...\n`);
+  worker.postMessage({ type, data: buf }, [buf]);
+}
+
+// kind: 'elf' | 'bios'
+async function loadFile(file, kind) {
+  try {
+    if (kind === 'elf') {
+      if (!ELF_EXT.test(file.name)) {
+        appendLog(`[hinweis] ${file.name} hat keine .elf-Endung, wird trotzdem versucht.\n`);
+      }
+      sendImage('loadElf', await file.arrayBuffer(), file.name, 'ELF');
+    } else {
+      sendImage('loadBios', await file.arrayBuffer(), file.name, 'BIOS');
+    }
+  } catch (e) {
+    appendLog(`[fehler] ${file.name} konnte nicht gelesen werden: ${e.message}\n`);
+  }
+}
+
+async function loadDemo() {
+  try {
+    const resp = await fetch('./demo.elf', { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    sendImage('loadElf', await resp.arrayBuffer(), 'demo.elf', 'ELF');
+  } catch (e) {
+    appendLog(`[fehler] demo.elf nicht ladbar: ${e.message}\n`);
+  }
+}
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files[0];
+  if (file) loadFile(file, 'elf');
+  fileInput.value = ''; // allow loading the same file again
+});
+
+biosInput.addEventListener('change', () => {
+  const file = biosInput.files[0];
+  if (file) loadFile(file, 'bios');
+  biosInput.value = '';
+});
+
+$('loadBtn').addEventListener('click', () => fileInput.click());
+$('biosBtn').addEventListener('click', () => biosInput.click());
+demoBtn.addEventListener('click', loadDemo);
+
+pauseBtn.addEventListener('click', () => {
+  worker.postMessage({ type: paused ? 'resume' : 'pause' });
+});
+
+resetBtn.addEventListener('click', () => {
+  worker.postMessage({ type: 'reset' });
+});
+
+// Drag & drop of a file anywhere on the page. .elf loads as ELF, .bin/.rom as BIOS,
+// anything else is tried as ELF.
+let dragDepth = 0;
+const hasFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+
+window.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  overlay.classList.add('show');
+});
+window.addEventListener('dragleave', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) overlay.classList.remove('show');
+});
+window.addEventListener('dragover', (e) => {
+  if (hasFiles(e)) e.preventDefault();
+});
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  overlay.classList.remove('show');
+  const file = e.dataTransfer.files[0];
+  if (file) loadFile(file, BIOS_EXT.test(file.name) ? 'bios' : 'elf');
+});
+
+// ---- keyboard -------------------------------------------------------------
+
+function setButtons(next) {
+  if (next === buttons) return;
+  buttons = next;
+  worker.postMessage({ type: 'pad', buttons });
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const bit = KEY_BITS[e.code];
+  if (bit === undefined) return;
+  if (ARROW_KEYS.has(e.code)) e.preventDefault(); // no page scrolling
+  setButtons(buttons | (1 << bit));
+});
+
+window.addEventListener('keyup', (e) => {
+  const bit = KEY_BITS[e.code];
+  if (bit === undefined) return;
+  setButtons(buttons & ~(1 << bit));
+});
+
+// Never leave buttons stuck when focus leaves the window.
+window.addEventListener('blur', () => setButtons(0));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) setButtons(0);
+});
+
+appendLog('Bereit. ELF laden, BIOS laden, Demo starten oder Datei auf die Seite ziehen.\n');
