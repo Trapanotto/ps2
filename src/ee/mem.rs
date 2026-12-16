@@ -39,6 +39,9 @@ macro_rules! wr {
             let p = ram_off(addr);
             match bus.ram.get_mut(p..p + $n) {
                 Some(b) => {
+                    if bus.code.probe && b != &v.to_le_bytes()[..] {
+                        bus.code.probe_dirty = true;
+                    }
                     b.copy_from_slice(&v.to_le_bytes());
                     bus.code.note_write(p as u32)
                 }

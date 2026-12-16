@@ -89,17 +89,27 @@ impl Gs {
         let dispfb2 = self.preg[9];
         let vram = &self.vram[..];
 
-        out.clear();
-        out.resize((w * h * 4) as usize, 0);
+        // Every byte is written below.
+        if out.len() != (w * h * 4) as usize {
+            out.clear();
+            out.resize((w * h * 4) as usize, 0);
+        }
         let mut row1 = vec![0u32; w as usize];
         let mut row2 = vec![bg; w as usize];
         let use2 = en2 && !slbg;
+        let row_bytes = (w * 4) as usize;
         for y in 0..h {
             let sy = src_line(y);
+            let at = (y as usize) * row_bytes;
+            // Line doubling: the same source line as the previous output row.
+            if y > 0 && src_line(y - 1) == sy {
+                out.copy_within(at - row_bytes..at, at);
+                continue;
+            }
             if use2 {
                 circuit_row(vram, dispfb2, sy, &mut row2);
             }
-            let o = &mut out[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+            let o = &mut out[at..at + row_bytes];
             if en1 {
                 circuit_row(vram, dispfb1, sy, &mut row1);
                 for ((px, &c1), &back) in o.chunks_exact_mut(4).zip(&row1).zip(&row2) {
@@ -122,7 +132,8 @@ impl Gs {
                     px.copy_from_slice(&(back | 0xFF00_0000).to_le_bytes());
                 }
             }
-        }        (w, h)
+        }
+        (w, h)
     }
 }
 

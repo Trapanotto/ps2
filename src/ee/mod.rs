@@ -57,6 +57,9 @@ pub struct Ee {
     /// Set with a hard exit whose state is complete and that does not affect interrupts or
     /// the schedule (not-taken likely branch): `run` may keep chaining.
     pub(crate) blk_cont: bool,
+    /// Polling-loop probe (see `block::Probe`) and whether it is active.
+    pub(crate) probe: Option<Box<block::Probe>>,
+    pub(crate) probing: bool,
     /// The EE accessed SIF registers: the run loop should catch the IOP up now.
     pub iop_sync: bool,
     /// Maximum instructions per predecoded block; 0 disables block execution (`run` then
@@ -108,6 +111,8 @@ impl Ee {
             count_base: 0,
             io_impure: false,
             blk_cont: false,
+            probe: None,
+            probing: false,
             iop_sync: false,
             block_max: block::DEFAULT_BLOCK_MAX,
             idle_skip: true,

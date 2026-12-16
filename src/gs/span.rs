@@ -44,7 +44,7 @@ struct SepCols {
 }
 
 /// Fill `tb` with the filtered texels of one row (separable 32-bit texture).
-#[inline(always)]
+#[inline(never)]
 fn fetch_sep<const LIN: bool, const C24: bool>(t: &TexCtx, vram: &Vram, cols: &SepCols, bt0: u32, bt1: u32, fv: u32, tb: &mut [u32]) {
     let n = tb.len();
     let (xt0, xt1, fus) = (&cols.xt0[..n], &cols.xt1[..], &cols.fu[..]);
@@ -58,24 +58,25 @@ fn fetch_sep<const LIN: bool, const C24: bool>(t: &TexCtx, vram: &Vram, cols: &S
     if fv == 0 {
         for i in 0..n {
             let (x0, x1) = (xt0[i], xt1[i]);
-            tb[i] = bilinear(fus[i], 0, |dx, _| texel32::<C24>(t, vram, bt0.wrapping_add(if dx { x1 } else { x0 })));
+            let c0 = texel32::<C24>(t, vram, bt0.wrapping_add(x0));
+            let c1 = texel32::<C24>(t, vram, bt0.wrapping_add(x1));
+            tb[i] = bilinear4(fus[i], 0, c0, c1, 0, 0);
         }
     } else {
         for i in 0..n {
             let (x0, x1) = (xt0[i], xt1[i]);
-            tb[i] = bilinear(fus[i], fv, |dx, dy| {
-                texel32::<C24>(t, vram, (if dy { bt1 } else { bt0 }).wrapping_add(if dx { x1 } else { x0 }))
-            });
+            let tx = |b: u32, x: u32| texel32::<C24>(t, vram, b.wrapping_add(x));
+            tb[i] = bilinear4(fus[i], fv, tx(bt0, x0), tx(bt0, x1), tx(bt1, x0), tx(bt1, x1));
         }
     }
 }
-
 /// Bilinear filtering of a magnified row, separably: every texel column k is first filtered
 /// vertically, `V(k) = (16 - fv) * c(k, row0) + fv * c(k, row1)` (two channels per word, as in
 /// `bilinear`), then every pixel combines `(16 - fu) * V(k) + fu * V(k + 1)`. By distributivity
 /// these are exactly the integer sums `bilinear` forms (lanes stay <= 16 * 16 * 255 < 2^16), so
 /// the results are identical; taps with weight 0 are read but contribute 0.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn fetch_vsep<const C24: bool>(
     t: &TexCtx,
     vram: &Vram,
@@ -241,14 +242,20 @@ fn write_row<const ZT: bool>(c: &DrawCtx, vram: &mut Vram, blend: bool, bf: u32,
         return;
     }
     let sel = c.ba | c.bb << 2 | c.bc << 4 | c.bd << 6;
-    match (sel, c.colclamp) {
-        (0x44, true) => blend_write::<0x44, true, ZT>(c, vram, bf, xf, src, ok),
-        (0x44, false) => blend_write::<0x44, false, ZT>(c, vram, bf, xf, src, ok),
-        (0x48, true) => blend_write::<0x48, true, ZT>(c, vram, bf, xf, src, ok),
-        (0x48, false) => blend_write::<0x48, false, ZT>(c, vram, bf, xf, src, ok),
-        (_, true) => blend_write::<SEL_ANY, true, ZT>(c, vram, bf, xf, src, ok),
-        (_, false) => blend_write::<SEL_ANY, false, ZT>(c, vram, bf, xf, src, ok),
+    macro_rules! sels {
+        ($($s:literal),*) => {
+            match (sel, c.colclamp) {
+                $(
+                    ($s, true) => blend_write::<$s, true, ZT>(c, vram, bf, xf, src, ok),
+                    ($s, false) => blend_write::<$s, false, ZT>(c, vram, bf, xf, src, ok),
+                )*
+                (_, true) => blend_write::<SEL_ANY, true, ZT>(c, vram, bf, xf, src, ok),
+                (_, false) => blend_write::<SEL_ANY, false, ZT>(c, vram, bf, xf, src, ok),
+            }
+        };
     }
+    // The selector sets the BIOS uses.
+    sels!(0x44, 0x48, 0x58, 0x64, 0x68)
 }
 
 /// Draw a fast-path sprite (flags `f`, see `DrawCtx::fast_flags`) row by row. The caller checks
@@ -273,7 +280,7 @@ pub(super) fn sprite_span(c: &DrawCtx, pal: &[u32; 256], vram: &mut Vram, s: &Sp
     };
     let t = &c.tex;
     let ui = if tme { sprite_us(s, n) } else { Vec::new() };
-    if tme && !sprite_texture_disjoint(c, s, &ui, zs.is_some()) {
+    if tme && !sprite_texture_disjoint(c, s, &ui, zs.is_some()) && !sprite_reads_before_writes(c, s, &ui, zw) {
         return false;
     }
     let xf: Vec<u32> = (s.px0..=s.px1).map(|x| fbs.x_part(x as u32)).collect();
@@ -409,14 +416,20 @@ fn wrapped_range(lo: i32, hi: i32, mode: u32, size: i32, min: i32, max: i32) -> 
 /// sprite does not write.
 fn sprite_texture_disjoint(c: &DrawCtx, s: &SpriteSpan, ui: &[i32], zuse: bool) -> bool {
     let t = &c.tex;
-    let (ulo, uhi) = ui.iter().fold((i32::MAX, i32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
-    let va = ffloor(s.v0 + s.dvdy * (s.py0 as i64 * 16 - s.y0) as f64);
-    let vb = ffloor(s.v0 + s.dvdy * (s.py1 as i64 * 16 - s.y0) as f64);
-    let (vlo, vhi) = (va.min(vb), va.max(vb));
-    // Texel index ranges (bilinear: the tap pair k, k + 1 of u - 8).
-    let k = |lo: i32, hi: i32| if t.linear { ((lo - 8) >> 4, ((hi - 8) >> 4) + 1) } else { (lo >> 4, hi >> 4) };
-    let (xa, xb) = k(ulo, uhi);
-    let (ya, yb) = k(vlo, vhi);
+    // Texel index range of the taps with a non-zero weight (bilinear: k and, if the fraction
+    // is not 0, k + 1 of u - 8). Zero-weight taps may be read but cannot change the result.
+    let range = |it: &mut dyn Iterator<Item = i32>| {
+        it.fold((i32::MAX, i32::MIN), |(lo, hi), raw| {
+            if t.linear {
+                let r = raw - 8;
+                (lo.min(r >> 4), hi.max((r >> 4) + (r & 15 != 0) as i32))
+            } else {
+                (lo.min(raw >> 4), hi.max(raw >> 4))
+            }
+        })
+    };
+    let (xa, xb) = range(&mut ui.iter().copied());
+    let (ya, yb) = range(&mut (s.py0..=s.py1).map(|py| ffloor(s.v0 + s.dvdy * (py as i64 * 16 - s.y0) as f64)));
     let (_, xmax) = wrapped_range(xa, xb, t.wms, t.w, t.minu, t.maxu);
     let (ymin, ymax) = wrapped_range(ya, yb, t.wmt, t.h, t.minv, t.maxv);
     if xmax < 0 || ymin < 0 || ymax < ymin {
@@ -428,20 +441,36 @@ fn sprite_texture_disjoint(c: &DrawCtx, s: &SpriteSpan, ui: &[i32], zuse: bool) 
     !(overlaps(block_span(c.fb_swz, c.fbp, c.fbw, x1, y0, y1)) || zuse && overlaps(block_span(c.z_swz, c.zbp, c.fbw, x1, y0, y1)))
 }
 
-/// Linear (cached) texture sample, same as `sample` for `TexKind::Lin`.
+/// `wrap` with the mode fixed at compile time (`M` < 4) or read at run time (`M` == 4).
 #[inline(always)]
-fn sample_lin<const LIN: bool>(t: &TexCtx, lin: &[u32], u: i32, v: i32) -> u32 {
+fn wrap_m<const M: u32>(c: i32, mode: u32, size: i32, min: i32, max: i32) -> i32 {
+    wrap(c, if M == 4 { mode } else { M }, size, min, max)
+}
+
+/// Linear (cached) texture sample, same as `sample` for `TexKind::Lin`; `WS` / `WT`: wrap
+/// modes (4 = from `t`).
+#[inline(always)]
+fn sample_lin<const LIN: bool, const WS: u32, const WT: u32>(t: &TexCtx, lin: &[u32], u: i32, v: i32) -> u32 {
     let at = |x: i32, y: i32| lin[(((y as u32) << t.tws) | x as u32) as usize];
+    let wx = |k: i32| wrap_m::<WS>(k, t.wms, t.w, t.minu, t.maxu);
+    let wy = |k: i32| wrap_m::<WT>(k, t.wmt, t.h, t.minv, t.maxv);
     if !LIN {
-        return at(wrap(u >> 4, t.wms, t.w, t.minu, t.maxu), wrap(v >> 4, t.wmt, t.h, t.minv, t.maxv));
+        return at(wx(u >> 4), wy(v >> 4));
     }
     let (u, v) = (u - 8, v - 8);
     let (u0, v0) = (u >> 4, v >> 4);
-    let x0 = wrap(u0, t.wms, t.w, t.minu, t.maxu);
-    let x1 = wrap(u0 + 1, t.wms, t.w, t.minu, t.maxu);
-    let y0 = wrap(v0, t.wmt, t.h, t.minv, t.maxv);
-    let y1 = wrap(v0 + 1, t.wmt, t.h, t.minv, t.maxv);
-    bilinear((u & 15) as u32, (v & 15) as u32, |dx, dy| at(if dx { x1 } else { x0 }, if dy { y1 } else { y0 }))
+    let (x0, x1, y0, y1) = (wx(u0), wx(u0 + 1), wy(v0), wy(v0 + 1));
+    bilinear4((u & 15) as u32, (v & 15) as u32, at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1))
+}
+
+/// `sample_lin` over a row (pixels with `ok`).
+#[inline(always)]
+fn lin_row<const LIN: bool, const WS: u32, const WT: u32>(t: &TexCtx, lin: &[u32], uu: &[i32], vv: &[i32], ok: &[bool], tb: &mut [u32]) {
+    for i in 0..tb.len() {
+        if ok[i] {
+            tb[i] = sample_lin::<LIN, WS, WT>(t, lin, uu[i], vv[i]);
+        }
+    }
 }
 
 /// Texture function with per-pixel colours `cols` (packed, channels 0..=255), as `plot_fast`.
@@ -495,6 +524,111 @@ struct TriBufs {
     tb: Vec<u32>,
 }
 
+thread_local! {
+    static TRI_BUFS: std::cell::RefCell<TriBufs> = std::cell::RefCell::new(TriBufs::default());
+}
+
+/// Depth stage of a triangle row: `ok[i]` = pixel i passes the test; Z written for those.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tri_depth_row(c: &DrawCtx, vram: &mut Vram, zs: SepAddr, bz: u32, lo: u32, mut z: f64, zsx: f64, zt: bool, zw: bool, ok: &mut [bool]) {
+    let m = (VRAM_WORDS - 1) as u32;
+    let z24 = c.zfmt == FMT24;
+    for (i, ok) in ok.iter_mut().enumerate() {
+        let zi = (z as u32).min(c.zmax);
+        z += zsx;
+        let za = (bz.wrapping_add(zs.x_part(lo + i as u32)) & m) as usize;
+        if zt && !ztest_fast(c, vram, za as u32, zi) {
+            *ok = false;
+            continue;
+        }
+        if zw {
+            vram[za] = if z24 { (vram[za] & 0xFF00_0000) | (zi & 0xFF_FFFF) } else { zi };
+        }
+    }
+}
+
+/// Gouraud colours of a row (packed), stepping exactly like `tri_fast`.
+#[inline(never)]
+fn tri_colors_row(mut v: [f64; 4], sx: &[f64], cols: &mut [u32]) {
+    use super::draw::cl8;
+    for p in cols.iter_mut() {
+        *p = cl8(v[0]) as u32 | (cl8(v[1]) as u32) << 8 | (cl8(v[2]) as u32) << 16 | (cl8(v[3]) as u32) << 24;
+        for k in 0..4 {
+            v[k] += sx[k];
+        }
+    }
+}
+
+/// Integer texture coordinates (1/16 texel) of a row, stepping exactly like `tri_fast`.
+#[inline(never)]
+fn tri_coords_row(c: &DrawCtx, vals: &[f64; 8], sx: &[f64; 8], uu: &mut [i32], vv: &mut [i32]) {
+    let (mut ss, mut tt, mut q) = (vals[5], vals[6], vals[7]);
+    let n = uu.len();
+    let vv = &mut vv[..n];
+    if c.fst {
+        for i in 0..n {
+            uu[i] = ffloor(ss);
+            vv[i] = ffloor(tt);
+            ss += sx[5];
+            tt += sx[6];
+        }
+    } else if sx[7] == 0.0 && q != 0.0 {
+        // q + 0.0 == q: the same reciprocal for the whole row.
+        let iq = 1.0 / q;
+        for i in 0..n {
+            uu[i] = ffloor(ss * iq * c.tw16);
+            vv[i] = ffloor(tt * iq * c.th16);
+            ss += sx[5];
+            tt += sx[6];
+        }
+    } else {
+        for i in 0..n {
+            let iq = 1.0 / q;
+            uu[i] = ffloor(ss * iq * c.tw16);
+            vv[i] = ffloor(tt * iq * c.th16);
+            ss += sx[5];
+            tt += sx[6];
+            q += sx[7];
+        }
+    }
+}
+
+/// Texels of a row (pixels with `ok`).
+#[inline(never)]
+fn tri_texels_row(c: &DrawCtx, pal: &[u32; 256], vram: &Vram, lin: &[u32], uu: &[i32], vv: &[i32], ok: &[bool], tb: &mut [u32]) {
+    let t = &c.tex;
+    let n = tb.len();
+    let (uu, vv, ok) = (&uu[..n], &vv[..n], &ok[..n]);
+    match (t.kind == TexKind::Lin, t.linear) {
+        (true, lin_f) => {
+            macro_rules! go {
+                ($l:literal) => {
+                    match (t.wms, t.wmt) {
+                        (0, 0) => lin_row::<$l, 0, 0>(t, lin, uu, vv, ok, tb),
+                        (1, 1) => lin_row::<$l, 1, 1>(t, lin, uu, vv, ok, tb),
+                        (0, 1) => lin_row::<$l, 0, 1>(t, lin, uu, vv, ok, tb),
+                        (1, 0) => lin_row::<$l, 1, 0>(t, lin, uu, vv, ok, tb),
+                        _ => lin_row::<$l, 4, 4>(t, lin, uu, vv, ok, tb),
+                    }
+                };
+            }
+            if lin_f {
+                go!(true)
+            } else {
+                go!(false)
+            }
+        }
+        _ => {
+            for i in 0..n {
+                if ok[i] {
+                    tb[i] = sample(t, pal, vram, lin, uu[i], vv[i]);
+                }
+            }
+        }
+    }
+}
+
 /// Triangle in the fast path, row by row in stages (see the module documentation; the same
 /// overlap conditions apply, except that a cached texture (`TexKind::Lin`) is a copy and never
 /// overlaps). Attributes are stepped with exactly the f64 sequence of `tri_fast`. Returns `None`
@@ -516,140 +650,75 @@ pub(super) fn tri_span(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vr
     if tme && !cached && !super::draw::texture_disjoint_rect(c, x1, y0, y1, zs.is_some()) {
         return None;
     }
-    let tlin = tme && t.linear;
     // Gouraud colours with zero x gradients (adding +-0.0 does not change a value; cl8 maps
     // +0.0 and -0.0 alike) are constant along each row.
     let const_col = s.sx[..4].iter().all(|&g| g == 0.0);
-    let m = (VRAM_WORDS - 1) as u32;
-    let z24 = c.zfmt == FMT24;
-    let mut b = TriBufs::default();
-    let mut total = 0u64;
-    for py in s.ys..=s.ye {
-        if !c.row_ok(py as i32) {
-            continue;
-        }
-        let (lo, hi) = tri_row_bounds(c, &s.edges, py);
-        if lo > hi {
-            continue;
-        }
-        let n = (hi - lo + 1) as usize;
-        total += n as u64;
-        let fx = (lo * 16) as f64 - s.x0;
-        let fy = (py * 16) as f64 - s.y0;
-        let mut vals = [0f64; 8];
-        for k in 0..8 {
-            vals[k] = s.at0[k] + s.gx[k] * fx + s.gy[k] * fy;
-        }
-        b.ok.clear();
-        b.ok.resize(n, true);
-        // Depth.
-        if let Some(zs) = zs {
-            let bz = zs.y_part(c.zbp, c.fbw, py as u32);
-            let mut z = s.z0 + s.zgx * fx + s.zgy * fy;
-            for i in 0..n {
-                let zi = (z as u32).min(c.zmax);
-                z += s.zsx;
-                let za = (bz.wrapping_add(zs.x_part((lo + i as i64) as u32)) & m) as usize;
-                if zt && !ztest_fast(c, vram, za as u32, zi) {
-                    b.ok[i] = false;
-                    continue;
-                }
-                if zw {
-                    vram[za] = if z24 { (vram[za] & 0xFF00_0000) | (zi & 0xFF_FFFF) } else { zi };
-                }
+    TRI_BUFS.with(|b| {
+        let b = &mut *b.borrow_mut();
+        let mut total = 0u64;
+        for py in s.ys..=s.ye {
+            if !c.row_ok(py as i32) {
+                continue;
             }
-        }
-        // Colours.
-        b.cols.clear();
-        if c.iip && !const_col {
-            let mut v = [vals[0], vals[1], vals[2], vals[3]];
-            for _ in 0..n {
-                b.cols.push(cl8(v[0]) as u32 | (cl8(v[1]) as u32) << 8 | (cl8(v[2]) as u32) << 16 | (cl8(v[3]) as u32) << 24);
-                for k in 0..4 {
-                    v[k] += s.sx[k];
-                }
+            let (lo, hi) = tri_row_bounds(c, &s.edges, py);
+            if lo > hi {
+                continue;
             }
-        } else {
-            let p = cl8(vals[0]) as u32 | (cl8(vals[1]) as u32) << 8 | (cl8(vals[2]) as u32) << 16 | (cl8(vals[3]) as u32) << 24;
-            b.cols.resize(n, p);
-        }
-        // Texels.
-        if tme {
-            b.uu.clear();
-            b.vv.clear();
-            let (mut ss, mut tt, mut q) = (vals[5], vals[6], vals[7]);
-            if c.fst {
-                for _ in 0..n {
-                    b.uu.push(ffloor(ss));
-                    b.vv.push(ffloor(tt));
-                    ss += s.sx[5];
-                    tt += s.sx[6];
+            let n = (hi - lo + 1) as usize;
+            total += n as u64;
+            if b.ok.len() < n {
+                for v in [&mut b.xf, &mut b.cols, &mut b.tb] {
+                    v.resize(n, 0);
                 }
-            } else if s.sx[7] == 0.0 && q != 0.0 {
-                // q + 0.0 == q: the same reciprocal for the whole row.
-                let iq = 1.0 / q;
-                for _ in 0..n {
-                    b.uu.push(ffloor(ss * iq * c.tw16));
-                    b.vv.push(ffloor(tt * iq * c.th16));
-                    ss += s.sx[5];
-                    tt += s.sx[6];
-                }
-            } else {
-                for _ in 0..n {
-                    let iq = 1.0 / q;
-                    b.uu.push(ffloor(ss * iq * c.tw16));
-                    b.vv.push(ffloor(tt * iq * c.th16));
-                    ss += s.sx[5];
-                    tt += s.sx[6];
-                    q += s.sx[7];
-                }
+                b.uu.resize(n, 0);
+                b.vv.resize(n, 0);
+                b.ok.resize(n, true);
             }
-            b.tb.clear();
-            b.tb.resize(n, 0);
-            let (uu, vv, ok) = (&b.uu[..n], &b.vv[..n], &b.ok[..n]);
-            match (cached, tlin) {
-                (true, true) => {
-                    for i in 0..n {
-                        if ok[i] {
-                            b.tb[i] = sample_lin::<true>(t, lin, uu[i], vv[i]);
-                        }
-                    }
-                }
-                (true, false) => {
-                    for i in 0..n {
-                        if ok[i] {
-                            b.tb[i] = sample_lin::<false>(t, lin, uu[i], vv[i]);
-                        }
-                    }
-                }
-                _ => {
-                    for i in 0..n {
-                        if ok[i] {
-                            b.tb[i] = sample(t, pal, vram, lin, uu[i], vv[i]);
-                        }
-                    }
-                }
+            let fx = (lo * 16) as f64 - s.x0;
+            let fy = (py * 16) as f64 - s.y0;
+            let mut vals = [0f64; 8];
+            for k in 0..8 {
+                vals[k] = s.at0[k] + s.gx[k] * fx + s.gy[k] * fy;
             }
+            let ok = &mut b.ok[..n];
+            ok.fill(true);
+            if let Some(zs) = zs {
+                let bz = zs.y_part(c.zbp, c.fbw, py as u32);
+                let z = s.z0 + s.zgx * fx + s.zgy * fy;
+                tri_depth_row(c, vram, zs, bz, lo as u32, z, s.zsx, zt, zw, ok);
+            }
+            let cols = &mut b.cols[..n];
             if c.iip && !const_col {
-                combine_var(c, &b.cols, &mut b.tb);
+                tri_colors_row([vals[0], vals[1], vals[2], vals[3]], &s.sx[..4], cols);
             } else {
-                let cv = b.cols[0];
-                let col = [0, 8, 16, 24].map(|k| ((cv >> k) & 0xFF) as i32);
-                combine_const(c, col, &mut b.tb);
+                cols.fill(cl8(vals[0]) as u32 | (cl8(vals[1]) as u32) << 8 | (cl8(vals[2]) as u32) << 16 | (cl8(vals[3]) as u32) << 24);
             }
-        } else {
-            std::mem::swap(&mut b.tb, &mut b.cols);
+            let tb = &mut b.tb[..n];
+            if tme {
+                tri_coords_row(c, &vals, &s.sx, &mut b.uu[..n], &mut b.vv[..n]);
+                tri_texels_row(c, pal, vram, lin, &b.uu, &b.vv, &b.ok, tb);
+                if c.iip && !const_col {
+                    combine_var(c, &b.cols[..n], tb);
+                } else {
+                    let cv = b.cols[0];
+                    combine_const(c, [0, 8, 16, 24].map(|k| ((cv >> k) & 0xFF) as i32), tb);
+                }
+            } else {
+                tb.copy_from_slice(&b.cols[..n]);
+            }
+            let xf = &mut b.xf[..n];
+            for (i, p) in xf.iter_mut().enumerate() {
+                *p = fbs.x_part((lo + i as i64) as u32);
+            }
+            let bf = fbs.y_part(c.fbp, c.fbw, py as u32);
+            if zt {
+                write_row::<true>(c, vram, blend, bf, &b.xf[..n], &b.tb[..n], &b.ok[..n]);
+            } else {
+                write_row::<false>(c, vram, blend, bf, &b.xf[..n], &b.tb[..n], &b.ok[..n]);
+            }
         }
-        b.xf.clear();
-        b.xf.extend((lo..=hi).map(|x| fbs.x_part(x as u32)));
-        let bf = fbs.y_part(c.fbp, c.fbw, py as u32);
-        if zt {
-            write_row::<true>(c, vram, blend, bf, &b.xf, &b.tb[..n], &b.ok);
-        } else {
-            write_row::<false>(c, vram, blend, bf, &b.xf, &b.tb[..n], &b.ok);
-        }
-    }
-    Some(total)
+        Some(total)
+    })
 }
 
 /// Write `val` to every pixel x in `rx`, y in `ry` (inclusive) of a 32-bit layout buffer
@@ -675,4 +744,81 @@ fn fill_rect(vram: &mut Vram, sep: SepAddr, bp: u32, bw: u32, rx: (u32, u32), ry
             }
         }
     }
+}
+
+/// Texel index range (lo, hi) of the taps with a non-zero weight for raw coordinates `raws`
+/// (1/16 texel; bilinear: k and, if the fraction is not 0, k + 1 of raw - 8).
+fn tap_range(linear: bool, raws: impl Iterator<Item = i32>) -> (i32, i32) {
+    raws.fold((i32::MAX, i32::MIN), |(lo, hi), raw| {
+        if linear {
+            let r = raw - 8;
+            (lo.min(r >> 4), hi.max((r >> 4) + (r & 15 != 0) as i32))
+        } else {
+            (lo.min(raw >> 4), hi.max(raw >> 4))
+        }
+    })
+}
+
+/// Finer check than `sprite_texture_disjoint` for a sprite whose texels may lie in memory it
+/// writes: per 8 KB page (block range), every texel the sprite reads at pixel row r (with a
+/// non-zero weight) must lie in a page whose writes all happen at pixel rows < r. Then the
+/// texel has its final value before row r in both the per-pixel order and the span order
+/// (which differs only within a row, and fills constant Z pages up front — those pages also
+/// reach their final contents before row r).
+fn sprite_reads_before_writes(c: &DrawCtx, s: &SpriteSpan, ui: &[i32], zw: bool) -> bool {
+    let t = &c.tex;
+    // Written pages: (block start, first row, last row).
+    let mut written: Vec<(u32, i32, i32)> = Vec::new();
+    let mut ok = true;
+    let mut add = |swz: &Swizzle, bp: u32| {
+        let (pw, ph) = swz.page_size();
+        let ppr = (c.fbw << 6) / pw;
+        for r in s.py0..=s.py1 {
+            for col in s.px0 as u32 / pw..=s.px1 as u32 / pw {
+                let blk = bp + (col + (r as u32 / ph) * ppr) * 32;
+                if blk + 32 > 0x4000 {
+                    ok = false;
+                }
+                match written.iter_mut().find(|w| w.0 == blk) {
+                    Some(w) => w.2 = r,
+                    None => written.push((blk, r, r)),
+                }
+            }
+        }
+    };
+    add(c.fb_swz, c.fbp);
+    if zw {
+        add(c.z_swz, c.zbp);
+    }
+    if !ok {
+        return false;
+    }
+    let (xa, xb) = tap_range(t.linear, ui.iter().copied());
+    let (xmin, xmax) = wrapped_range(xa, xb, t.wms, t.w, t.minu, t.maxu);
+    let (tpw, tph) = t.swz.page_size();
+    let tppr = ((t.tbw << 6) / tpw).max(1);
+    if xmin < 0 {
+        return false;
+    }
+    for r in s.py0..=s.py1 {
+        let vv = ffloor(s.v0 + s.dvdy * (r as i64 * 16 - s.y0) as f64);
+        let (ya, yb) = tap_range(t.linear, std::iter::once(vv));
+        let (ymin, ymax) = wrapped_range(ya, yb, t.wmt, t.h, t.minv, t.maxv);
+        if ymin < 0 {
+            return false;
+        }
+        for prow in ymin as u32 / tph..=ymax as u32 / tph {
+            for pcol in xmin as u32 / tpw..=xmax as u32 / tpw {
+                let blk = t.tbp + (pcol + prow * tppr) * 32;
+                if blk + 32 > 0x4000 {
+                    return false;
+                }
+                // Block ranges [blk, blk + 32) and [w.0, w.0 + 32) overlap.
+                if written.iter().any(|w| blk < w.0 + 32 && w.0 < blk + 32 && w.2 >= r) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }

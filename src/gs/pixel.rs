@@ -721,3 +721,17 @@ pub(super) fn plot(
         };
     }
 }
+
+/// `bilinear` without branches: always reads all four taps (a tap with weight 0 adds 0, so the
+/// result is identical). Better when the fractions vary from pixel to pixel.
+#[inline(always)]
+pub(super) fn bilinear4(fu: u32, fv: u32, c00: u32, c10: u32, c01: u32, c11: u32) -> u32 {
+    const M: u32 = 0x00FF_00FF;
+    let w00 = (16 - fu) * (16 - fv);
+    let w10 = fu * (16 - fv);
+    let w01 = (16 - fu) * fv;
+    let w11 = fu * fv;
+    let rb = (c00 & M) * w00 + (c10 & M) * w10 + (c01 & M) * w01 + (c11 & M) * w11;
+    let ga = ((c00 >> 8) & M) * w00 + ((c10 >> 8) & M) * w10 + ((c01 >> 8) & M) * w01 + ((c11 >> 8) & M) * w11;
+    ((rb >> 8) & M) | (ga & !M)
+}

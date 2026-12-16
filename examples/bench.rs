@@ -40,6 +40,9 @@ fn main() {
             fb_checksum(&sys.fb),
             sys.bus.sched.now()
         );
+        if std::env::var_os("EE_STATS").is_some() {
+            eprintln!("{:?} hle {}", sys.ee.stats, sys.bus.hle.enabled);
+        }
         return;
     }
     if args.iter().any(|a| a == "--raw") {

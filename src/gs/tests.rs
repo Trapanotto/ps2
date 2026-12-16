@@ -817,6 +817,23 @@ fn fast_sprite_feedback_matches_generic() {
     a.gif_transfer(&pk);
     b.gif_transfer(&pk);
     assert!(a.vram == b.vram, "row 31 smear");
+    // Rows 40.. sampling texel rows 40 above (bilinear, 1:1 and 2x): every page read at row r
+    // was last written before r (the row-ordered check allows the span pipeline).
+    for (filt, du) in [(1u64, 16u64), (0, 8), (1, 8)] {
+        let pk = ad(&[
+            (TEX0_1, tex0),
+            (0x14, filt << 5),
+            (0x08, 1 | (1 << 2)),
+            (PRIM, 6 | 0x10 | 0x100),
+            (UV, (8u64 << 16) | 8),
+            (XYZ2, xyz(0, 40, 0)),
+            (UV, ((8 + 190 * 16) << 16) | (8 + 200 * du)),
+            (XYZ2, xyz(200, 230, 0)),
+        ]);
+        a.gif_transfer(&pk);
+        b.gif_transfer(&pk);
+        assert!(a.vram == b.vram, "lagging rows filter {filt} du {du}");
+    }
 }
 
 /// Triangle drawn with UV texel coordinates covering the top-left 32x32 pixels with texels
@@ -999,5 +1016,21 @@ fn gouraud_partial_gradients_match_generic() {
             b.gif_transfer(&pk);
             assert!(a.vram == b.vram, "case {k} tme {tme}");
         }
+    }
+}
+
+#[test]
+fn floor_div_matches_div_euclid() {
+    let mut r = Rng(17);
+    for i in 0..200_000u64 {
+        let a = match i % 3 {
+            0 => r.next() as i64,
+            1 => (r.next() as i64) >> (r.below(60) as u32),
+            _ => r.below(1 << 20) as i64 - (1 << 19),
+        };
+        let sh = 1 + r.below(40);
+        let b = (r.below(1 << sh) as i64).max(1);
+        assert_eq!(super::draw::floor_div(a, b), a.div_euclid(b), "{a} / {b}");
+        assert_eq!(super::draw::ceil_div(a, b), -((-a).div_euclid(b)), "{a} / {b}");
     }
 }

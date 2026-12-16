@@ -66,6 +66,14 @@ const INVALID_PC: u32 = 1;
 pub struct CodePages {
     flags: Box<[u8; NPAGES]>,
     gen: Box<[u32; NPAGES]>,
+    /// A polling-loop probe is running (`Ee::run`): stores must report value changes.
+    pub probe: bool,
+    /// Since the probe started: a store changed memory, a device register was written or
+    /// read with side effects, VU0 state was used or Count was read.
+    pub probe_dirty: bool,
+    /// Since the probe started, DMA or a bulk load wrote EE RAM (an external change: the
+    /// probe restarts without counting a failure).
+    pub probe_ext: bool,
 }
 
 impl Default for CodePages {
@@ -76,7 +84,7 @@ impl Default for CodePages {
 
 impl CodePages {
     pub fn new() -> Self {
-        Self { flags: Box::new([0; NPAGES]), gen: Box::new([0; NPAGES]) }
+        Self { flags: Box::new([0; NPAGES]), gen: Box::new([0; NPAGES]), probe: false, probe_dirty: false, probe_ext: false }
     }
 
     /// A store hit physical RAM address `p` (< RAM_SIZE). Returns true if the page held
@@ -102,6 +110,7 @@ impl CodePages {
     /// A write of `len` bytes starting at RAM address `p` (wrapping at the end of RAM, as
     /// DMA does).
     pub fn note_write_range(&mut self, p: u32, len: usize) {
+        self.probe_ext |= self.probe;
         if len == 0 {
             return;
         }
@@ -183,10 +192,149 @@ struct Entry {
     /// Consecutive iterations of a pure self-loop that changed a register (counting loops):
     /// after `IDLE_GIVE_UP` the idle check is skipped for this block.
     fails: u8,
+    /// Counting delay loop pattern of the prefix (`c == 0`: none).
+    cnt: CountLoop,
+    /// Count polling wait pattern of the prefix (`x == 0`: none).
+    cw: CountWait,
+    /// Failed polling-loop probes with this block as the loop head.
+    pfails: u8,
 }
 
-const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, plen: 0, pure_: false, wmask: 0, fails: 0 };
+const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, plen: 0, pure_: false, wmask: 0, fails: 0, cnt: CountLoop { c: 0, cond: 0, t: 0, pre: 0, d: 0 }, cw: CountWait { x: 0, y: 0, z: 0, s: 0, b: 0 }, pfails: 0 };
 const IDLE_GIVE_UP: u8 = 8;
+
+/// Counting delay loop (see `count_loop`): the block's prefix is a self-loop whose only
+/// effect is `addiu c, c, d` and whose branch tests `c` (`bne c, t` / `bne t, c` with
+/// d = +-1, or `bgtz` / `bgez` / `bltz` / `blez c`).
+#[derive(Clone, Copy, Default)]
+struct CountLoop {
+    /// Counter register (0 = not a counting loop).
+    c: u8,
+    /// 1 bne, 2 bgtz, 3 bgez, 4 bltz, 5 blez.
+    cond: u8,
+    /// Comparison register for `bne`.
+    t: u8,
+    /// 1 if the increment precedes the branch, 0 if it sits in the delay slot.
+    pre: u8,
+    d: i16,
+}
+
+fn count_pattern(ins: &[Ins], pc: u32) -> CountLoop {
+    let none = CountLoop::default();
+    let n = ins.len();
+    if n < 2 || ins[n - 2].flags & F_BRANCH == 0 || ins[n - 2].imm != pc {
+        return none;
+    }
+    let br = &ins[n - 2];
+    let mut inc: Option<(usize, u8, i16)> = None;
+    for (k, i) in ins.iter().enumerate() {
+        if k == n - 2 {
+            continue;
+        }
+        match i.h {
+            H::h_nop1 => {}
+            H::h_addiu if i.rs == i.rt && inc.is_none() => inc = Some((k, i.rt, i.imm as i32 as i16)),
+            _ => return none,
+        }
+    }
+    let Some((k, c, d)) = inc else { return none };
+    if d == 0 {
+        return none;
+    }
+    let pre = (k < n - 2) as u8;
+    let (cond, t) = match br.h {
+        H::h_bne if br.rs == c && br.rt != c => (1, br.rt),
+        H::h_bne if br.rt == c && br.rs != c => (1, br.rs),
+        H::h_bgtz if br.rs == c => (2, 0),
+        H::h_bgez if br.rs == c => (3, 0),
+        H::h_bltz if br.rs == c => (4, 0),
+        H::h_blez if br.rs == c => (5, 0),
+        _ => return none,
+    };
+    if cond == 1 && d.unsigned_abs() != 1 {
+        return none;
+    }
+    CountLoop { c, cond, t, pre, d }
+}
+
+
+/// Count polling wait (`mfc0 x, Count; subu y, x, s; sltu z, y, b; nop...; bne z, zero,
+/// head; nop`): loops while `Count - s < b`; see `Ee::run`.
+#[derive(Clone, Copy, Default)]
+struct CountWait {
+    x: u8,
+    y: u8,
+    z: u8,
+    s: u8,
+    b: u8,
+}
+
+fn count_wait_pattern(ins: &[Ins], pc: u32) -> CountWait {
+    let none = CountWait::default();
+    let n = ins.len();
+    if n < 5 || ins[n - 2].flags & F_BRANCH == 0 || ins[n - 2].imm != pc {
+        return none;
+    }
+    let (m, su, sl, br) = (&ins[0], &ins[1], &ins[2], &ins[n - 2]);
+    if m.h != H::h_mfc0 || m.rd as usize != COUNT || su.h != H::h_subu || sl.h != H::h_sltu || br.h != H::h_bne {
+        return none;
+    }
+    let (x, y, z, s, b) = (m.rt, su.rd, sl.rd, su.rt, sl.rt);
+    let written = [x, y, z];
+    if x == 0 || su.rs != x || sl.rs != y || br.rs != z || br.rt != 0 || written.contains(&s) || written.contains(&b) {
+        return none;
+    }
+    if !ins[3..n - 2].iter().chain(std::iter::once(&ins[n - 1])).all(|i| i.h == H::h_nop1) {
+        return none;
+    }
+    CountWait { x, y, z, s, b }
+}
+/// Further iterations of counting loop `l` that will branch back to its head, given the
+/// counter value `c` and comparison value `t` at the head (`u64::MAX`: unbounded).
+fn count_loop_remaining(l: CountLoop, c: u64, t: u64) -> u64 {
+    // Values are sign-extended 32-bit (addiu); anything else: be conservative.
+    if c != sx(c as u32) {
+        return 0;
+    }
+    let d = l.d as i64;
+    let pre = l.pre as i64;
+    // Value tested by the branch in the next iteration.
+    let v1 = (c as u32 as i32 as i64) + pre * d;
+    let v1 = v1 as i32 as i64; // wraps like addiu
+    match l.cond {
+        1 => {
+            if t != sx(t as u32) {
+                return u64::MAX; // never equal: loops until something else happens
+            }
+            // Iteration j (1-based) tests c + (j - 1 + pre) * d; first j where it equals t.
+            let s = (t as u32).wrapping_sub(c as u32).wrapping_mul(l.d as i32 as u32); // (t - c) / d
+            let k = s.wrapping_sub(l.pre as u32); // j - 1
+            k as u64
+        }
+        2 | 3 => {
+            // Taken while v > lo.
+            let lo = if l.cond == 2 { 0 } else { -1 };
+            if v1 <= lo {
+                0
+            } else if d < 0 {
+                ((v1 - lo - 1) / -d + 1) as u64
+            } else {
+                ((i32::MAX as i64 - v1) / d + 1) as u64
+            }
+        }
+        _ => {
+            // Taken while v < hi.
+            let hi = if l.cond == 4 { 0 } else { 1 };
+            if v1 >= hi {
+                0
+            } else if d > 0 {
+                ((hi - 1 - v1) / d + 1) as u64
+            } else {
+                ((v1 - i32::MIN as i64) / -d + 1) as u64
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct BlockCache {
@@ -204,6 +352,8 @@ pub struct Stats {
     pub flushes: u64,
     pub idle_skips: u64,
     pub idle_cycles: u64,
+    /// Multi-block polling loops skipped by the probe (also counted in `idle_skips`).
+    pub loop_skips: u64,
     /// `run` calls / calls that fell back to `step` / instructions through `h_generic`.
     pub runs: u64,
     pub stepped: u64,
@@ -370,6 +520,9 @@ macro_rules! st_fn {
             let p = (a & 0x1FFF_FFFF) as usize;
             match bus.ram.get_mut(p..p + $n) {
                 Some(b) => {
+                    if bus.code.probe && b != &v.to_le_bytes()[..] {
+                        bus.code.probe_dirty = true;
+                    }
                     b.copy_from_slice(&v.to_le_bytes());
                     if bus.code.note_write(p as u32) {
                         // Self-modifying code: re-dispatch so the next instruction is
@@ -740,6 +893,7 @@ fn h_mmi(ee: &mut Ee, _bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 /// VCALLMS[R], BC2x).
 #[inline(always)]
 fn h_cop2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    bus.code.probe_dirty |= bus.code.probe; // VU0 state is not compared by the probe
     let c = crate::vu::cop2(ee, bus, i.op);
     ee.gpr[0] = 0;
     now + c as u64
@@ -747,6 +901,8 @@ fn h_cop2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 /// MFC0: brings Count up to date first (it may read Count or Cause.IP7).
 #[inline(never)]
 fn h_mfc0(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    // A loop that reads Count can end on time alone: not a fixed point for the probe.
+    bus.code.probe_dirty |= bus.code.probe && i.rd as usize == COUNT;
     ee.tick_count((now - ee.count_base) as u32);
     ee.count_base = now;
     let c = ee.op_cop0(bus, i.op);
@@ -755,6 +911,7 @@ fn h_mfc0(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 }
 #[inline(always)]
 fn h_lqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    bus.code.probe_dirty |= bus.code.probe;
     let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
     let v = ld128(ee, bus, a, now);
     let ft = (i.rt & 31) as usize;
@@ -765,6 +922,7 @@ fn h_lqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 }
 #[inline(always)]
 fn h_sqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    bus.code.probe_dirty |= bus.code.probe;
     let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
     let f = bus.vu0.vf[(i.rt & 31) as usize];
     let v = f[0] as u128 | (f[1] as u128) << 32 | (f[2] as u128) << 64 | (f[3] as u128) << 96;
@@ -774,6 +932,9 @@ fn h_sqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 /// Everything else: run the reference interpreter with the exact `step` state.
 #[inline(never)]
 fn h_generic(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    if i.op >> 26 == 0x12 || i.op >> 26 == 0x36 || i.op >> 26 == 0x3E {
+        bus.code.probe_dirty |= bus.code.probe;
+    }
     ee.stats.generic += 1;
     ee.stats.generic_ops[((i.op >> 26) & 31) as usize] += 1;
     bus.sched.set_now(now);
@@ -1084,6 +1245,113 @@ fn decode(op: u32, pc: u32) -> Dec {
 
 // ---- execution ----------------------------------------------------------------------------
 
+
+// ---- polling-loop parking -----------------------------------------------------------------
+
+/// Longest loop iteration (EE cycles) the polling-loop probe considers.
+pub const PARK_MAX: u64 = 8192;
+/// Failed probes after which a block is no longer used as a loop head.
+const PROBE_GIVE_UP: u8 = 4;
+
+/// CPU state at a candidate loop head (see `Ee::run`): if the loop comes back to `pc` with
+/// identical state, no memory change, no device side effects and no IOP-side change, one
+// iteration is a fixed point: further iterations up to the stop point are skipped like a
+/// single-block idle loop. The probe can span `run` calls (polling loops that make syscalls
+/// end the chain at SYSCALL and ERET); `Bus::iop_epoch` (events, IOP I/O writes) restarts it.
+pub(crate) struct Probe {
+    pc: u32,
+    start: u64,
+    epoch: u64,
+    gpr: [u128; 32],
+    hi: u128,
+    lo: u128,
+    sa: u32,
+    facc: u32,
+    fcr31: u32,
+    fpr: [u32; 32],
+    cop0: [u32; 32],
+}
+
+/// COP0 as compared by the probe: Count advances with time (it is folded lazily into
+/// `cop0[COUNT]`); a loop that reads it is excluded by `h_mfc0`.
+fn cop0_masked(c: &[u32; 32]) -> [u32; 32] {
+    let mut c = *c;
+    c[COUNT] = 0;
+    c
+}
+
+impl Ee {
+    /// Count/Compare stop point for a run starting at `start` (see `run`).
+    pub fn irq_limit(&self, bus: &Bus, start: u64, limit: u64) -> u64 {
+        let mut lim = limit;
+        if !bus.hle.enabled {
+            let st = self.cop0[STATUS];
+            if st & (ST_IE | ST_EXL | ST_ERL | ST_EIE) == (ST_IE | ST_EIE) && st & ST_IM7 != 0 {
+                let d = self.cop0[COMPARE].wrapping_sub(self.cop0[COUNT]);
+                let d = if d == 0 { 1u64 << 32 } else { d as u64 };
+                lim = lim.min(start + d);
+            }
+        }
+        lim
+    }
+
+    #[inline(never)]
+    fn probe_start(&mut self, bus: &mut Bus, now: u64) {
+        let p = Probe {
+            pc: self.pc,
+            start: now,
+            epoch: bus.iop_epoch,
+            gpr: self.gpr,
+            hi: self.hi,
+            lo: self.lo,
+            sa: self.sa,
+            facc: self.facc,
+            fcr31: self.fcr31,
+            fpr: self.fpr,
+            cop0: cop0_masked(&self.cop0),
+        };
+        match &mut self.probe {
+            Some(b) => **b = p,
+            None => self.probe = Some(Box::new(p)),
+        }
+        self.probing = true;
+        bus.code.probe = true;
+        bus.code.probe_dirty = false;
+        bus.code.probe_ext = false;
+    }
+
+    /// End the probe; `fail` counts against the loop head.
+    #[inline(never)]
+    pub(crate) fn probe_end(&mut self, bus: &mut Bus, fail: bool) {
+        if fail {
+            if let Some(p) = &self.probe {
+                let m = &mut self.blocks.map[(p.pc >> 2) as usize & MAP_MASK];
+                if m.pc == p.pc {
+                    m.pfails = (m.pfails + 1).min(PROBE_GIVE_UP);
+                }
+            }
+        }
+        self.probing = false;
+        bus.code.probe = false;
+        bus.code.probe_dirty = false;
+    }
+
+    /// Back at the probe's loop head: is the iteration a fixed point?
+    #[inline(never)]
+    fn probe_matches(&self, bus: &Bus) -> bool {
+        let Some(p) = &self.probe else { return false };
+        !bus.code.probe_dirty
+            && p.gpr == self.gpr
+            && p.hi == self.hi
+            && p.lo == self.lo
+            && p.sa == self.sa
+            && p.facc == self.facc
+            && p.fcr31 == self.fcr31
+            && p.fpr == self.fpr
+            && p.cop0 == cop0_masked(&self.cop0)
+            && !self.branch_pending
+    }
+}
 impl Ee {
     /// Run predecoded blocks back to back and return the EE cycles consumed (or execute a
     /// single instruction / interrupt entry through `step` when no block applies). The
@@ -1103,48 +1371,146 @@ impl Ee {
             return c;
         }
         if self.block_max == 0 || self.branch_pending {
+            if self.probing {
+                self.probe_end(bus, false);
+            }
             return self.step(bus);
         }
         let start = bus.sched.now();
         self.stats.runs += 1;
         // Stop where `step` would see Count reach Compare with the timer interrupt enabled.
         // (Count advances in lock-step with the clock; MTC0 Count/Compare ends the chain.)
-        let mut lim = limit;
-        if !bus.hle.enabled {
-            let st = self.cop0[STATUS];
-            if st & (ST_IE | ST_EXL | ST_ERL | ST_EIE) == (ST_IE | ST_EIE) && st & ST_IM7 != 0 {
-                let d = self.cop0[COMPARE].wrapping_sub(self.cop0[COUNT]);
-                let d = if d == 0 { 1u64 << 32 } else { d as u64 };
-                lim = lim.min(start + d);
-            }
-        }
+        let lim = self.irq_limit(bus, start, limit);
         let stop = lim.min(start.saturating_add(budget)).min(start + MAX_SKIP);
+        // Polling-loop parking is a Block-mode feature (not in BlockExact).
+        let park_ok = idle_cap > 0 && self.idle_skip && !bus.hle.enabled;
         self.count_base = start;
         let mut arena = std::mem::take(&mut self.blocks.arena);
         let mut now = start;
         let mut first = true;
+        // Last instruction of the previous block of this chain (a backward entry marks a
+        // loop head candidate).
+        let mut prev_end = 0u32;
         loop {
             let Some(e) = self.lookup(bus, self.pc, &mut arena) else {
                 if first {
                     self.blocks.arena = arena;
+                    if self.probing {
+                        self.probe_end(bus, false);
+                    }
                     self.stats.stepped += 1;
                     return self.step(bus);
                 }
                 break;
             };
             first = false;
+            if park_ok {
+                // Polling-loop probe (see `Probe`): back at the head after a whole iteration?
+                if self.probing {
+                    let (ppc, pstart, pepoch) = {
+                        let p = self.probe.as_ref().unwrap();
+                        (p.pc, p.start, p.epoch)
+                    };
+                    if pepoch != bus.iop_epoch || bus.code.probe_ext {
+                        // Changed from outside: counts as a failure too, so that heads in
+                        // busy code stop being probed; real polling loops succeed often.
+                        self.probe_end(bus, true);
+                    } else if self.pc == ppc && now > pstart {
+                        let ok = self.probe_matches(bus);
+                        self.probe_end(bus, !ok);
+                        if ok {
+                            let m = &mut self.blocks.map[(ppc >> 2) as usize & MAP_MASK];
+                            m.pfails = 0;
+                            let iter = now - pstart;
+                            let cap = lim.min(start.saturating_add(idle_cap)).min(start + MAX_SKIP);
+                            if now < cap {
+                                let k = (cap - now - 1) / iter;
+                                if k > 0 {
+                                    now += k * iter;
+                                    self.stats.idle_skips += 1;
+                                    self.stats.loop_skips += 1;
+                                    self.stats.idle_cycles += k * iter;
+                                    // Keep watching: the next run checks one iteration again.
+                                    self.probe_start(bus, now);
+                                    break;
+                                }
+                            }
+                        }
+                    } else if now - pstart > PARK_MAX {
+                        self.probe_end(bus, true);
+                    }
+                }
+                if !self.probing && e.pc <= prev_end {
+                    if e.pfails < PROBE_GIVE_UP {
+                        self.probe_start(bus, now);
+                    } else {
+                        // Given up: retry after 256 - PROBE_GIVE_UP more backward entries.
+                        let m = &mut self.blocks.map[(e.pc >> 2) as usize & MAP_MASK];
+                        m.pfails = m.pfails.wrapping_add(1);
+                    }
+                }
+            }
             let idle;
             let bstart = now;
             if self.sample {
                 PROF_PC.store(e.pc, core::sync::atomic::Ordering::Relaxed);
             }
             let t0 = if self.hot.is_some() { tsc() } else { 0 };
-            (now, idle) = self.exec(bus, &arena, e, now, lim);
+            (now, idle) = self.exec(bus, &arena, e, now, lim, stop);
+            prev_end = e.pc.wrapping_add(4 * (e.len as u32 - 1));
             if let Some(h) = &mut self.hot {
                 let v = h.entry(e.pc).or_insert((0, 0, 0));
                 v.0 += 1;
                 v.1 += now - bstart;
                 v.2 += tsc() - t0;
+            }
+            if e.cw.x != 0 && !self.blk_hard && self.blk_limit != 0 && self.pc == e.pc && !self.branch_pending {
+                // Count polling wait: the iterations that still see `Count - s < b` only
+                // rewrite x, y, z; jump to the last of them that fits before the stop point.
+                let w = e.cw;
+                let iter = now - bstart;
+                let c1 = self.cop0[COUNT].wrapping_add((now - self.count_base) as u32);
+                let s = r32(self, w.s);
+                let b = r64(self, w.b);
+                let x1 = c1.wrapping_sub(s) as u64;
+                let cap = lim.min(start.saturating_add(idle_cap)).min(start + MAX_SKIP);
+                if iter > 0 && b < 0x8000_0000 && x1 < b && now < cap {
+                    let left = (b - x1).div_ceil(iter);
+                    let k = ((cap - now - 1) / iter).min(left);
+                    if k > 0 {
+                        let ck = c1.wrapping_add(((k - 1) * iter) as u32);
+                        w32(self, w.x, ck);
+                        w32(self, w.y, ck.wrapping_sub(s));
+                        w64(self, w.z, 1);
+                        now += k * iter;
+                        self.stats.idle_skips += 1;
+                        self.stats.idle_cycles += k * iter;
+                        break;
+                    }
+                }
+            }
+            if idle == Some(false) && e.cnt.c != 0 {
+                // Counting delay loop: jump over the iterations that will branch back.
+                let l = e.cnt;
+                let c = r64(self, l.c);
+                let left = count_loop_remaining(l, c, r64(self, l.t));
+                let iter = now - bstart;
+                let cap = lim.min(start.saturating_add(idle_cap)).min(start + MAX_SKIP);
+                if iter > 0 && now < cap {
+                    let k = ((cap - now - 1) / iter).min(left);
+                    if k > 0 {
+                        let v = (c as u32).wrapping_add((k as u32).wrapping_mul(l.d as i32 as u32));
+                        w32(self, l.c, v);
+                        now += k * iter;
+                        self.stats.idle_skips += 1;
+                        self.stats.idle_cycles += k * iter;
+                        break;
+                    }
+                }
+                if self.blk_limit == 0 || now >= stop {
+                    break;
+                }
+                continue;
             }
             if let Some(same) = idle {
                 let m = &mut self.blocks.map[(e.pc >> 2) as usize & MAP_MASK];
@@ -1293,13 +1659,15 @@ impl Ee {
         if wmask.count_ones() as usize > MAX_WREGS {
             pure_ = false;
         }
-        Entry { pc, gen, start: start as u32, len: len as u16, plen: plen as u16, pure_, wmask, fails: 0 }
+        let cnt = if pure_ { count_pattern(&arena[start..start + plen], pc) } else { CountLoop::default() };
+        let cw = count_wait_pattern(&arena[start..start + plen], pc);
+        Entry { pc, gen, start: start as u32, len: len as u16, plen: plen as u16, pure_, wmask, fails: 0, cnt, cw, pfails: 0 }
     }
 
     /// Execute one block starting at cycle `now`; returns the cycle after its last executed
     /// instruction and whether it proved to be an idle loop (see `system.rs`).
     #[inline(always)]
-    fn exec(&mut self, bus: &mut Bus, arena: &[Ins], e: Entry, now: u64, lim: u64) -> (u64, Option<bool>) {
+    fn exec(&mut self, bus: &mut Bus, arena: &[Ins], e: Entry, now: u64, lim: u64, stop: u64) -> (u64, Option<bool>) {
         self.blk_limit = lim;
         self.blk_hard = false;
 
@@ -1321,16 +1689,31 @@ impl Ee {
         let n = ins.len();
         let mut now = now;
         let mut k = 0;
+        // Plain self-loop (no idle / counting / wait pattern, no probe watching it): run
+        // further iterations here instead of going back through the chain loop.
+        let spin = !idle && e.cnt.c == 0 && e.cw.x == 0 && !self.probing && self.hot.is_none();
         loop {
             let i = &ins[k];
-            PROF_PC.store(i.pc, core::sync::atomic::Ordering::Relaxed); // TEMP
             now = dispatch(i.h, self, bus, i, now);
             k += 1;
-            if now >= self.blk_limit || k >= n {
+            if now >= self.blk_limit || k >= n || (i.flags & F_DELAY != 0 && self.blk_target != i.pc.wrapping_add(4)) {
+                // (the last case: taken branch inside a superblock)
+                if spin
+                    && k == e.plen as usize
+                    && i.flags & F_DELAY != 0
+                    && self.blk_target == e.pc
+                    && now < stop
+                    && self.blk_limit != 0
+                    && !self.blk_hard
+                    && !self.iop_sync
+                    && !self.halted
+                {
+                    self.stats.blocks += 1;
+                    self.stats.instrs += k as u64;
+                    k = 0;
+                    continue;
+                }
                 break;
-            }
-            if i.flags & F_DELAY != 0 && self.blk_target != i.pc.wrapping_add(4) {
-                break; // taken branch inside a superblock
             }
         }
         let last = &ins[k - 1];
@@ -1513,6 +1896,156 @@ mod tests {
         let c = ee.run(&mut bus, u64::MAX, 1, 0);
         bus.sched.advance(c as u64);
         assert_eq!((ee.gpr[4], ee.gpr[5]), (0, 4));
+    }
+
+    /// Counting delay loops (all branch kinds, increment before / in the delay slot, wrap
+    /// and never-ending cases) are fast-forwarded and end in the same state as `step`.
+    #[test]
+    fn counting_loops_skip_exactly() {
+        let mut skipped = 0;
+        let starts: [u64; 7] = [0, 1, 5, 1000, 0x7FFF_FFF0, 0xFFFF_FFFF_8000_0005, 0xFFFF_FFFF_FFFF_FFFE];
+        for kind in 0..6u32 {
+            for &d in &[-1i32, 1, -3, 2] {
+                for pre in [true, false] {
+                    for &c0 in &starts {
+                        let br = match kind {
+                            0 => i(0x05, 2, 3, -0), // bne v0, v1
+                            1 => i(0x07, 2, 0, 0),  // bgtz
+                            2 => i(0x01, 2, 1, 0),  // bgez
+                            3 => i(0x01, 2, 0, 0),  // bltz
+                            4 => i(0x06, 2, 0, 0),  // blez
+                            _ => i(0x05, 3, 2, 0),  // bne v1, v0
+                        };
+                        let inc = addiu(2, 2, d);
+                        // BASE: nop; [inc]; nop; branch -> BASE; [inc | nop]; then park.
+                        let off = if pre { -4 } else { -3 };
+                        let mut prog = vec![0];
+                        if pre {
+                            prog.push(inc);
+                        }
+                        prog.push(0);
+                        prog.push((br & !0xFFFF) | ((off as u32) & 0xFFFF));
+                        prog.push(if pre { 0 } else { inc });
+                        let park = BASE + 4 * prog.len() as u32;
+                        prog.push(j(park));
+                        prog.push(0);
+                        let mk = || {
+                            let (mut ee, bus) = setup(&prog);
+                            ee.gpr[2] = c0 as u128;
+                            ee.gpr[3] = 7;
+                            (ee, bus)
+                        };
+                        const C: u64 = 300_000;
+                        let (mut a, mut ab) = mk();
+                        while ab.sched.now() < C {
+                            let c = a.step(&mut ab);
+                            ab.sched.advance(c as u64);
+                        }
+                        let (mut b, mut bb) = mk();
+                        while bb.sched.now() < C {
+                            let c = b.run(&mut bb, C, u64::MAX, u64::MAX);
+                            bb.sched.advance(c as u64);
+                        }
+                        let ctx = format!("kind {kind} d {d} pre {pre} c0 {c0:x}");
+                        assert_eq!(ab.sched.now(), bb.sched.now(), "{ctx}");
+                        assert_eq!((a.pc, a.gpr, a.cop0[COUNT]), (b.pc, b.gpr, b.cop0[COUNT]), "{ctx}");
+                        skipped += b.stats.idle_cycles;
+                    }
+                }
+            }
+        }
+        assert!(skipped > 1_000_000, "{skipped}");
+    }
+
+    /// Count polling waits are fast-forwarded and end in the same state as `step`.
+    #[test]
+    fn count_wait_skip_exactly() {
+        let mut skipped = 0;
+        for &(s, b) in &[(0u64, 50_000u64), (0, 3), (100, 100_000), (0xFFFF_FFFF_FFFF_FF00, 70_000), (5, 0x9000_0000), (0, 0)] {
+            for nops in 0..3 {
+                let mfc0 = (0x10 << 26) | (2 << 16) | (9 << 11);
+                let subu = (2 << 21) | (3 << 16) | (2 << 11) | 0x23;
+                let sltu = (2 << 21) | (4 << 16) | (2 << 11) | 0x2B;
+                let mut prog = vec![mfc0, subu, sltu];
+                prog.extend(std::iter::repeat(0).take(nops));
+                let off = -(prog.len() as i32) - 1;
+                prog.push(i(0x05, 2, 0, off));
+                prog.push(0);
+                let park = BASE + 4 * prog.len() as u32;
+                prog.push(j(park));
+                prog.push(0);
+                let mk = || {
+                    let (mut ee, bus) = setup(&prog);
+                    ee.gpr[3] = s as u128;
+                    ee.gpr[4] = b as u128;
+                    ee.cop0[COUNT] = 17;
+                    (ee, bus)
+                };
+                const C: u64 = 200_000;
+                let (mut a, mut ab) = mk();
+                while ab.sched.now() < C {
+                    let c = a.step(&mut ab);
+                    ab.sched.advance(c as u64);
+                }
+                let (mut b2, mut bb) = mk();
+                while bb.sched.now() < C {
+                    let c = b2.run(&mut bb, C, u64::MAX, u64::MAX);
+                    bb.sched.advance(c as u64);
+                }
+                let ctx = format!("s {s:x} b {b:x} nops {nops}");
+                assert_eq!(ab.sched.now(), bb.sched.now(), "{ctx}");
+                assert_eq!((a.pc, a.gpr, a.cop0[COUNT]), (b2.pc, b2.gpr, b2.cop0[COUNT]), "{ctx}");
+                skipped += b2.stats.idle_cycles;
+            }
+        }
+        assert!(skipped > 100_000, "{skipped}");
+    }
+
+    /// Multi-block polling loops (a call per iteration) are skipped when an iteration is a
+    /// fixed point, and run normally when it is not (Count read, memory changing); either
+    /// way the result matches `step`.
+    #[test]
+    fn polling_loop_probe_exact() {
+        let jal = |t: u32| (3 << 26) | ((t >> 2) & 0x03FF_FFFF);
+        let jr_ra = (31 << 21) | 8;
+        let f = BASE + 0x40;
+        // (body of F, expected skip)
+        let bodies: [(&[u32], bool); 4] = [
+            (&[i(0x23, 0, 2, 0x2000)], true),                                  // lw v0
+            (&[i(0x2B, 0, 0, 0x2004), i(0x23, 0, 2, 0x2000)], true),           // sw zero (same value); lw v0
+            (&[(0x10 << 26) | (8 << 16) | (9 << 11), (8 << 21) | (4 << 16) | (2 << 11) | 0x2B, i(0x0E, 2, 2, 1)], false), // Count wait
+            (&[i(0x23, 0, 9, 0x2008), addiu(9, 9, 1), i(0x2B, 0, 9, 0x2008), i(0x23, 0, 2, 0x2000)], false), // counter in memory
+        ];
+        for (body, expect_skip) in bodies {
+            let mut prog = vec![0u32; 0x20];
+            prog[0] = jal(f);
+            prog[2] = i(0x04, 2, 0, -3); // beq v0, zero, BASE
+            prog[4] = j(BASE + 0x10);
+            for (k, w) in body.iter().enumerate() {
+                prog[0x10 + k] = *w;
+            }
+            prog[0x10 + body.len()] = jr_ra;
+            let mk = || {
+                let (mut ee, bus) = setup(&prog);
+                ee.gpr[4] = 300_000;
+                (ee, bus)
+            };
+            const C: u64 = 400_000;
+            let (mut a, mut ab) = mk();
+            while ab.sched.now() < C {
+                let c = a.step(&mut ab);
+                ab.sched.advance(c as u64);
+            }
+            let (mut b, mut bb) = mk();
+            while bb.sched.now() < C {
+                let c = b.run(&mut bb, C, u64::MAX, u64::MAX);
+                bb.sched.advance(c as u64);
+            }
+            assert_eq!(ab.sched.now(), bb.sched.now());
+            assert_eq!((a.pc, a.gpr, a.cop0[COUNT]), (b.pc, b.gpr, b.cop0[COUNT]), "{body:x?}");
+            assert_eq!(ab.ram[0x2000..0x2010], bb.ram[0x2000..0x2010]);
+            assert_eq!(b.stats.loop_skips > 0, expect_skip, "{body:x?} {:?}", b.stats.loop_skips);
+        }
     }
 
     /// Differential fuzz: random programs (ALU, mult/div, HI/LO, loads/stores incl. unaligned

@@ -14,9 +14,11 @@
 //!   the cycle where COP0 Count reaches Compare while that interrupt is enabled), which is
 //!   exactly where the per-instruction loop would stop. Interrupts are checked before every
 //!   block. Every instruction that can change the schedule or the interrupt state ends its
-//!   block immediately (device-register writes, all COP0 instructions incl. MTC0 Status /
-//!   Compare, EI, DI, ERET, SYSCALL, BREAK, CTC2, VCALLMS, stores into decoded code), so the
-//!   next interrupt check happens at the same instruction boundary as with `step`.
+//!   block immediately (device-register writes, MTC0 Count / Compare / Status / Cause, EI,
+//!   DI, ERET, SYSCALL, BREAK, CTC2 FBRST / CMSAR1, VCALLMS[R], stores into decoded code), so
+//!   the next interrupt check happens at the same instruction boundary as with `step`. (MTC0
+//!   to other COP0 registers and other CTC2 writes cannot change the interrupt state and do
+//!   not end the block.)
 //!   Bound: an event or EE-side interrupt is delivered 0 cycles later than with `step`
 //!   (with the IOP disabled, block mode is bit-identical to `step`; checked by the HLE demo
 //!   hash and by `tests::block_vs_step_timer_irq`). Interrupts raised by the IOP side (SIF /
@@ -40,6 +42,16 @@
 //! one quantum old). While catching up, the IOP sees `sched.now()` = the EE's clock (up to
 //! one quantum ahead of its own position).
 //!
+//! **Parked IOP** (`EeMode::Block` only): once the IOP has verified an idle loop (a full
+//! iteration that changed no register), it is remembered (`IopCpu::idle_period`) and the
+//! IOP is fast-forwarded in whole iterations without executing anything while nothing it
+//! can observe changes (`Bus::iop_epoch`, bumped by every scheduler event and every IOP
+//! device write; the IOP interrupt line). While it is parked the EE is not stopped every
+//! quantum (its budget is unlimited up to the next event or EE SIF access), and the IOP
+//! debt is paid in whole idle iterations, so the IOP can be up to one idle-loop iteration
+//! (rounded up) ahead of the EE. An EE SIF register access still ends the EE block and
+//! syncs the IOP before the next block.
+//!
 //! # Idle loops
 //!
 //! A block that is a "pure" loop body (only ALU ops, loads and branches; no stores, no
@@ -54,6 +66,25 @@
 //! idle loop keeps its own direct skip (a special case of the same rule). Pure self-loops
 //! that change a register on 8 consecutive iterations (counting loops) stop being checked.
 //! Polled device registers treated as constant: GS privileged, INTC, DMAC, SIF, GIF/VIF.
+//!
+//! Further fixed-point skips (all `EeMode::Block` only; same stop rules, never past the
+//! stop point, the last iteration always runs for real):
+//! * **Counting delay loops** (`block::CountLoop`: only NOPs, one `addiu c, c, d` and a
+//!   self-loop branch on `c`, against zero or `rt`): the remaining iterations are computed
+//!   and `c` is set to its value after the skipped ones.
+//! * **Count polling waits** (`block::CountWait`: `mfc0 x, Count; subu y, x, s; sltu z, y,
+//!   b; nops; bne z, zero`): skipped up to the last iteration that still sees `Count - s <
+//!   b`, with x / y / z set as that iteration leaves them.
+//! * **Multi-block polling loops** (`block::Probe`): a loop head entered by a backward
+//!   branch is snapshotted (all GPRs, HI/LO, SA, FPU, COP0 except Count); if the CPU comes
+//!   back to it within `PARK_MAX` cycles with identical state, no memory changed (stores of
+//!   the same value are allowed), no device register with side effects was touched, Count
+//!   and VU0 were not used, and nothing external happened (`Bus::iop_epoch`, DMA into RAM),
+//!   one iteration is a fixed point and further whole iterations are skipped. Covers loops
+//!   that call functions and make syscalls (e.g. the BIOS SIF polling loop).
+//!
+//! A plain self-loop block (no pattern above) keeps iterating inside `exec` instead of
+//! returning to the chain loop; this changes no timing (same stop checks).
 //!
 //! `EeMode::Step` is the reference per-instruction loop; `EeMode::BlockExact` runs every
 //! instruction through the block handlers but stops after each one and interleaves the IOP

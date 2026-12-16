@@ -25,13 +25,29 @@ pub(super) struct Vertex {
     pub v: i32,
 }
 
+/// `a.div_euclid(b)` (floor division for b > 0) without a 64-bit integer division in the
+/// common case: shift for powers of two, else the f64 quotient (exact operands below 2^52, so
+/// it is within one of the true quotient) corrected with exact integer products.
 #[inline(always)]
-fn floor_div(a: i64, b: i64) -> i64 {
+pub(super) fn floor_div(a: i64, b: i64) -> i64 {
+    if b > 0 && b & (b - 1) == 0 {
+        return a >> b.trailing_zeros();
+    }
+    if b > 0 && a.unsigned_abs() < 1 << 52 && b < 1 << 52 {
+        let mut q = (a as f64 / b as f64) as i64;
+        while q * b > a {
+            q -= 1;
+        }
+        while (q + 1) * b <= a {
+            q += 1;
+        }
+        return q;
+    }
     a.div_euclid(b)
 }
 #[inline(always)]
-fn ceil_div(a: i64, b: i64) -> i64 {
-    -((-a).div_euclid(b))
+pub(super) fn ceil_div(a: i64, b: i64) -> i64 {
+    -floor_div(-a, b)
 }
 /// `v.floor() as i32` without the libm call (x86-64 baseline has no SSE4.1 `roundsd`).
 /// Bit-identical for every input, including NaN (0) and out-of-range values (saturated).

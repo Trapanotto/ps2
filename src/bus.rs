@@ -250,6 +250,17 @@ impl Bus {
 
     // ---- writes ------------------------------------------------------------
 
+    /// Polling-loop probe (`ee::block`): note a store that changes memory or hits a device.
+    #[inline(always)]
+    fn probe_store(&mut self, p: u32, new: &[u8]) {
+        if self.code.probe {
+            match self.mem(p, new.len()) {
+                Some(m) if m == new => {}
+                _ => self.code.probe_dirty = true,
+            }
+        }
+    }
+
     /// Decoded-code invalidation for a store of `len` bytes at physical address `p`.
     #[inline(always)]
     fn note_ram_write(&mut self, p: u32, len: u32) {
@@ -263,6 +274,7 @@ impl Bus {
 
     pub fn write8(&mut self, addr: u32, val: u8) {
         let p = phys(addr);
+        self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 1);
         if let Some(m) = self.mem_mut(p, 1) {
             m[0] = val;
@@ -274,6 +286,7 @@ impl Bus {
 
     pub fn write16(&mut self, addr: u32, val: u16) {
         let p = phys(addr);
+        self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 2);
         if let Some(m) = self.mem_mut(p, 2) {
             m.copy_from_slice(&val.to_le_bytes());
@@ -284,6 +297,7 @@ impl Bus {
 
     pub fn write32(&mut self, addr: u32, val: u32) {
         let p = phys(addr);
+        self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 4);
         if let Some(m) = self.mem_mut(p, 4) {
             m.copy_from_slice(&val.to_le_bytes());
@@ -294,6 +308,7 @@ impl Bus {
 
     pub fn write64(&mut self, addr: u32, val: u64) {
         let p = phys(addr);
+        self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 8);
         if let Some(m) = self.mem_mut(p, 8) {
             m.copy_from_slice(&val.to_le_bytes());
@@ -309,6 +324,7 @@ impl Bus {
 
     pub fn write128(&mut self, addr: u32, val: u128) {
         let p = phys(addr);
+        self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 16);
         if let Some(m) = self.mem_mut(p, 16) {
             m.copy_from_slice(&val.to_le_bytes());
@@ -329,6 +345,9 @@ impl Bus {
     // ---- I/O dispatch (physical addresses) ----------------------------------
 
     fn io_read32(&mut self, p: u32) -> u32 {
+        if self.code.probe && !crate::ee::mem::io_is_idle_safe(p) {
+            self.code.probe_dirty = true;
+        }
         match p {
             0x1000_0000..=0x1000_1FFF => self.timers.read(p, self.sched.now()),
             0x1000_3000..=0x1000_37FF => self.gif.read(p),
