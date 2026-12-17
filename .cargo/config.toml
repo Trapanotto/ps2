@@ -1,0 +1,7 @@
+# The EE JIT places run-time generated functions into the core's function table, so the
+# table must be exported and growable.
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "link-arg=--export-table",
+    "-C", "link-arg=--growable-table",
+]

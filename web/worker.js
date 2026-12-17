@@ -15,6 +15,8 @@
 //   {type:'log', text}
 //   {type:'error', message}
 
+import { createJitHost } from './jit.js';
+
 const CYCLES_PER_SECOND = 294912000;
 const FRAME_MS = 1000 / 59.94;
 const MAX_FRAMES_PER_TICK = 2;
@@ -59,14 +61,17 @@ function describe(e) {
 async function loadCore() {
   const resp = await fetch('./ps2_core.wasm', { cache: 'no-store' });
   if (!resp.ok) throw new Error(`ps2_core.wasm nicht gefunden (HTTP ${resp.status})`);
+  const jit = createJitHost();
+  const imports = { env: { ...jit.env } };
   let instance;
   try {
-    ({ instance } = await WebAssembly.instantiateStreaming(resp.clone(), {}));
+    ({ instance } = await WebAssembly.instantiateStreaming(resp.clone(), imports));
   } catch {
     // Fallback: e.g. wrong Content-Type on the server.
     const bytes = await resp.arrayBuffer();
-    ({ instance } = await WebAssembly.instantiate(bytes, {}));
+    ({ instance } = await WebAssembly.instantiate(bytes, imports));
   }
+  jit.attach(instance.exports);
   return instance.exports;
 }
 
