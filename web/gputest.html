@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>GS-Renderer-Vergleich (Software / WebGPU)</title>
+<style>
+  body { background: #0d1117; color: #e6edf3; font: 13px system-ui, sans-serif; margin: 16px; }
+  input[type=text] { width: 520px; background: #161b22; color: inherit; border: 1px solid #2a313c; padding: 3px 6px; }
+  input[type=number] { width: 80px; background: #161b22; color: inherit; border: 1px solid #2a313c; }
+  button { background: #161b22; color: inherit; border: 1px solid #2a313c; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  label { display: inline-block; margin: 3px 10px 3px 0; }
+  pre { background: #161b22; border: 1px solid #2a313c; padding: 8px; white-space: pre-wrap; font: 12px ui-monospace, Consolas, monospace; max-height: 60vh; overflow: auto; }
+  canvas { border: 1px solid #2a313c; margin-right: 8px; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<h3>GS-Renderer-Vergleich: Software gegen WebGPU</h3>
+<p>Spielt GS-Aufzeichnungen durch beide Renderer ab und vergleicht VRAM und angezeigte Bilder.
+Benötigt ein mit <code>--cfg gs_replay_wasm</code> gebautes Modul und Aufzeichnungen, die der lokale Testserver bereitstellt.</p>
+<div>
+  <label>Modul <input id="wasm" type="text"></label><br>
+  <label>Aufzeichnung <input id="dump" type="text"></label><br>
+  <label>Bilder <input id="frames" type="number" value="300"></label>
+  <label>Vergleich alle <input id="every" type="number" value="25"> Bilder</label>
+  <label><input id="resync" type="checkbox" checked> nach jedem Vergleich resynchronisieren</label>
+  <label><input id="show" type="checkbox" checked> Bilder zeigen</label><br>
+  <button id="run">Vergleichen</button>
+  <button id="bench">GPU-Messung</button>
+  <button id="synth">Synthetische Tests</button>
+</div>
+<p><canvas id="cs" width="320" height="224"></canvas><canvas id="cg" width="320" height="224"></canvas><canvas id="cd" width="320" height="224"></canvas></p>
+<pre id="log"></pre>
+<script type="module" src="./gputest.js"></script>
+</body>
+</html>

@@ -63,6 +63,11 @@ mod wasm {
         out: Vec<u8>,
         all: u64,
         last: u64,
+        /// Second instance recording WebGPU commands (web/gputest.js).
+        g2: Gs,
+        pos2: usize,
+        out2: Vec<u8>,
+        size: (u32, u32),
     }
     static mut R: Option<R> = None;
 
@@ -77,7 +82,9 @@ mod wasm {
     #[no_mangle]
     pub unsafe extern "C" fn gsr_init(ptr: *mut u8, len: usize) {
         let dump = Vec::from_raw_parts(ptr, len, len.max(1));
-        R = Some(R { gs: Gs::new(), dump, pos: 0, out: Vec::new(), all: FNV0, last: 0 });
+        let mut g2 = Gs::new();
+        g2.set_gpu(true);
+        R = Some(R { gs: Gs::new(), dump, pos: 0, out: Vec::new(), all: FNV0, last: 0, g2, pos2: 0, out2: Vec::new(), size: (0, 0) });
     }
 
     /// Replay up to `n` frames; returns the number displayed.
@@ -87,6 +94,7 @@ mod wasm {
         let mut k = 0;
         while k < n {
             let Some((w, h)) = replay_frame(&mut r.gs, &r.dump, &mut r.pos, &mut r.out) else { break };
+            r.size = (w, h);
             r.last = fb_hash(w, h, &r.out);
             r.all = fnv(r.all, &r.last.to_le_bytes());
             k += 1;
@@ -107,5 +115,70 @@ mod wasm {
             }
         };
         (v >> (32 * (i & 1))) as u32
+    }
+
+    // ---- second instance recording WebGPU commands (web/gputest.js) ----
+
+    /// Replay up to `n` frames on the GPU instance (call gsr2_pkg / submit / gsr2_consumed
+    /// after each); returns the number displayed.
+    #[no_mangle]
+    pub extern "C" fn gsr2_run(n: u32) -> u32 {
+        let r = r();
+        let mut k = 0;
+        while k < n {
+            if replay_frame(&mut r.g2, &r.dump, &mut r.pos2, &mut r.out2).is_none() {
+                break;
+            }
+            r.g2.readback_done();
+            k += 1;
+        }
+        k
+    }
+    /// Copy the software instance's VRAM and CLUT into the GPU instance (uploaded with the
+    /// next package), so later differences are only those of the following frames.
+    #[no_mangle]
+    pub extern "C" fn gsr2_resync() {
+        let r = r();
+        let v = r.gs.vram_words().to_vec();
+        r.g2.vram_mut().copy_from_slice(&v);
+        let c = *r.gs.clut_words();
+        *r.g2.clut_words() = c;
+        r.g2.gpu.as_mut().unwrap().need_sync = true;
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr2_pkg() -> *const u32 {
+        let r = r();
+        r.g2.gpu_flush();
+        r.g2.gpu.as_mut().unwrap().package()
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr2_consumed() {
+        r().g2.gpu.as_mut().unwrap().consumed();
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr2_vram_ptr() -> *mut u32 {
+        r().g2.vram_mut().as_mut_ptr()
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr2_clut_ptr() -> *mut u16 {
+        r().g2.clut_words().as_mut_ptr()
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr2_stat(i: u32) -> f64 {
+        r().g2.gpu.as_ref().unwrap().stats[i as usize] as f64
+    }
+    /// Software instance: VRAM, last displayed picture (RGBA8) and its size.
+    #[no_mangle]
+    pub extern "C" fn gsr_vram_ptr() -> *const u32 {
+        r().gs.vram_words().as_ptr()
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr_out_ptr() -> *const u8 {
+        r().out.as_ptr()
+    }
+    #[no_mangle]
+    pub extern "C" fn gsr_out_size() -> u32 {
+        let (w, h) = r().size;
+        w | (h << 16)
     }
 }

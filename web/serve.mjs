@@ -1,5 +1,7 @@
 // Zero-dependency static file server for the web/ directory.
-// Usage: node web/serve.mjs [port]   (port: argv[2], else env PORT, else 8080)
+// Usage: node web/serve.mjs [port] [--mount /prefix=dir ...]   (port: argv[2], else env PORT,
+// else 8080). A mount serves a local directory under a URL prefix (tests only, e.g. GS recordings
+// from target/ for gputest.html; nothing outside web/ is published).
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -8,6 +10,13 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] || process.env.PORT || 8080);
+const mounts = [];
+for (let i = 3; i < process.argv.length; i++) {
+  if (process.argv[i] === '--mount' && process.argv[i + 1]) {
+    const [prefix, dir] = process.argv[++i].split('=');
+    mounts.push({ prefix: prefix.replace(/\/+$/, ''), dir: path.resolve(dir) });
+  }
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -45,9 +54,17 @@ const server = http.createServer((req, res) => {
   }
   if (urlPath.includes('\0')) return send(res, 400, 'Bad Request');
 
-  // Resolve inside root only (path traversal protection).
-  let filePath = path.resolve(root, '.' + path.posix.normalize('/' + urlPath));
-  if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+  // Resolve inside root (or a mount) only (path traversal protection).
+  let base = root;
+  for (const m of mounts) {
+    if (urlPath.startsWith(m.prefix + '/')) {
+      base = m.dir;
+      urlPath = urlPath.slice(m.prefix.length);
+      break;
+    }
+  }
+  let filePath = path.resolve(base, '.' + path.posix.normalize('/' + urlPath));
+  if (filePath !== base && !filePath.startsWith(base + path.sep)) {
     return send(res, 403, 'Forbidden');
   }
 

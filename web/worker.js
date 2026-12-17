@@ -6,6 +6,9 @@
 //   {type:'pause'} / {type:'resume'}
 //   {type:'reset'}                       re-init machine, re-run the last loaded image (ELF or BIOS)
 //   {type:'pad', buttons}                DualShock bits, active high
+//   {type:'init', canvas, renderer}      OffscreenCanvas for WebGPU output (transferred) and the
+//                                        wanted renderer: 'auto' | 'webgpu' | 'software'
+//   {type:'setRenderer', mode}           switch renderer at run time (same values)
 // Messages out (worker -> main):
 //   {type:'ready'}
 //   {type:'loaded', kind:'elf'|'bios', ok, size}
@@ -14,8 +17,10 @@
 //   {type:'stats', fps, speed, pc, iopPc, bios, cycles, halted, paused, running, hasProgram, errored}
 //   {type:'log', text}
 //   {type:'error', message}
+//   {type:'renderer', active:'webgpu'|'software', wanted, info, reason}
 
 import { createJitHost } from './jit.js';
+import { createGpuRenderer } from './gpu.js';
 
 const CYCLES_PER_SECOND = 294912000;
 const FRAME_MS = 1000 / 59.94;
@@ -42,6 +47,20 @@ let pad = 0;
 let timer = null;         // run-loop timeout id; non-null == loop running
 let lastTick = 0;
 let acc = 0;
+
+// ---- renderer ----
+let gpuCanvas = null;     // OffscreenCanvas from the main thread (WebGPU output)
+let wanted = 'auto';      // 'auto' | 'webgpu' | 'software'
+let gpu = null;           // WebGPU renderer (web/gpu.js) once created
+let gpuActive = false;    // the core records GPU commands
+let gpuFailed = '';       // why WebGPU is unavailable (empty: not tried or fine)
+let switching = false;    // renderer switch in progress (run loop paused)
+let gpuInit = null;       // pending createGpuRenderer promise
+let inFrame = null;       // promise of the frame being run (renderer switches wait for it)
+let rendererQueue = Promise.resolve(); // serialises renderer switches
+let gpuDebug = '';        // test hook from ?gpudebug=: 'nogpu' (WebGPU unavailable), 'lose' (device loss after 300 frames)
+let gpuFrames = 0;
+const GPU_INIT_TIMEOUT_MS = 10000;
 
 let frames = 0;           // frames since last stats message
 let statsT = 0;
@@ -103,9 +122,15 @@ function ensureLoop() {
   timer = setTimeout(tick, 0);
 }
 
-function tick() {
+async function tick() {
   timer = null;
   if (!hasProgram || paused || errored) return;
+  if (inFrame || switching || (gpuActive && gpu && gpu.busy())) {
+    // A frame is still awaiting the GPU (readback), the GPU is busy with earlier frames, or a
+    // renderer switch is running: try again shortly.
+    timer = setTimeout(tick, 2);
+    return;
+  }
 
   const now = performance.now();
   acc += now - lastTick;
@@ -116,9 +141,14 @@ function tick() {
   let slow = false;
   while (acc >= FRAME_MS && n < MAX_FRAMES_PER_TICK && !slow) {
     const t0 = performance.now();
-    if (!stepFrame()) return; // trap: errored is set, loop stays stopped
+    inFrame = stepFrame();
+    const ok = await inFrame;
+    inFrame = null;
+    if (!ok) return; // trap: errored is set, loop stays stopped
+    if (!hasProgram || paused || errored) return;
     acc -= FRAME_MS;
     n++;
+    if (switching || (gpuActive && gpu && gpu.busy())) break;
     // A frame slower than real time (typical while a BIOS boots): yield to the
     // event loop so the stats timer and incoming messages get a turn.
     slow = performance.now() - t0 > FRAME_MS;
@@ -129,17 +159,125 @@ function tick() {
   timer = setTimeout(tick, slow ? 0 : Math.max(1, Math.ceil(FRAME_MS - acc)));
 }
 
-function stepFrame() {
+async function stepFrame() {
   try {
     ex.ps2_run_frame();
+    if (gpuActive) {
+      await submitGpu();
+      if (gpuDebug === 'lose' && ++gpuFrames === 300) {
+        gpu.destroy();
+        onGpuLost('simuliert (?gpudebug=lose)');
+      }
+    }
+    else sendFramebuffer();
     frames++;
-    sendFramebuffer();
     drainOutput();
     return true;
   } catch (e) {
     fail(e);
     return false;
   }
+}
+
+// Submits the recorded GPU commands. If the core stopped mid-frame for a VRAM readback
+// (local->host transfer), waits for the pages, hands them over and continues the frame.
+async function submitGpu() {
+  for (;;) {
+    if (!gpuActive) return;
+    const pkg = ex.ps2_gpu_pkg();
+    if (!pkg) return;
+    const hdr = new Uint32Array(ex.memory.buffer, pkg, 24).slice();
+    const flags = gpu.submit(ex.memory, pkg, { vramPtr: ex.ps2_gpu_vram_ptr(), clutPtr: ex.ps2_gpu_clut_ptr() });
+    ex.ps2_gpu_consumed();
+    if (!(flags & 2)) return;
+    await gpu.readPages(ex.memory, ex.ps2_gpu_vram_ptr(), hdr[13], hdr[14]);
+    ex.ps2_gpu_readback_done();
+    ex.ps2_run_frame();
+  }
+}
+
+// ---- renderer selection ---------------------------------------------------
+
+function postRenderer(reason = '') {
+  const info = gpu ? [gpu.adapterInfo.vendor, gpu.adapterInfo.architecture].filter(Boolean).join(' ') : '';
+  post({ type: 'renderer', active: gpuActive ? 'webgpu' : 'software', wanted, info, reason: reason || gpuFailed });
+}
+
+async function ensureGpu() {
+  if (gpu && !gpu.isLost()) return gpu;
+  if (!gpuCanvas) throw new Error('kein Canvas für WebGPU');
+  if (gpuDebug === 'nogpu') throw new Error('simuliert (?gpudebug=nogpu)');
+  if (!gpuInit) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Zeitüberschreitung beim Anlegen des Geräts')), GPU_INIT_TIMEOUT_MS);
+    });
+    gpuInit = Promise.race([createGpuRenderer({ canvas: gpuCanvas, onLost: onGpuLost }), timeout])
+      .finally(() => { clearTimeout(timer); gpuInit = null; });
+  }
+  gpu = await gpuInit;
+  return gpu;
+}
+
+function onGpuLost(message) {
+  gpuFailed = `WebGPU-Gerät verloren (${message})`;
+  post({ type: 'log', text: `[renderer] ${gpuFailed}, wechsle auf Software. Nur auf der GPU gezeichnete Bildinhalte gehen dabei verloren.\n` });
+  gpu = null;
+  if (gpuActive && ex) {
+    gpuActive = false;
+    try { ex.ps2_gpu_enable(0); } catch (e) { fail(e); }
+  }
+  postRenderer();
+}
+
+// Switch to the renderer `mode` wants ('auto' prefers WebGPU). Falls back to software.
+// Calls are serialised; emulation keeps running in software while the GPU device is created.
+function applyRenderer(mode) {
+  wanted = mode;
+  rendererQueue = rendererQueue.then(() => switchRenderer(mode)).catch(fail);
+  return rendererQueue;
+}
+
+async function switchRenderer(mode) {
+  if (mode !== wanted) return; // superseded by a later request
+  const useGpu = mode !== 'software';
+  if (useGpu && !gpuActive) {
+    if (!gpu) postRenderer('WebGPU wird gestartet, bis dahin Software');
+    try {
+      await ensureGpu();
+    } catch (e) {
+      gpuFailed = `WebGPU nicht verfügbar: ${describe(e)}`;
+      post({ type: 'log', text: `[renderer] ${gpuFailed}. Software-Renderer aktiv.\n` });
+      postRenderer();
+      return;
+    }
+    if (wanted === 'software') return;
+    gpuFailed = '';
+    // Software mode runs frames synchronously, so no frame is half done here. The next
+    // package uploads the current VRAM and CLUT.
+    ex.ps2_gpu_enable(1);
+    gpuActive = true;
+  } else if (!useGpu && gpuActive) {
+    switching = true;
+    try {
+      if (inFrame) await inFrame;
+      // Bring GPU VRAM and the current CLUT back into the core, then render in software.
+      const pkg = ex.ps2_gpu_pkg();
+      const hdr = new Uint32Array(ex.memory.buffer, pkg, 24).slice();
+      gpu.submit(ex.memory, pkg, { vramPtr: ex.ps2_gpu_vram_ptr(), clutPtr: ex.ps2_gpu_clut_ptr() });
+      ex.ps2_gpu_consumed();
+      const vram = await gpu.readVram();
+      const clut = await gpu.readClut(hdr[15]);
+      new Uint32Array(ex.memory.buffer, ex.ps2_gpu_vram_ptr(), vram.length).set(vram);
+      const c16 = new Uint16Array(ex.memory.buffer, ex.ps2_gpu_clut_ptr(), 512);
+      for (let i = 0; i < 512; i++) c16[i] = clut[i];
+      ex.ps2_gpu_enable(0);
+      gpuActive = false;
+    } finally {
+      switching = false;
+    }
+  }
+  postRenderer();
 }
 
 function sendFramebuffer() {
@@ -194,6 +332,7 @@ function boot() {
   hasProgram = false;
   errored = false;
   ex.ps2_init();
+  if (gpuActive) ex.ps2_gpu_enable(1);
   ex.ps2_set_pad(pad);
   frames = 0;
   statsCycles = null;
@@ -213,6 +352,8 @@ function boot() {
   } else {
     post({ type: 'log', text: 'BIOS wird gebootet, das kann einige Sekunden dauern ...\n' });
     withWasmBuffer(image.bytes, (p, n) => ex.ps2_load_bios(p, n));
+    // boot_bios recreates the machine (and its GS).
+    if (gpuActive) ex.ps2_gpu_enable(1);
     drainOutput();
     hasProgram = true;
     post({ type: 'loaded', kind: 'bios', ok: true, size: image.bytes.length });
@@ -269,6 +410,9 @@ function sendStats() {
       running: timer !== null,
       hasProgram,
       errored,
+      renderer: gpuActive ? 'webgpu' : 'software',
+      gpuMs: gpuActive && gpu ? gpu.stats.gpuMsAvg : null,
+      submitMs: gpuActive && gpu ? gpu.stats.cpuMsAvg : null,
     });
   } catch (e) {
     // Traps are reported by the run loop; stats failures are not fatal here.
@@ -304,6 +448,21 @@ function handle(msg) {
       break;
     case 'reset':
       guard(boot);
+      break;
+    case 'init':
+      if (msg.canvas) gpuCanvas = msg.canvas;
+      gpuDebug = msg.gpuDebug || '';
+      wanted = ['webgpu', 'software'].includes(msg.renderer) ? msg.renderer : 'auto';
+      applyRenderer(wanted);
+      break;
+    case 'peek': {
+      // Debugging: a copy of guest RAM (window.ps2Debug.peek in main.js).
+      const ram = ex.ps2_ram_ptr ? new Uint8Array(ex.memory.buffer, ex.ps2_ram_ptr() + msg.addr, msg.len).slice() : null;
+      post({ type: 'peek', id: msg.id, bytes: ram });
+      break;
+    }
+    case 'setRenderer':
+      applyRenderer(['webgpu', 'software'].includes(msg.mode) ? msg.mode : 'auto');
       break;
     case 'pad':
       pad = (msg.buttons >>> 0) & 0xffff;

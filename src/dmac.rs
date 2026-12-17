@@ -239,6 +239,10 @@ pub fn service(bus: &mut Bus) {
             continue;
         }
         let qw = run_channel(bus, c);
+        if c == CH_VIF1 && bus.dmac.chans[c].chcr & CHCR_DIR == 0 && bus.dmac.chans[c].qwc != 0 {
+            // VIF1 -> memory waits for GS local->host data (`vif::after_slice` retries).
+            continue;
+        }
         bus.dmac.chans[c].busy = true;
         bus.sched.schedule(Event::Dmac(c as u8), (qw * CYCLES_PER_QW).max(1));
         if c == CH_SIF1 {
@@ -336,7 +340,20 @@ fn run_channel(bus: &mut Bus, c: usize) -> u64 {
             ch.madr = ch.madr.wrapping_add(ch.qwc * 16);
             ch.qwc = 0;
         }
-        CH_VIF0 | CH_VIF1 if ch.chcr & CHCR_DIR == 0 => {
+        CH_VIF1 if ch.chcr & CHCR_DIR == 0 => {
+            // GS local->host data through the VIF1 FIFO; the rest waits for more data.
+            let n = ch.qwc.min(bus.gs.download_available());
+            buf.clear();
+            for _ in 0..n {
+                buf.extend_from_slice(&bus.gs.download_read().to_le_bytes());
+            }
+            write_mem(&mut bus.ram, &mut bus.scratchpad, ch.madr, &buf);
+            bus.code.note_write_range(ch.madr, buf.len());
+            ch.madr = ch.madr.wrapping_add(n * 16);
+            ch.qwc -= n;
+            total = n as u64;
+        }
+        CH_VIF0 if ch.chcr & CHCR_DIR == 0 => {
             total = ch.qwc as u64;
             ch.madr = ch.madr.wrapping_add(ch.qwc * 16);
             ch.qwc = 0;

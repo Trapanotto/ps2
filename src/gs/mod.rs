@@ -13,6 +13,8 @@
 mod display;
 mod draw;
 mod gif;
+pub mod gpu;
+pub mod readtest;
 mod pixel;
 pub mod prof;
 mod texcache;
@@ -91,6 +93,8 @@ pub struct Gs {
     gif_saved: [GifPath; 4],
     gif_path: usize,
     trx: Trx,
+    /// Local->host transfer (TRXDIR = 1): data waiting to be read through the VIF1 FIFO.
+    dl: transfer::Download,
 
     // ---- general registers ----
     prim: u64,
@@ -141,6 +145,8 @@ pub struct Gs {
     pub generic_only: bool,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
+    /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
+    pub gpu: Option<Box<gpu::GpuRec>>,
 }
 
 impl Default for Gs {
@@ -161,6 +167,7 @@ impl Gs {
             rec: None,
             generic_only: false,
             texcache: texcache::TexCache::default(),
+            gpu: None,
             busdir: 0,
             siglblid: 0,
             irq_pending: false,
@@ -169,6 +176,7 @@ impl Gs {
             gif_saved: [GifPath::default(); 4],
             gif_path: 3,
             trx: Trx::default(),
+            dl: transfer::Download::default(),
             prim: 0,
             rgba: [0x80, 0x80, 0x80, 0x80],
             q: 1.0,
@@ -209,7 +217,9 @@ impl Gs {
 
     fn csr_value(&self) -> u32 {
         let f = self.field as u32;
-        (self.csr & 0x1F) | (f << 12) | (f << 13) | (1 << 14) | (0x1B << 16) | (0x55 << 24)
+        // FIFO (bits 14-15): 01 empty, 00 holding local->host data.
+        let fifo = if self.dl.left() > 0 { 0 } else { 1 << 14 };
+        (self.csr & 0x1F) | (f << 12) | (f << 13) | fifo | (0x1B << 16) | (0x55 << 24)
     }
 
     fn write_csr(&mut self, v: u32) {
@@ -220,7 +230,11 @@ impl Gs {
             self.gif = GifPath::default();
             self.gif_saved = [GifPath::default(); 4];
             self.trx = Trx::default();
+            self.dl = transfer::Download::default();
             self.vcount = 0;
+            if let Some(g) = &mut self.gpu {
+                g.reset_upload();
+            }
         }
     }
 
@@ -269,7 +283,13 @@ impl Gs {
         match addr & 0x1FF8 {
             0x1000 => self.write_csr(val as u32),
             0x1010 => self.write_imr(val as u32),
-            0x1040 => self.busdir = val,
+            0x1040 => {
+                self.busdir = val;
+                // A VIF1 DMA may have been waiting for the direction to turn.
+                if self.dl.pending() {
+                    self.dl.event = true;
+                }
+            }
             0x1080 => self.siglblid = val,
             o if o < 0x100 && o & 0xF == 0 => self.preg[(o >> 4) as usize] = val,
             _ => {}
@@ -371,6 +391,9 @@ impl Gs {
     pub fn render_display(&mut self, out: &mut Vec<u8>) -> (u32, u32) {
         if let Some(r) = &mut self.rec {
             r.push(REC_FRAME);
+        }
+        if self.gpu.is_some() {
+            return self.gpu_display();
         }
         let t = self.prof.start();
         let r = self.compose_display(out);

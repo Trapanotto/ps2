@@ -33,6 +33,8 @@ const pauseBtn = $('pause');
 const resetBtn = $('reset');
 const logEl = $('tty');
 const overlay = $('dropOverlay');
+const gpuCanvas = $('screenGpu');
+const rendererSel = $('renderer');
 const el = {
   state: $('stState'),
   fps: $('stFps'),
@@ -40,6 +42,9 @@ const el = {
   pc: $('stPc'),
   iopPc: $('stIopPc'),
   cycles: $('stCycles'),
+  renderer: $('stRenderer'),
+  gpu: $('stGpu'),
+  gpuWrap: $('stGpuWrap'),
 };
 
 let logLines = 0;
@@ -51,6 +56,48 @@ let buttons = 0;
 const worker = new Worker('./worker.js', { type: 'module' });
 worker.onmessage = (ev) => onWorkerMessage(ev.data);
 worker.onerror = (ev) => appendLog(`[fehler] Worker: ${ev.message || 'unbekannter Fehler'}\n`);
+
+// Renderer: ?renderer=software|webgpu forces one, default (auto) prefers WebGPU. The WebGPU
+// canvas is drawn by the worker; software frames arrive as RGBA and go to the 2D canvas.
+const urlRenderer = new URLSearchParams(location.search).get('renderer');
+const initialRenderer = ['software', 'webgpu'].includes(urlRenderer) ? urlRenderer : 'auto';
+const gpuDebug = new URLSearchParams(location.search).get('gpudebug') || '';
+rendererSel.value = initialRenderer;
+{
+  let offscreen = null;
+  try {
+    if (gpuCanvas.transferControlToOffscreen) offscreen = gpuCanvas.transferControlToOffscreen();
+  } catch {
+    offscreen = null;
+  }
+  worker.postMessage({ type: 'init', canvas: offscreen, renderer: initialRenderer, gpuDebug }, offscreen ? [offscreen] : []);
+}
+rendererSel.addEventListener('change', () => {
+  worker.postMessage({ type: 'setRenderer', mode: rendererSel.value });
+});
+
+// Debugging from the console: await ps2Debug.peek(addr, len) returns guest RAM bytes.
+const peekWaiters = new Map();
+let peekId = 0;
+window.ps2Debug = {
+  peek(addr, len) {
+    const id = ++peekId;
+    return new Promise((resolve) => {
+      peekWaiters.set(id, resolve);
+      worker.postMessage({ type: 'peek', id, addr, len });
+    });
+  },
+};
+
+function showRenderer(msg) {
+  const gpuOn = msg.active === 'webgpu';
+  gpuCanvas.classList.toggle('hidden', !gpuOn);
+  canvas.classList.toggle('hidden', gpuOn);
+  el.renderer.textContent = gpuOn ? `WebGPU${msg.info ? ` (${msg.info})` : ''}` : 'Software';
+  el.renderer.title = msg.reason || '';
+  el.gpuWrap.classList.toggle('hidden', !gpuOn);
+  appendLog(`[renderer] aktiv: ${el.renderer.textContent}${msg.reason ? ` – ${msg.reason}` : ''}\n`);
+}
 
 // ---- log ------------------------------------------------------------------
 
@@ -129,6 +176,13 @@ function onWorkerMessage(msg) {
     case 'log':
       appendLog(msg.text);
       break;
+    case 'renderer':
+      showRenderer(msg);
+      break;
+    case 'peek':
+      peekWaiters.get(msg.id)?.(msg.bytes);
+      peekWaiters.delete(msg.id);
+      break;
     case 'error':
       appendLog(`\n[fehler] ${msg.message}\n`);
       break;
@@ -165,6 +219,11 @@ function updateStats(s) {
   // The IOP only runs meaningfully under a BIOS boot.
   el.iopPc.textContent = s.bios && s.hasProgram && !s.errored ? hex32(s.iopPc) : '–';
   el.cycles.textContent = Math.round(s.cycles).toLocaleString('de-DE');
+  if (s.renderer === 'webgpu') {
+    const g = s.gpuMs === null || s.gpuMs === undefined ? '–' : `${s.gpuMs.toFixed(1)} ms`;
+    const c = s.submitMs === null || s.submitMs === undefined ? '' : `, Übergabe ${s.submitMs.toFixed(1)} ms`;
+    el.gpu.textContent = g + c;
+  }
 }
 
 // ---- loading ----------------------------------------------------------------

@@ -46,7 +46,7 @@
   button:hover { border-color: var(--accent); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .screen-wrap { display: flex; justify-content: center; }
-  canvas#screen {
+  canvas#screen, canvas#screenGpu {
     display: block;
     width: min(100%, 960px);
     height: auto;
@@ -63,6 +63,15 @@
     font-variant-numeric: tabular-nums;
   }
   .status b { color: var(--text); font-weight: 600; }
+  .hidden { display: none !important; }
+  select {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font: inherit;
+  }
   .note { margin: -6px 0 0; color: var(--muted); font-size: 12.5px; }
   .panel {
     background: var(--panel);
@@ -125,6 +134,13 @@
       <button id="demo" type="button">Demo starten</button>
       <button id="pause" type="button">Pause/Weiter</button>
       <button id="reset" type="button">Reset</button>
+      <label>Renderer
+        <select id="renderer" title="Grafik-Renderer">
+          <option value="auto">Automatisch</option>
+          <option value="webgpu">WebGPU</option>
+          <option value="software">Software</option>
+        </select>
+      </label>
       <input id="file" type="file" accept=".elf,application/octet-stream" hidden>
       <input id="biosFile" type="file" accept=".bin,.rom,application/octet-stream" hidden>
     </div>
@@ -133,6 +149,7 @@
 
   <div class="screen-wrap">
     <canvas id="screen" width="640" height="448"></canvas>
+    <canvas id="screenGpu" class="hidden" width="640" height="448"></canvas>
   </div>
 
   <div class="status" id="status">
@@ -142,6 +159,8 @@
     <span>EE-PC: <b id="stPc">–</b></span>
     <span>IOP-PC: <b id="stIopPc">–</b></span>
     <span>Zyklen: <b id="stCycles">–</b></span>
+    <span>Renderer: <b id="stRenderer">–</b></span>
+    <span id="stGpuWrap" class="hidden">GPU: <b id="stGpu">–</b></span>
   </div>
 
   <section class="panel">

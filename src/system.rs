@@ -243,7 +243,11 @@ impl System {
 
     /// Install a BIOS ROM image and cold-boot from the reset vector (no HLE).
     pub fn boot_bios(&mut self, data: &[u8]) {
+        // Front-end settings survive the reset (JIT switch and tuning).
+        let j = &self.ee.jit;
+        let jit = (j.enabled, j.threshold, j.batch, j.share);
         *self = Self::new();
+        (self.ee.jit.enabled, self.ee.jit.threshold, self.ee.jit.batch, self.ee.jit.share) = jit;
         self.bus.bios = data.to_vec();
         self.bus.bios.resize(crate::bus::BIOS_SIZE, 0);
         self.iop_enabled = true;
@@ -368,10 +372,24 @@ impl System {
 
     /// Run until the next vertical blank start and render the display.
     pub fn run_frame(&mut self) {
-        self.frame_done = false;
-        while !self.frame_done {
-            self.run_slice();
+        // WebGPU renderer: a slice may request a VRAM readback; then this returns early and the
+        // next call continues the same frame (see gs::gpu).
+        // A GS local->host transfer ends the slice; a waiting VIF1 DMA continues after it.
+        if !self.bus.gs.take_resume() {
+            self.frame_done = false;
         }
+        loop {
+            crate::vif::after_slice(&mut self.bus);
+            if self.frame_done {
+                break;
+            }
+            self.run_slice();
+            if self.bus.gs.wants_yield() {
+                return;
+            }
+        }
+        // Compile hot EE code queued during the frame (JIT builds only).
+        self.ee.jit_flush_queue(&mut self.bus);
         self.phase(PH_DISPLAY);
         let (w, h) = self.bus.gs.render_display(&mut self.fb);
         self.phase(PH_OTHER);

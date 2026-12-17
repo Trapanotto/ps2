@@ -153,6 +153,11 @@ impl Gs {
         if !load {
             return;
         }
+        if self.gpu.is_some() {
+            self.gpu_clut_load(tex0);
+            // Also loaded below from the CPU-side VRAM (best effort mirror, so the software
+            // renderer can take over after a GPU device loss).
+        }
         let cpsm = ((tex0 >> 51) & 0xF) as u32;
         let csm = (tex0 >> 55) & 1;
         let csa = ((tex0 >> 56) & 0x1F) as u32;

@@ -1034,3 +1034,127 @@ fn floor_div_matches_div_euclid() {
         assert_eq!(super::draw::ceil_div(a, b), -((-a).div_euclid(b)), "{a} / {b}");
     }
 }
+
+// ---- local->host transfers ------------------------------------------------------------------
+
+fn lcg_bytes(n: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (s >> 16) as u8
+        })
+        .collect()
+}
+
+fn download(gs: &mut Gs, sbp: u64, sbw: u64, spsm: u64, x: u64, y: u64, w: u64, h: u64) {
+    gs.gif_transfer(&ad(&[
+        (BITBLTBUF, sbp | (sbw << 16) | (spsm << 24)),
+        (TRXPOS, x | (y << 16)),
+        (TRXREG, w | (h << 32)),
+        (TRXDIR, 1),
+    ]));
+}
+
+fn read_all(gs: &mut Gs) -> Vec<u8> {
+    let mut out = Vec::new();
+    while gs.download_available() > 0 {
+        out.extend_from_slice(&gs.download_read().to_le_bytes());
+    }
+    out
+}
+
+/// Host->local followed by local->host of the same rectangle returns the uploaded bytes, in
+/// every transfer format.
+#[test]
+fn download_roundtrip_all_formats() {
+    // (psm, bw, w, h): sizes give whole quadwords.
+    let cases: [(u64, u64, u64, u64); 13] = [
+        (0x00, 2, 64, 16),  // CT32
+        (0x01, 2, 64, 16),  // CT24
+        (0x02, 2, 64, 16),  // CT16
+        (0x0A, 2, 64, 16),  // CT16S
+        (0x13, 2, 64, 16),  // T8
+        (0x14, 2, 64, 16),  // T4
+        (0x1B, 2, 64, 16),  // T8H
+        (0x24, 2, 64, 16),  // T4HL
+        (0x2C, 2, 64, 16),  // T4HH
+        (0x30, 2, 64, 16),  // Z32
+        (0x31, 2, 64, 16),  // Z24
+        (0x32, 2, 64, 16),  // Z16
+        (0x3A, 2, 64, 16),  // Z16S
+    ];
+    for (i, &(psm, bw, w, h)) in cases.iter().enumerate() {
+        let mut gs = setup();
+        gs.write_priv(0x1200_1040, 1); // BUSDIR: GS -> host
+        let bytes = (w * h * bits_per_pixel(psm as u32) as u64 / 8) as usize;
+        let data = lcg_bytes(bytes, 7 + i as u32);
+        upload(&mut gs, 0x1000, bw, psm, w, h, &data);
+        download(&mut gs, 0x1000, bw, psm, 0, 0, w, h);
+        assert_eq!(gs.download_available() as usize, bytes / 16, "psm {psm:#x}");
+        assert_eq!(read_all(&mut gs), data, "psm {psm:#x}");
+        assert_eq!(gs.download_read(), 0, "empty FIFO reads 0");
+    }
+}
+
+/// Sub-rectangles with an offset, padding of the last quadword, partial reads, BUSDIR, the CSR
+/// FIFO field and reset.
+#[test]
+fn download_subrect_partial_busdir_csr() {
+    let mut gs = setup();
+    let mut data = Vec::new();
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            data.extend_from_slice(&(0x8000_0000 | (y << 8) | x).to_le_bytes());
+        }
+    }
+    upload(&mut gs, 0x800, 1, 0, 16, 16, &data);
+    // 3x3 pixels at (5,7): 36 bytes -> 3 quadwords, zero padded.
+    download(&mut gs, 0x800, 1, 0, 5, 7, 3, 3);
+    let csr = |gs: &mut Gs| (gs.read_priv(0x1200_1000) >> 14) & 3;
+    // BUSDIR = 0: nothing visible yet, CSR says not empty.
+    assert_eq!(gs.download_available(), 0);
+    assert_eq!(gs.download_read(), 0);
+    assert_eq!(csr(&mut gs), 0);
+    gs.write_priv(0x1200_1040, 1);
+    assert!(gs.take_download_event(), "transfer start / BUSDIR change is signalled");
+    let got = read_all(&mut gs);
+    assert_eq!(got.len(), 48);
+    let mut want = Vec::new();
+    for y in 7..10u32 {
+        for x in 5..8u32 {
+            want.extend_from_slice(&(0x8000_0000 | (y << 8) | x).to_le_bytes());
+        }
+    }
+    want.resize(48, 0);
+    assert_eq!(got, want);
+    assert_eq!(csr(&mut gs), 1, "FIFO empty");
+
+    // Partial read: the next TRXDIR = 1 drops the rest.
+    download(&mut gs, 0x800, 1, 0, 0, 0, 16, 16);
+    assert_eq!(gs.download_available(), 64);
+    let first = gs.download_read();
+    assert_eq!(first as u32, 0x8000_0000);
+    download(&mut gs, 0x800, 1, 0, 0, 15, 4, 1);
+    assert_eq!(gs.download_available(), 1);
+    assert_eq!(gs.download_read() as u32, 0x8000_0F00);
+
+    // CSR RESET drops pending data.
+    download(&mut gs, 0x800, 1, 0, 0, 0, 16, 16);
+    gs.write_priv(0x1200_1000, 1 << 9);
+    assert_eq!(gs.download_available(), 0);
+    assert_eq!(csr(&mut gs), 1);
+}
+
+/// The data reflects every drawing command before TRXDIR, not later ones.
+#[test]
+fn download_sees_earlier_draws_only() {
+    let mut gs = setup();
+    gs.write_priv(0x1200_1040, 1);
+    sprite(&mut gs, 6, rgba(10, 20, 30, 40), 0, 0, 8, 8, 0);
+    download(&mut gs, 0, 10, 0, 0, 0, 4, 1);
+    sprite(&mut gs, 6, rgba(99, 99, 99, 99), 0, 0, 8, 8, 0);
+    let q = gs.download_read();
+    assert_eq!(q as u32, u32::from_le_bytes([10, 20, 30, 40]));
+    assert_eq!(px(&gs, 0, 0), u32::from_le_bytes([99, 99, 99, 99]));
+}

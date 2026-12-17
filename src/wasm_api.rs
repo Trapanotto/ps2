@@ -141,3 +141,187 @@ pub extern "C" fn ps2_iop_tty_clear() {
 pub extern "C" fn ps2_iop_pc() -> u32 {
     with(|s| s.iop.pc)
 }
+
+// ---- WebGPU renderer (see src/gs/gpu.rs and web/gpu.js) ----
+
+/// 1: record GPU commands instead of rasterising (the next package asks for a full VRAM/CLUT
+/// upload), 0: back to the software renderer (the caller must first have copied the GPU VRAM
+/// and current CLUT slot into `ps2_gpu_vram_ptr` / `ps2_gpu_clut_ptr`).
+#[no_mangle]
+pub extern "C" fn ps2_gpu_enable(on: u32) {
+    with(|s| s.bus.gs.set_gpu(on != 0));
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_gpu_mode() -> u32 {
+    with(|s| s.bus.gs.gpu_mode() as u32)
+}
+
+/// Close everything recorded so far and return the package header (0 in software mode).
+#[no_mangle]
+pub extern "C" fn ps2_gpu_pkg() -> *const u32 {
+    with(|s| {
+        s.bus.gs.gpu_flush();
+        s.bus.gs.gpu.as_mut().map_or(std::ptr::null(), |g| g.package())
+    })
+}
+
+/// The package returned by `ps2_gpu_pkg` was submitted.
+#[no_mangle]
+pub extern "C" fn ps2_gpu_consumed() {
+    with(|s| {
+        if let Some(g) = &mut s.bus.gs.gpu {
+            g.consumed();
+        }
+    });
+}
+
+/// The readback requested in the package was copied into `ps2_gpu_vram_ptr`; the next
+/// `ps2_run_frame` continues the interrupted frame.
+#[no_mangle]
+pub extern "C" fn ps2_gpu_readback_done() {
+    with(|s| s.bus.gs.readback_done());
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_gpu_vram_ptr() -> *mut u32 {
+    with(|s| s.bus.gs.vram_mut().as_mut_ptr())
+}
+
+/// CPU-side CLUT buffer (512 x u16).
+#[no_mangle]
+pub extern "C" fn ps2_gpu_clut_ptr() -> *mut u16 {
+    with(|s| s.bus.gs.clut_words().as_mut_ptr())
+}
+
+/// EE main RAM (debugging: `ps2Debug.peek` in the frontend).
+#[no_mangle]
+pub extern "C" fn ps2_ram_ptr() -> *const u8 {
+    with(|s| s.bus.ram.as_ptr())
+}
+
+/// Recorder statistics counter `i` (see `gs::gpu::GST_*`), cumulative.
+#[no_mangle]
+pub extern "C" fn ps2_gpu_stat(i: u32) -> f64 {
+    with(|s| s.bus.gs.gpu.as_ref().map_or(0.0, |g| g.stats.get(i as usize).copied().unwrap_or(0) as f64))
+}
+
+// ---- EE JIT ---------------------------------------------------------------------------------
+
+/// Switch JIT execution of EE code on (1) or off (0; also drops compiled code).
+#[no_mangle]
+pub extern "C" fn ps2_jit_enable(on: i32) {
+    with(|s| {
+        s.ee.jit.enabled = on != 0;
+        if on == 0 {
+            s.ee.jit.flush();
+        }
+    });
+}
+
+/// JIT tuning (benchmarks): `key` 0 = hit threshold before a block seeds a region,
+/// 1 = regions per compiled module, 2 = plans stop at blocks other regions cover (0/1).
+#[no_mangle]
+pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
+    with(|s| {
+        let j = &mut s.ee.jit;
+        match key {
+            0 => j.threshold = value.clamp(1, 60000) as u16,
+            1 => j.batch = value.max(1) as usize,
+            2 => j.share = value != 0,
+            _ => {}
+        }
+    });
+}
+
+/// JIT counter `i`: 0 modules, 1 regions, 2 blocks, 3 instructions, 4 wasm bytes,
+/// 5 compile failures, 6 region calls, 7 resumes, 8 invalidated blocks, 9 freed regions,
+/// 10 flushes, 11 live regions, 12..17 exits by kind, 18 guest cycles in compiled code,
+/// 19..23 interpreted chain cycles by reason (see `JitStats::interp`), 24..26 block-boundary
+/// exits by next pc (`JitStats::next`), 27 region-to-region chaining calls, 32..63 exits by
+/// reason (`JitStats::reasons`).
+#[no_mangle]
+pub extern "C" fn ps2_jit_stat(i: u32) -> f64 {
+    with(|s| {
+        let t = &s.ee.jit.stats;
+        let v = match i {
+            0 => t.modules,
+            1 => t.regions,
+            2 => t.blocks,
+            3 => t.instrs,
+            4 => t.wasm_bytes,
+            5 => t.compile_fail,
+            6 => t.calls,
+            7 => t.resumes,
+            8 => t.invalidated,
+            9 => t.freed,
+            10 => t.flushes,
+            11 => t.live_regions,
+            12..=17 => t.exits[i as usize - 12],
+            18 => t.cycles,
+            19..=23 => t.interp[i as usize - 19],
+            24..=26 => t.next[i as usize - 24],
+            32..=63 => t.reasons[i as usize - 32],
+            27 => t.hops,
+            _ => 0,
+        };
+        v as f64
+    })
+}
+
+static JIT_MSG: Mutex<String> = Mutex::new(String::new());
+
+/// Differential JIT fuzz (`ee::jit::fuzz`): `rounds` random programs of `cycles` EE cycles
+/// each, interpreter vs JIT. `broken` != 0 mistranslates XOR on purpose (the fuzzer must
+/// notice). Returns the number of failing programs; `ps2_jit_msg_*` describes the first
+/// one and the JIT activity.
+#[no_mangle]
+pub extern "C" fn ps2_jit_fuzz(seed: u32, rounds: u32, cycles: u32, broken: i32) -> u32 {
+    use core::sync::atomic::Ordering;
+    crate::ee::jit::emit::BREAK_XOR.store(broken & 1 != 0, Ordering::Relaxed);
+    let r = crate::ee::jit::fuzz::run_opts(seed as u64 | (seed as u64) << 32, rounds, cycles as u64, broken & 2 != 0);
+    crate::ee::jit::emit::BREAK_XOR.store(false, Ordering::Relaxed);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+        "{} rounds, {} failing | region calls {} resumes {} regions {} exits {:?} | runs while probing {} probe skips {} | {}",
+        r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.first
+    );
+    r.failures
+}
+
+/// Diagnostics: `on` != 0 starts recording exits to pcs without a region; 0 writes the
+/// top `n` into the message (`ps2_jit_msg_*`).
+#[no_mangle]
+pub extern "C" fn ps2_jit_diag(on: i32, n: u32) {
+    with(|s| {
+        if on != 0 {
+            s.ee.jit.diag = true;
+        } else {
+            *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = s.ee.jit.none_report(&s.ee, n as usize);
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_jit_msg_ptr() -> *const u8 {
+    JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()).as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_jit_msg_len() -> usize {
+    JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Verification hashes, as two u32 halves: `which` 0/1 = low/high of `System::state_hash`,
+/// 2/3 = low/high of the frame-buffer hash (`gs::replay::fb_hash`, same as `bios --fbhash`).
+#[no_mangle]
+pub extern "C" fn ps2_jit_hash(which: u32) -> u32 {
+    with(|s| {
+        let h = if which < 2 {
+            s.state_hash()
+        } else {
+            let (w, hgt) = (s.fb_width, s.fb_height);
+            crate::gs::replay::fb_hash(w, hgt, &s.fb)
+        };
+        (h >> (32 * (which & 1))) as u32
+    })
+}

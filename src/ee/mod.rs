@@ -10,6 +10,7 @@ pub mod cop0;
 pub mod disasm;
 pub mod fpu;
 pub mod interpreter;
+pub mod jit;
 pub(crate) mod mem;
 pub mod mmi;
 
@@ -80,6 +81,10 @@ pub struct Ee {
     pub hard_hist: Option<Box<std::collections::HashMap<u32, u64>>>,
     /// Diagnostics: I/O store addresses (each ends the block chain).
     pub io_hist: Option<Box<std::collections::HashMap<u32, u64>>>,
+    /// JIT state (`jit`); `jit.enabled` switches compiled execution on.
+    pub jit: jit::JitState,
+    /// Exit information written by JIT-compiled code.
+    pub(crate) jio: jit::JitIo,
 }
 
 impl Default for Ee {
@@ -122,6 +127,8 @@ impl Ee {
             sample: false,
             hard_hist: None,
             io_hist: None,
+            jit: jit::JitState::default(),
+            jio: jit::JitIo::default(),
         };
         ee.reset();
         ee

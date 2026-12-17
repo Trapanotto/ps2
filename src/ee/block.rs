@@ -44,14 +44,14 @@ use crate::bus::{Bus, BIOS_BASE, RAM_SIZE};
 
 /// Page size of the decoded-code tracking (4 KiB).
 pub const PAGE_SHIFT: u32 = 12;
-const NPAGES: usize = RAM_SIZE >> PAGE_SHIFT;
+pub(crate) const NPAGES: usize = RAM_SIZE >> PAGE_SHIFT;
 
 /// Default maximum block length (instructions, excluding a trailing delay slot).
 pub const DEFAULT_BLOCK_MAX: usize = 64;
 const MAP_BITS: u32 = 16;
-const MAP_MASK: usize = (1 << MAP_BITS) - 1;
+pub(crate) const MAP_MASK: usize = (1 << MAP_BITS) - 1;
 /// Decoded-instruction arena capacity; when full the whole cache is flushed.
-const ARENA_CAP: usize = 1 << 17;
+pub(crate) const ARENA_CAP: usize = 1 << 17;
 /// Idle detection compares at most this many registers written by the loop body.
 const MAX_WREGS: usize = 8;
 /// Upper bound for one idle fast-forward (keeps `run`'s u32 cycle result in range).
@@ -135,14 +135,22 @@ impl CodePages {
 
     /// Mark the page holding `p` as containing decoded code; returns its generation.
     #[inline]
-    fn mark(&mut self, p: u32) -> u32 {
+    pub(crate) fn mark(&mut self, p: u32) -> u32 {
         let pg = (p >> PAGE_SHIFT) as usize & (NPAGES - 1);
         self.flags[pg] = 1;
         self.gen[pg]
     }
 
+    /// Base addresses of the flag / generation arrays (read by JIT-compiled code).
+    pub(crate) fn flags_ptr(&self) -> *const u8 {
+        self.flags.as_ptr()
+    }
+    pub(crate) fn gen_ptr(&self) -> *const u32 {
+        self.gen.as_ptr()
+    }
+
     #[inline(always)]
-    fn gen(&self, p: u32) -> u32 {
+    pub(crate) fn gen(&self, p: u32) -> u32 {
         self.gen[(p >> PAGE_SHIFT) as usize & (NPAGES - 1)]
     }
 
@@ -157,59 +165,59 @@ impl CodePages {
 // Handlers (`H`, see `dispatch`) execute one decoded instruction. `now` is the cycle counter
 // before the instruction; the result is the counter after it.
 
-const F_DELAY: u8 = 1; // instruction sits in a delay slot
-const F_BRANCH: u8 = 2; // branch/jump: the next instruction in the block is its delay slot
-const F_EXIT: u8 = 4; // generic: end the block after it
-const F_MEM: u8 = 8; // generic memory access (address = rs + simm)
-const F_STORE: u8 = 16; // generic store
+pub(crate) const F_DELAY: u8 = 1; // instruction sits in a delay slot
+pub(crate) const F_BRANCH: u8 = 2; // branch/jump: the next instruction in the block is its delay slot
+pub(crate) const F_EXIT: u8 = 4; // generic: end the block after it
+pub(crate) const F_MEM: u8 = 8; // generic memory access (address = rs + simm)
+pub(crate) const F_STORE: u8 = 16; // generic store
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ins {
-    h: H,
-    op: u32,
-    pc: u32,
+    pub(crate) h: H,
+    pub(crate) op: u32,
+    pub(crate) pc: u32,
     /// Immediate: sign- or zero-extended per opcode, LUI value, or branch/jump target.
-    imm: u32,
-    rs: u8,
-    rt: u8,
-    rd: u8,
-    sa: u8,
-    flags: u8,
+    pub(crate) imm: u32,
+    pub(crate) rs: u8,
+    pub(crate) rt: u8,
+    pub(crate) rd: u8,
+    pub(crate) sa: u8,
+    pub(crate) flags: u8,
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
-    pc: u32,
-    gen: u32,
-    start: u32,
-    len: u16,
+pub(crate) struct Entry {
+    pub(crate) pc: u32,
+    pub(crate) gen: u32,
+    pub(crate) start: u32,
+    pub(crate) len: u16,
     /// Length of the prefix through the first branch's delay slot (idle-loop candidate).
-    plen: u16,
+    pub(crate) plen: u16,
     /// Loop body candidate for idle detection (the prefix): only ALU ops, loads, branches.
-    pure_: bool,
+    pub(crate) pure_: bool,
     /// GPRs written by the block (only meaningful when `pure_`).
     wmask: u32,
     /// Consecutive iterations of a pure self-loop that changed a register (counting loops):
     /// after `IDLE_GIVE_UP` the idle check is skipped for this block.
-    fails: u8,
+    pub(crate) fails: u8,
     /// Counting delay loop pattern of the prefix (`c == 0`: none).
-    cnt: CountLoop,
+    pub(crate) cnt: CountLoop,
     /// Count polling wait pattern of the prefix (`x == 0`: none).
-    cw: CountWait,
+    pub(crate) cw: CountWait,
     /// Failed polling-loop probes with this block as the loop head.
-    pfails: u8,
+    pub(crate) pfails: u8,
 }
 
 const EMPTY: Entry = Entry { pc: INVALID_PC, gen: 0, start: 0, len: 0, plen: 0, pure_: false, wmask: 0, fails: 0, cnt: CountLoop { c: 0, cond: 0, t: 0, pre: 0, d: 0 }, cw: CountWait { x: 0, y: 0, z: 0, s: 0, b: 0 }, pfails: 0 };
-const IDLE_GIVE_UP: u8 = 8;
+pub(crate) const IDLE_GIVE_UP: u8 = 8;
 
 /// Counting delay loop (see `count_loop`): the block's prefix is a self-loop whose only
 /// effect is `addiu c, c, d` and whose branch tests `c` (`bne c, t` / `bne t, c` with
 /// d = +-1, or `bgtz` / `bgez` / `bltz` / `blez c`).
 #[derive(Clone, Copy, Default)]
-struct CountLoop {
+pub(crate) struct CountLoop {
     /// Counter register (0 = not a counting loop).
-    c: u8,
+    pub(crate) c: u8,
     /// 1 bne, 2 bgtz, 3 bgez, 4 bltz, 5 blez.
     cond: u8,
     /// Comparison register for `bne`.
@@ -261,8 +269,8 @@ fn count_pattern(ins: &[Ins], pc: u32) -> CountLoop {
 /// Count polling wait (`mfc0 x, Count; subu y, x, s; sltu z, y, b; nop...; bne z, zero,
 /// head; nop`): loops while `Count - s < b`; see `Ee::run`.
 #[derive(Clone, Copy, Default)]
-struct CountWait {
-    x: u8,
+pub(crate) struct CountWait {
+    pub(crate) x: u8,
     y: u8,
     z: u8,
     s: u8,
@@ -338,8 +346,8 @@ fn count_loop_remaining(l: CountLoop, c: u64, t: u64) -> u64 {
 
 #[derive(Default)]
 pub(crate) struct BlockCache {
-    map: Vec<Entry>,
-    arena: Vec<Ins>,
+    pub(crate) map: Vec<Entry>,
+    pub(crate) arena: Vec<Ins>,
 }
 
 /// Block-engine statistics (diagnostics only).
@@ -435,13 +443,13 @@ fn hard_exit(ee: &mut Ee) {
 }
 
 #[inline(always)]
-fn soft_exit(ee: &mut Ee) {
+pub(crate) fn soft_exit(ee: &mut Ee) {
     ee.blk_limit = 0;
 }
 
 #[cold]
 #[inline(never)]
-fn raise(ee: &mut Ee, bus: &mut Bus, i: &Ins, code: u32, now: u64) -> u64 {
+pub(crate) fn raise(ee: &mut Ee, bus: &mut Bus, i: &Ins, code: u32, now: u64) -> u64 {
     setup_state(ee, i);
     let c = ee.exception(bus, code, i.op);
     hard_exit(ee);
@@ -450,7 +458,7 @@ fn raise(ee: &mut Ee, bus: &mut Bus, i: &Ins, code: u32, now: u64) -> u64 {
 
 #[cold]
 #[inline(never)]
-fn addr_err(ee: &mut Ee, bus: &mut Bus, i: &Ins, store: bool, a: u32, now: u64) -> u64 {
+pub(crate) fn addr_err(ee: &mut Ee, bus: &mut Bus, i: &Ins, store: bool, a: u32, now: u64) -> u64 {
     setup_state(ee, i);
     let c = ee.address_error(bus, store, a, i.op);
     hard_exit(ee);
@@ -464,7 +472,7 @@ fn is_sif(a: u32) -> bool {
 
 /// Bookkeeping before a load that leaves plain RAM.
 #[inline(never)]
-fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
+pub(crate) fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
     bus.sched.set_now(now);
     if mem::is_io(a) {
         if !mem::io_is_idle_safe(a) {
@@ -478,7 +486,7 @@ fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
 
 /// Bookkeeping after a store that left plain RAM: device writes end the block.
 #[inline(never)]
-fn store_slow_post(ee: &mut Ee, a: u32) {
+pub(crate) fn store_slow_post(ee: &mut Ee, a: u32) {
     if mem::is_io(a) {
         soft_exit(ee);
         if let Some(h) = &mut ee.io_hist {
@@ -501,7 +509,7 @@ macro_rules! ld_fn {
             }
         }
         #[inline(never)]
-        fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
+        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
             load_slow_pre(ee, bus, a, now);
             bus.$read(a)
         }
@@ -535,7 +543,7 @@ macro_rules! st_fn {
             }
         }
         #[inline(never)]
-        fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
+        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
             bus.sched.set_now(now);
             bus.$write(a, v);
             store_slow_post(ee, a);
@@ -985,7 +993,7 @@ macro_rules! handlers {
         pub(crate) enum H { $($name),* }
 
         #[inline(always)]
-        fn dispatch(h: H, ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+        pub(crate) fn dispatch(h: H, ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
             match h { $(H::$name => $name(ee, bus, i, now)),* }
         }
     };
@@ -1251,7 +1259,7 @@ fn decode(op: u32, pc: u32) -> Dec {
 /// Longest loop iteration (EE cycles) the polling-loop probe considers.
 pub const PARK_MAX: u64 = 8192;
 /// Failed probes after which a block is no longer used as a loop head.
-const PROBE_GIVE_UP: u8 = 4;
+pub(crate) const PROBE_GIVE_UP: u8 = 4;
 
 /// CPU state at a candidate loop head (see `Ee::run`): if the loop comes back to `pc` with
 /// identical state, no memory change, no device side effects and no IOP-side change, one
@@ -1259,9 +1267,9 @@ const PROBE_GIVE_UP: u8 = 4;
 /// single-block idle loop. The probe can span `run` calls (polling loops that make syscalls
 /// end the chain at SYSCALL and ERET); `Bus::iop_epoch` (events, IOP I/O writes) restarts it.
 pub(crate) struct Probe {
-    pc: u32,
-    start: u64,
-    epoch: u64,
+    pub(crate) pc: u32,
+    pub(crate) start: u64,
+    pub(crate) epoch: u64,
     gpr: [u128; 32],
     hi: u128,
     lo: u128,
@@ -1378,6 +1386,9 @@ impl Ee {
         }
         let start = bus.sched.now();
         self.stats.runs += 1;
+        if self.jit.enabled {
+            self.jit_prepare(bus);
+        }
         // Stop where `step` would see Count reach Compare with the timer interrupt enabled.
         // (Count advances in lock-step with the clock; MTC0 Count/Compare ends the chain.)
         let lim = self.irq_limit(bus, start, limit);
@@ -1451,13 +1462,68 @@ impl Ee {
                 }
             }
             let idle;
-            let bstart = now;
+            let mut bstart = now;
             if self.sample {
                 PROF_PC.store(e.pc, core::sync::atomic::Ordering::Relaxed);
             }
             let t0 = if self.hot.is_some() { tsc() } else { 0 };
-            (now, idle) = self.exec(bus, &arena, e, now, lim, stop);
-            prev_end = e.pc.wrapping_add(4 * (e.len as u32 - 1));
+            // JIT (see `jit`): compiled code for this block and the ones it chains to, with
+            // the same per-block decisions as this loop; it may hand the rest of a block back
+            // to `exec` ("resume").
+            let mut e = e;
+            let mut jit_end = None;
+            let jit_ok = self.jit.enabled
+                && self.hot.is_none()
+                && !self.sample
+                && !(self.idle_skip
+                    && e.fails < IDLE_GIVE_UP
+                    && idle_candidate(e.pc, e.pure_, e.plen as usize, &arena[e.start as usize..e.start as usize + e.len as usize])
+                    && !super::jit::emit::idle_handled(e.plen as usize, &arena[e.start as usize..e.start as usize + e.len as usize]))
+                && e.cnt.c == 0
+                && e.cw.x == 0;
+            let t_int = now;
+            match if jit_ok { self.jit_run(bus, &arena, e, now, lim, stop, park_ok) } else { None } {
+                Some(n) => {
+                    now = n;
+                    let t_res = now;
+                    if self.jio.kind == super::jit::emit::K_RESUME {
+                        let pc = self.jio.res_pc;
+                        let s = self.blocks.map[(pc >> 2) as usize & MAP_MASK];
+                        debug_assert_eq!(s.pc, pc);
+                        e = s;
+                        self.jit.stats.resumes += 1;
+                        if self.jio.res_k == 0 {
+                            // The whole block runs here (idle / loop checks time it).
+                            bstart = now;
+                        }
+                        (now, idle) = self.exec(bus, &arena, e, now, lim, stop, self.jio.res_k as usize);
+                        if self.jit.diag {
+                            self.jit.log += &format!(" [resume {:08x}/{} bstart {} now {} idle {:?} fails {} pc {:08x} hard {} lim {}]", e.pc, self.jio.res_k, bstart, now, idle, e.fails, self.pc, self.blk_hard, self.blk_limit);
+                        }
+                        self.jit.stats.interp[4] += now - t_res;
+                    } else {
+                        idle = None;
+                        jit_end = Some(self.jio.prev_end);
+                    }
+                }
+                None => {
+                    (now, idle) = self.exec(bus, &arena, e, now, lim, stop, 0);
+                    if self.jit.enabled {
+                        // Diagnostics: why this block ran interpreted.
+                        let why = if jit_ok {
+                            0
+                        } else if self.idle_skip && e.fails < IDLE_GIVE_UP && e.pure_ {
+                            1
+                        } else if e.cnt.c != 0 || e.cw.x != 0 {
+                            3
+                        } else {
+                            2
+                        };
+                        self.jit.stats.interp[why] += now - t_int;
+                    }
+                }
+            }
+            prev_end = jit_end.unwrap_or_else(|| e.pc.wrapping_add(4 * (e.len as u32 - 1)));
             if let Some(h) = &mut self.hot {
                 let v = h.entry(e.pc).or_insert((0, 0, 0));
                 v.0 += 1;
@@ -1597,6 +1663,25 @@ impl Ee {
         let p = pc & 0x1FFF_FFFF;
         let gen = if ram { bus.code.mark(p) } else { 0 };
         let start = arena.len();
+        let sc = scan(bus, pc, self.block_max, arena);
+        let len = arena.len() - start;
+        Entry { pc, gen, start: start as u32, len: len as u16, plen: sc.plen as u16, pure_: sc.pure_, wmask: sc.wmask, fails: 0, cnt: sc.cnt, cw: sc.cw, pfails: 0 }
+    }
+}
+
+/// Decoding result of `scan` (besides the instructions).
+pub(crate) struct Scan {
+    pub(crate) plen: usize,
+    pub(crate) pure_: bool,
+    pub(crate) wmask: u32,
+    pub(crate) cnt: CountLoop,
+    pub(crate) cw: CountWait,
+}
+
+/// Decode the block starting at `pc` into `arena` (appended). No side effects besides
+/// reading memory; `Ee::build` and the JIT both use it, so they agree on block boundaries.
+pub(crate) fn scan(bus: &mut Bus, pc: u32, block_max: usize, arena: &mut Vec<Ins>) -> Scan {
+        let start = arena.len();
         let mut pure_ = true;
         let mut wmask = 0u32;
         // Idle-loop candidate = the prefix up to the first branch's delay slot.
@@ -1604,7 +1689,7 @@ impl Ee {
         let page = pc >> PAGE_SHIFT;
         let mut a = pc;
         loop {
-            if arena.len() - start >= self.block_max || a >> PAGE_SHIFT != page {
+            if arena.len() - start >= block_max || a >> PAGE_SHIFT != page {
                 break;
             }
             let d = decode(mem::rd32(bus, a), a);
@@ -1661,18 +1746,21 @@ impl Ee {
         }
         let cnt = if pure_ { count_pattern(&arena[start..start + plen], pc) } else { CountLoop::default() };
         let cw = count_wait_pattern(&arena[start..start + plen], pc);
-        Entry { pc, gen, start: start as u32, len: len as u16, plen: plen as u16, pure_, wmask, fails: 0, cnt, cw, pfails: 0 }
-    }
+        Scan { plen, pure_, wmask, cnt, cw }
+}
+
+impl Ee {
 
     /// Execute one block starting at cycle `now`; returns the cycle after its last executed
     /// instruction and whether it proved to be an idle loop (see `system.rs`).
+    /// `k0` > 0 starts at that instruction of the block (JIT resume; never a delay slot).
     #[inline(always)]
-    fn exec(&mut self, bus: &mut Bus, arena: &[Ins], e: Entry, now: u64, lim: u64, stop: u64) -> (u64, Option<bool>) {
+    pub(crate) fn exec(&mut self, bus: &mut Bus, arena: &[Ins], e: Entry, now: u64, lim: u64, stop: u64, k0: usize) -> (u64, Option<bool>) {
         self.blk_limit = lim;
         self.blk_hard = false;
 
         // Idle detection: snapshot the registers a pure loop body writes.
-        let idle = e.pure_ && self.idle_skip && e.fails < IDLE_GIVE_UP;
+        let idle = k0 == 0 && e.pure_ && self.idle_skip && e.fails < IDLE_GIVE_UP;
         let mut snap = [0u128; MAX_WREGS];
         if idle {
             self.io_impure = false;
@@ -1688,7 +1776,7 @@ impl Ee {
         let ins = &arena[e.start as usize..e.start as usize + e.len as usize];
         let n = ins.len();
         let mut now = now;
-        let mut k = 0;
+        let mut k = k0;
         // Plain self-loop (no idle / counting / wait pattern, no probe watching it): run
         // further iterations here instead of going back through the chain loop.
         let spin = !idle && e.cnt.c == 0 && e.cw.x == 0 && !self.probing && self.hot.is_none();
@@ -1763,7 +1851,25 @@ impl Ee {
     }
 }
 
-fn same_code(bus: &Bus, ins: &[Ins]) -> bool {
+/// Can `exec`'s idle check ever apply to this block? Only a pure prefix that ends with a
+/// branch able to return to the block start can be an idle loop (`k == plen && pc == e.pc`).
+/// Conservative: true when unsure (dynamic or generic branches).
+pub(crate) fn idle_candidate(pc: u32, pure_: bool, plen: usize, ins: &[Ins]) -> bool {
+    if !pure_ || plen < 2 || plen > ins.len() {
+        return pure_;
+    }
+    let b = &ins[plen - 2];
+    if b.flags & F_BRANCH == 0 {
+        return false;
+    }
+    match b.h {
+        H::h_beq | H::h_bne | H::h_blez | H::h_bgtz | H::h_bltz | H::h_bgez | H::h_bltzal | H::h_bgezal | H::h_beql
+        | H::h_bnel | H::h_blezl | H::h_bgtzl | H::h_bltzl | H::h_bgezl | H::h_j | H::h_jal => b.imm == pc,
+        _ => true,
+    }
+}
+
+pub(crate) fn same_code(bus: &Bus, ins: &[Ins]) -> bool {
     ins.iter().all(|i| {
         let p = (i.pc & 0x1FFF_FFFF) as usize;
         bus.ram.get(p..p + 4).is_some_and(|b| u32::from_le_bytes(b.try_into().unwrap()) == i.op)

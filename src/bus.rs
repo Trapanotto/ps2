@@ -147,6 +147,7 @@ impl Bus {
         if self.gs.take_irq() {
             self.intc.raise(crate::intc::INT_GS);
         }
+        vif::gs_download_event(self);
     }
 
     /// VU0 code 0x11000000 (4K, mirrored), VU0 data 0x11004000, VU1 code 0x11008000 (16K),
@@ -244,6 +245,9 @@ impl Bus {
         let p = phys(addr);
         if let Some(m) = self.mem(p, 16) {
             return u128::from_le_bytes(m.try_into().unwrap());
+        }
+        if p == 0x1000_5000 {
+            return vif::read_fifo(self, 1);
         }
         self.read64(addr) as u128 | (self.read64(addr.wrapping_add(8)) as u128) << 64
     }

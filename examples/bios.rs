@@ -281,6 +281,7 @@ fn main() {
     let mut sysprof = false;
     let mut gsdump: Option<String> = None;
     let mut fbhash_every: u32 = 0;
+    let mut no_idle = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -302,6 +303,7 @@ fn main() {
             "--prof" => prof = true,
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
+            "--no-idle" => no_idle = true,
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
@@ -334,6 +336,8 @@ fn main() {
         "exact" => ps2_core::system::EeMode::BlockExact,
         _ => ps2_core::system::EeMode::Block,
     };
+    // --no-idle: disable all EE idle / polling-loop fast-forwarding.
+    sys.ee.idle_skip = !no_idle;
     let mut last_pc = 0;
     let sampler = std::env::args().any(|a| a == "--sample").then(|| {
         sys.prof.enabled = true;

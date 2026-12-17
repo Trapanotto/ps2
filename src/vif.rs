@@ -82,6 +82,9 @@ pub struct Vif {
     queue: Vec<u8>,
     ubuf: [u8; 16],
     ublen: usize,
+    /// VIF1: a local->host transfer started (or BUSDIR changed) during the current EE slice;
+    /// a waiting DMA channel 1 is serviced once the slice has ended (`after_slice`).
+    dl_service: bool,
 }
 
 impl Vif {
@@ -119,6 +122,9 @@ pub fn read(bus: &mut Bus, n: usize, addr: u32) -> u32 {
             s |= vps;
             if n == 0 {
                 s &= !(STAT_DBF | STAT_FDR);
+            } else {
+                // FQC: local->host quadwords waiting in the FIFO (it holds 16).
+                s |= bus.gs.download_available().min(16) << 24;
             }
             s
         }
@@ -203,9 +209,32 @@ pub fn write_fifo(bus: &mut Bus, n: usize, val: u128) {
     process(bus, n, &val.to_le_bytes());
 }
 
-/// One quadword read from the VIF1 FIFO by the EE (GS -> host downloads).
-pub fn read_fifo(_bus: &mut Bus, _n: usize) -> u128 {
-    0
+/// One quadword read from the VIF FIFO by the EE: VIF1 hands out GS local->host data while
+/// BUSDIR = 1 (0 when there is none, like an empty FIFO).
+pub fn read_fifo(bus: &mut Bus, n: usize) -> u128 {
+    if n == 1 {
+        bus.gs.download_read()
+    } else {
+        0
+    }
+}
+
+/// After GS activity (`Bus::sync_gs_irq`): a local->host transfer started or BUSDIR changed.
+/// End the EE slice right here (an event at the current cycle) so that nothing reads the FIFO
+/// before the data exists (the WebGPU renderer fetches it between slices), and let a waiting
+/// VIF1 DMA run after the slice.
+pub fn gs_download_event(bus: &mut Bus) {
+    if bus.gs.take_download_event() {
+        bus.vif[1].dl_service = true;
+        bus.sched.schedule(crate::scheduler::Event::Vif(1), 0);
+    }
+}
+
+/// Between EE slices (`System::run_frame`, after a WebGPU readback has been delivered).
+pub fn after_slice(bus: &mut Bus) {
+    if std::mem::take(&mut bus.vif[1].dl_service) {
+        crate::dmac::service(bus);
+    }
 }
 
 /// Data arriving from EE DMA channel `n` (0 = VIF0, 1 = VIF1). `data.len()` is a multiple
@@ -847,5 +876,61 @@ mod tests {
         assert_eq!(bus.vif[1].top, 0x30);
         assert_eq!(read(&mut bus, 1, V1 + 0xC0), 0x10);
         assert_eq!(read(&mut bus, 1, V1) & STAT_DBF, 0);
+    }
+
+    /// GS local->host data through the VIF1 FIFO: VIF1 DMA (CHCR.DIR = 0) started before the
+    /// transfer waits for it, a partial DMA leaves the rest for EE FIFO reads, VIF1_STAT.FQC
+    /// and BUSDIR behave.
+    #[test]
+    fn gs_download_via_dma_and_fifo() {
+        let mut bus = Bus::new();
+        let mut ad = |regs: &[(u64, u64)]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(regs.len() as u64 | 1 << 15 | 1 << 60).to_le_bytes());
+            p.extend_from_slice(&0xEu64.to_le_bytes());
+            for &(r, v) in regs {
+                p.extend_from_slice(&v.to_le_bytes());
+                p.extend_from_slice(&r.to_le_bytes());
+            }
+            p
+        };
+        // Upload 8x8 CT32 at block 0x100 (values = index).
+        let up = ad(&[(0x50, (0x100u64 << 32) | (1 << 48)), (0x51, 0), (0x52, 8 | (8 << 32)), (0x53, 0)]);
+        bus.gs.gif_transfer(&up);
+        let mut img = Vec::new();
+        img.extend_from_slice(&(16u64 | 1 << 15 | 2 << 58).to_le_bytes());
+        img.extend_from_slice(&0u64.to_le_bytes());
+        for i in 0..64u32 {
+            img.extend_from_slice(&(0x5000_0000 + i).to_le_bytes());
+        }
+        bus.gs.gif_transfer(&img);
+
+        bus.write32(0x1000_E000, 1); // DMAE
+        bus.write64(0x1200_1040, 1); // BUSDIR
+        // VIF1 DMA to memory first: 10 quadwords to 0x8000.
+        bus.write32(0x1000_9010, 0x8000);
+        bus.write32(0x1000_9020, 10);
+        bus.write32(0x1000_9000, 0x100);
+        assert_eq!(bus.read32(0x1000_9020), 10, "waits for data");
+        assert_eq!(bus.read32(0x1000_9000) & 0x100, 0x100);
+        // TRXDIR = 1 for the 8x8 rectangle: 16 quadwords.
+        bus.gs.gif_transfer(&ad(&[(0x50, 0x100 | (1 << 16)), (0x51, 0), (0x52, 8 | (8 << 32)), (0x53, 1)]));
+        bus.sync_gs_irq();
+        after_slice(&mut bus);
+        assert_eq!(bus.read32(0x1000_9020), 0);
+        for i in 0..40u32 {
+            let a = 0x8000 + i as usize * 4;
+            assert_eq!(u32::from_le_bytes(bus.ram[a..a + 4].try_into().unwrap()), 0x5000_0000 + i);
+        }
+        // 6 quadwords left: FQC, then EE FIFO reads.
+        assert_eq!((bus.read32(V1) >> 24) & 0x1F, 6);
+        let q = bus.read128(0x1000_5000);
+        assert_eq!(q as u32, 0x5000_0000 + 40);
+        assert_eq!((bus.read32(V1) >> 24) & 0x1F, 5);
+        bus.write64(0x1200_1040, 0); // BUSDIR back: FIFO looks empty
+        assert_eq!((bus.read32(V1) >> 24) & 0x1F, 0);
+        assert_eq!(bus.read128(0x1000_5000), 0);
+        bus.write64(0x1200_1040, 1);
+        assert_eq!(bus.read128(0x1000_5000) as u32, 0x5000_0000 + 44);
     }
 }

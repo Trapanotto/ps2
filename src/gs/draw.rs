@@ -167,6 +167,14 @@ impl Gs {
                 }
                 println!();
             }
+            if self.gpu.is_some() {
+                match prim {
+                    0 => self.gpu_point(vq[0]),
+                    1 | 2 => self.gpu_line(vq[0], vq[1]),
+                    3..=5 => self.gpu_triangle(vq),
+                    _ => self.gpu_sprite(vq[0], vq[1]),
+                }
+            } else {
             let k = match prim {
                 0 => {
                     self.draw_point(vq[0]);
@@ -195,6 +203,7 @@ impl Gs {
             } else {
                 self.prof.stop(k, t);
             }
+            }
         }
         match prim {
             2 => {
@@ -218,7 +227,9 @@ impl Gs {
     pub(super) fn setup_draw(&mut self, q: f32) -> DrawCtx {
         let t = self.prof.start();
         let c = self.setup_draw_inner(q);
-        self.texcache.mark_draw(&c);
+        if self.gpu.is_none() {
+            self.texcache.mark_draw(&c);
+        }
         self.prof.stop(P_SETUP, t);
         if self.prof.enabled {
             self.prof.last_key = (c.tme as usize)
@@ -281,7 +292,7 @@ impl Gs {
             PSMT4HH => TexKind::I4HH,
             _ => TexKind::C32,
         };
-        if tme && is_indexed(tpsm) {
+        if tme && is_indexed(tpsm) && self.gpu.is_none() {
             self.refresh_pal(tex0);
         }
         let tw = ((tex0 >> 26) & 0xF).min(10) as u32;
@@ -658,7 +669,7 @@ pub(super) struct SpriteSpan {
 /// for every k, return (start, step) in 16.16. f64 then computes every partial sum without
 /// rounding (dyadic values needing < 47 significant bits), so stepping the f64 sum and flooring
 /// gives the same integers as the fixed-point sequence.
-fn exact_fixed(start: f64, step: f64, n: i64) -> Option<(i64, i64)> {
+pub(super) fn exact_fixed(start: f64, step: f64, n: i64) -> Option<(i64, i64)> {
     let a = start * 65536.0;
     let b = step * 65536.0;
     let lim = (1i64 << 46) as f64;
