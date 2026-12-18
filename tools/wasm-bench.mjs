@@ -7,8 +7,10 @@
 //   node tools/wasm-bench.mjs <ps2_core.wasm> verify <bios.bin|demo> [frames] [press frames, comma-separated]
 //        state / frame-buffer hashes every 100 frames (and at the end), JIT off and on
 //
-// Environment: CPU=1 measures process CPU time instead of wall time.
-import { readFileSync } from 'node:fs';
+// Environment: CPU=1 measures process CPU time instead of wall time. DISC=<image> inserts a
+// disc image (read on demand through env.disc_read, like web/worker.js), FASTBOOT=1 skips the
+// BIOS intro.
+import { readFileSync, openSync, readSync, fstatSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
 const [wasmPath, cmd = 'loops', ...rest] = process.argv.slice(2);
@@ -16,12 +18,39 @@ const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);
 const clk = process.env.CPU ? () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; } : () => performance.now();
 
+// Disc image host for env.disc_read: reads blocks straight from the file (positions above
+// 4 GiB included).
+const disc = process.env.DISC ? { fd: openSync(process.env.DISC, 'r'), block: 2048 } : null;
+function discRead(ex, lba, count, ptr) {
+  const len = count * disc.block;
+  const n = readSync(disc.fd, new Uint8Array(ex.memory.buffer, ptr, len), 0, len, (lba >>> 0) * disc.block);
+  return Math.floor(n / disc.block);
+}
+function insertDisc(x) {
+  const size = fstatSync(disc.fd).size;
+  const head = new Uint8Array(Math.min(65536, size));
+  readSync(disc.fd, head, 0, head.length, 0);
+  disc.block = x.ps2_disc_probe(put(x, head), head.length, size % 0x100000000, Math.floor(size / 0x100000000));
+  const msg = () => new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_disc_msg_ptr(), x.ps2_disc_msg_len()));
+  if (!disc.block) throw new Error('disc: ' + msg());
+  const name = new TextEncoder().encode(process.env.DISC.split(/[\\/]/).pop());
+  x.ps2_disc_insert(put(x, name), name.length);
+  return msg();
+}
+
 async function fresh(jitOn) {
   const jit = createJitHost();
-  const instance = new WebAssembly.Instance(module, { env: { ...jit.env } });
+  let ex = null;
+  const instance = new WebAssembly.Instance(module, { env: { ...jit.env, disc_read: (l, c, p) => (disc ? discRead(ex, l, c, p) : -1) } });
+  ex = instance.exports;
   const x = Object.create(instance.exports);
   jit.attach(instance.exports);
   x.ps2_init();
+  if (disc) {
+    const d = insertDisc(x);
+    if (!jitOn) console.log('disc: ' + d);
+  }
+  if (process.env.FASTBOOT) x.ps2_fast_boot(1);
   x.ps2_jit_enable(jitOn ? 1 : 0);
   // JIT_CONFIG=key=value,...: ps2_jit_config (0 threshold, 1 batch, 2 share).
   for (const kv of (process.env.JIT_CONFIG || '').split(',').filter(Boolean)) {
@@ -217,9 +246,14 @@ if (cmd === 'loops') {
     }
     if (on && process.env.DIAG) x.ps2_jit_diag(1, 0);
     const out = [];
+    let tty = '';
     for (let f = 0; f < n; f++) {
       x.ps2_set_pad(presses.some((p) => f >= p && f < p + 10) ? 1 << 14 : 0);
       x.ps2_run_frame();
+      if (process.env.TTY) {
+        tty += new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_tty_ptr(), x.ps2_tty_len()));
+        x.ps2_tty_clear();
+      }
       if ((f + 1) % 100 === 0 || f + 1 === n) out.push(`frame ${f + 1}: state ${stateHash(x)} fb ${fbHash(x)} cycles ${x.ps2_cycles()}`);
     }
     lines[on] = out;
@@ -228,6 +262,7 @@ if (cmd === 'loops') {
       console.log('exits to pcs without a region:' + new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len())));
     }
     console.log(`jit ${on ? 'on' : 'off'}${on ? ' | ' + jitSummary(x) : ''}`);
+    if (process.env.TTY) console.log(tty.split('\n').filter((l) => l.includes(process.env.TTY)).join('\n'));
   }
   let same = true;
   lines.false.forEach((l, i) => {

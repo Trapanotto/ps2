@@ -9,6 +9,10 @@
 //   {type:'init', canvas, renderer}      OffscreenCanvas for WebGPU output (transferred) and the
 //                                        wanted renderer: 'auto' | 'webgpu' | 'software'
 //   {type:'setRenderer', mode}           switch renderer at run time (same values)
+//   {type:'insertDisc', file:File}       put a disc image (.iso / raw .bin) into the drive; the File
+//                                        stays here and is read on demand (never copied whole)
+//   {type:'ejectDisc'}                   open the tray and take the disc out
+//   {type:'fastBoot', on}                skip BIOS menu and logo at the next BIOS start
 // Messages out (worker -> main):
 //   {type:'ready'}
 //   {type:'loaded', kind:'elf'|'bios', ok, size}
@@ -18,6 +22,7 @@
 //   {type:'log', text}
 //   {type:'error', message}
 //   {type:'renderer', active:'webgpu'|'software', wanted, info, reason}
+//   {type:'disc', ok, name, info, discType, message}   disc state after insert/eject (name null: no disc)
 
 import { createJitHost } from './jit.js';
 import { createGpuRenderer } from './gpu.js';
@@ -28,6 +33,9 @@ const MAX_FRAMES_PER_TICK = 2;
 const STATS_INTERVAL_MS = 250;
 const MAX_CATCHUP_MS = 250;
 const BIOS_SIZE = 4 * 1024 * 1024;
+const DISC_PROBE_BYTES = 64 * 1024;
+const DISC_CHUNK_BLOCKS = 32;       // cache granularity: 32 blocks (64 KiB for ISO images)
+const DISC_CACHE_CHUNKS = 64;       // up to 4 MiB of cached image data
 
 let eeDecoder = new TextDecoder('utf-8');
 let iopDecoder = new TextDecoder('utf-8');
@@ -43,6 +51,9 @@ let hasProgram = false;
 let paused = false;
 let errored = false;
 let pad = 0;
+let disc = null;          // inserted image {file:File, block, name, cache:Map}; survives reset
+let fastBoot = false;
+let discReader = null;    // FileReaderSync (workers only)
 
 let timer = null;         // run-loop timeout id; non-null == loop running
 let lastTick = 0;
@@ -81,7 +92,7 @@ async function loadCore() {
   const resp = await fetch('./ps2_core.wasm', { cache: 'no-store' });
   if (!resp.ok) throw new Error(`ps2_core.wasm nicht gefunden (HTTP ${resp.status})`);
   const jit = createJitHost();
-  const imports = { env: { ...jit.env } };
+  const imports = { env: { ...jit.env, disc_read: discRead } };
   let instance;
   try {
     ({ instance } = await WebAssembly.instantiateStreaming(resp.clone(), imports));
@@ -92,6 +103,107 @@ async function loadCore() {
   }
   jit.attach(instance.exports);
   return instance.exports;
+}
+
+// ---- disc image access ------------------------------------------------------
+//
+// The core calls env.disc_read(lba, count, ptr) synchronously from inside a frame. The image
+// stays a File (on the user's disk); blocks are read with FileReaderSync from File slices, in
+// 64 KiB chunks with a small LRU cache. Nothing is uploaded anywhere.
+
+function discChunk(index) {
+  const c = disc.cache.get(index);
+  if (c) {
+    disc.cache.delete(index); // move to the most recently used end
+    disc.cache.set(index, c);
+    return c;
+  }
+  const bytesPerChunk = DISC_CHUNK_BLOCKS * disc.block;
+  const start = index * bytesPerChunk;
+  const end = Math.min(start + bytesPerChunk, disc.file.size);
+  if (!discReader) discReader = new FileReaderSync();
+  const data = new Uint8Array(discReader.readAsArrayBuffer(disc.file.slice(start, end)));
+  disc.cache.set(index, data);
+  if (disc.cache.size > DISC_CACHE_CHUNKS) disc.cache.delete(disc.cache.keys().next().value);
+  return data;
+}
+
+function discRead(lba, count, ptr) {
+  if (!disc || !ex) return -1;
+  lba >>>= 0;
+  count >>>= 0;
+  try {
+    const bs = disc.block;
+    let done = 0;
+    while (done < count) {
+      const block = lba + done;
+      const index = Math.floor(block / DISC_CHUNK_BLOCKS);
+      const chunk = discChunk(index);
+      const first = block - index * DISC_CHUNK_BLOCKS;
+      const n = Math.min(count - done, DISC_CHUNK_BLOCKS - first);
+      const src = chunk.subarray(first * bs, (first + n) * bs);
+      if (src.length !== n * bs) return done; // past the end of the file
+      // View created after the read: wasm memory may have grown meanwhile.
+      new Uint8Array(ex.memory.buffer, ptr + done * bs, n * bs).set(src);
+      done += n;
+    }
+    return done;
+  } catch (e) {
+    post({ type: 'log', text: `[disc] Lesefehler bei LBA ${lba}: ${describe(e)}\n` });
+    return -1;
+  }
+}
+
+function discMessage() {
+  const n = ex.ps2_disc_msg_len();
+  return n ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ex.ps2_disc_msg_ptr(), n).slice()) : '';
+}
+
+// Gives the core the current disc (after ps2_init or a new image). Returns the type code.
+function attachDisc() {
+  if (!disc) return 0;
+  const head = new Uint8Array(discReader.readAsArrayBuffer(disc.file.slice(0, DISC_PROBE_BYTES)));
+  const size = disc.file.size;
+  const block = withWasmBuffer(head, (p, n) => ex.ps2_disc_probe(p, n, size % 0x100000000, Math.floor(size / 0x100000000)));
+  if (!block) throw new Error(discMessage() || 'Abbild nicht erkannt');
+  if (block !== disc.block) {
+    disc.block = block;
+    disc.cache.clear();
+  }
+  const name = new TextEncoder().encode(disc.name);
+  return withWasmBuffer(name, (p, n) => ex.ps2_disc_insert(p, n));
+}
+
+function postDisc(ok, message = '') {
+  post({ type: 'disc', ok, name: disc ? disc.name : null, info: disc ? discMessage() : '', discType: disc ? ex.ps2_disc_info() : 0, message });
+}
+
+function cmdInsertDisc(file) {
+  if (!discReader) discReader = new FileReaderSync();
+  const prev = disc;
+  disc = { file, block: 2048, name: file.name || 'disc.iso', cache: new Map() };
+  let t;
+  try {
+    t = attachDisc();
+  } catch (e) {
+    disc = prev;
+    post({ type: 'log', text: `[disc] ${file.name}: ${e.message}\n` });
+    postDisc(false, e.message);
+    return;
+  }
+  const info = discMessage();
+  post({ type: 'log', text: `[disc] eingelegt: ${info}${hasProgram && image && image.kind === 'bios' ? ' (Laufwerk geschlossen)' : ''}\n` });
+  if (t === 0xff || t === 0x10 || t === 0xfd || t === 0xfe) {
+    post({ type: 'log', text: '[disc] Hinweis: keine PS2-Disc erkannt (PS1-, Audio- oder Video-Disc). Das BIOS startet sie nicht als Spiel.\n' });
+  }
+  postDisc(true);
+}
+
+function cmdEjectDisc() {
+  const had = ex.ps2_disc_eject() !== 0 || disc !== null;
+  disc = null;
+  if (had) post({ type: 'log', text: '[disc] ausgeworfen (Laufwerk offen)\n' });
+  postDisc(true);
 }
 
 function fail(e) {
@@ -334,6 +446,17 @@ function boot() {
   ex.ps2_init();
   if (gpuActive) ex.ps2_gpu_enable(1);
   ex.ps2_set_pad(pad);
+  ex.ps2_fast_boot(fastBoot ? 1 : 0);
+  // The disc stays in the drive across resets (it is there at power-on).
+  if (disc) {
+    try {
+      attachDisc();
+    } catch (e) {
+      post({ type: 'log', text: `[disc] ${disc.name} nicht mehr lesbar: ${e.message}\n` });
+      disc = null;
+      postDisc(false, e.message);
+    }
+  }
   frames = 0;
   statsCycles = null;
   eeDecoder = new TextDecoder('utf-8');
@@ -463,6 +586,16 @@ function handle(msg) {
     }
     case 'setRenderer':
       applyRenderer(['webgpu', 'software'].includes(msg.mode) ? msg.mode : 'auto');
+      break;
+    case 'insertDisc':
+      guard(() => cmdInsertDisc(msg.file));
+      break;
+    case 'ejectDisc':
+      guard(cmdEjectDisc);
+      break;
+    case 'fastBoot':
+      fastBoot = !!msg.on;
+      guard(() => ex.ps2_fast_boot(fastBoot ? 1 : 0));
       break;
     case 'pad':
       pad = (msg.buttons >>> 0) & 0xffff;

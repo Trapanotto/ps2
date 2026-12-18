@@ -51,11 +51,28 @@ cargo test
 | `src/wasm_api.rs`    | Schnittstelle zum JavaScript-Frontend           |
 | `web/`               | Browser-Frontend und Entwicklungsserver         |
 | `examples/gen_demo.rs` | Erzeugt eine Demo-ELF-Datei                   |
+| `src/disc/`          | Disc-Abbilder (.iso, rohe .bin), ISO-9660-Leser und -Erzeuger |
+| `src/iop/cdvd.rs`    | CD/DVD-Laufwerk (N-/S-Befehle, DMA, Interrupts) |
+| `src/fastboot.rs`    | Schnellstart (BIOS-Intro überspringen)          |
+| `examples/gen_disc.rs` | Erzeugt Test-Discs (CD, DVD, DVD-9) nach `target/discs` |
+
+## Disc-Abbilder
+
+Mit „Disc laden“ (oder per Drag & Drop) wird ein `.iso` (2048-Byte-Sektoren) oder ein rohes
+`.bin` mit einer Datenspur (2352 Bytes) eingelegt. Das Abbild bleibt auf der eigenen
+Festplatte und wird nur stückweise gelesen, nichts wird hochgeladen. Mit eingelegter Disc
+startet das echte BIOS deren Programm (`SYSTEM.CNF`, `BOOT2`); „Schnellstart“ überspringt
+Menü und Logo. CHD, CSO und mehrspurige `.cue`-Abbilder werden nicht unterstützt.
+
+Test-Discs: `cargo run --release --example gen_disc`; nativ z. B.
+`cargo run --release --example bios -- <bios.bin> 1200 --live --disc target/discs/disctest-cd.iso`.
+Hinweis: Neuere BIOS-Versionen (z. B. EU/US-Slim) prüfen das Lizenzlogo der Disc und kehren
+bei selbst erstellten Discs ins Browser-Menü zurück; der Schnellstart umgeht das Menü.
 
 ## Aktueller Stand / Grenzen
 
-- Kein BIOS-Boot: Programme werden über den HLE-Kernel direkt gestartet
-- Nicht implementiert: IOP, SPU2, VU0, VU1, IPU, CDVD
+- ELF-Dateien laufen über den HLE-Kernel; mit BIOS-Abbild bootet das echte BIOS (auch von Disc)
+- Nicht oder nur teilweise implementiert: SPU2, IPU, MagicGate-Entschlüsselung (KELF)
 - Keine TLB-Emulation
 - Keine kommerziellen Spiele lauffähig; das Projekt ist ein Entwicklungs- und Forschungsstand
 

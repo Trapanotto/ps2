@@ -203,6 +203,8 @@ pub struct System {
     pub fb_height: u32,
     frame_done: bool,
     pub prof: SysProf,
+    /// Fast boot option and state (`crate::fastboot`; off by default).
+    pub fast_boot: crate::fastboot::FastBoot,
 }
 
 impl Default for System {
@@ -229,6 +231,7 @@ impl System {
             fb_height: 0,
             frame_done: false,
             prof: SysProf::default(),
+            fast_boot: Default::default(),
         }
     }
 
@@ -248,15 +251,43 @@ impl System {
 
     /// Install a BIOS ROM image and cold-boot from the reset vector (no HLE).
     pub fn boot_bios(&mut self, data: &[u8]) {
-        // Front-end settings survive the reset (JIT switch and tuning).
+        // Front-end settings survive the reset (JIT switch and tuning), and so does the disc
+        // in the drive (it is in the tray at power-on).
         let j = &self.ee.jit;
         let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
+        let disc = self.bus.iop.cdvd.disc.take();
+        let timing = self.bus.iop.cdvd.timing;
+        let fast_boot = self.fast_boot.enabled;
+        let debug_break = self.fast_boot.debug_break;
         *self = Self::new();
         let n = &mut self.ee.jit;
         (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
+        self.bus.iop.cdvd.timing = timing;
+        if let Some(d) = disc {
+            iop::cdvd::insert(&mut self.bus, *d, false);
+        }
+        self.fast_boot.enabled = fast_boot;
+        self.fast_boot.debug_break = debug_break;
+        crate::fastboot::arm(self);
         self.bus.bios = data.to_vec();
         self.bus.bios.resize(crate::bus::BIOS_SIZE, 0);
         self.iop_enabled = true;
+    }
+
+    /// Puts a disc into the drive. While a BIOS is running this behaves like closing the tray
+    /// with the disc on it; before `boot_bios` the disc is there at power-on.
+    pub fn insert_disc(&mut self, disc: crate::disc::Disc) {
+        let hot = self.iop_enabled && self.bus.sched.now() > 0;
+        iop::cdvd::insert(&mut self.bus, disc, hot);
+    }
+
+    /// Opens the tray and takes the disc out.
+    pub fn eject_disc(&mut self) -> Option<crate::disc::Disc> {
+        iop::cdvd::eject(&mut self.bus).map(|d| *d)
+    }
+
+    pub fn disc(&self) -> Option<&crate::disc::Disc> {
+        self.bus.iop.cdvd.disc.as_deref()
     }
 
     /// Run until the scheduler's next event, then dispatch all due events.
@@ -270,6 +301,9 @@ impl System {
             let next = self.bus.sched.next_timestamp();
             if now >= next {
                 break;
+            }
+            if self.ee.pc.wrapping_sub(self.ee.trap_lo) < self.ee.trap_len && !self.ee.branch_pending {
+                crate::fastboot::hit(self);
             }
             if self.ee.halted {
                 let t = self.bus.sched.next_timestamp();

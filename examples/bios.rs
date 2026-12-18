@@ -282,6 +282,19 @@ fn main() {
     let mut gsdump: Option<String> = None;
     let mut fbhash_every: u32 = 0;
     let mut no_idle = false;
+    let mut disc_path: Option<String> = None;
+    let mut insert_at: Option<u32> = None;
+    let mut eject_at: Option<u32> = None;
+    let mut fastboot = false;
+    let mut ee_break: Option<u32> = None;
+    let mut cdvd_accurate = false;
+    let mut live = false;
+    let mut stop_on: Option<String> = None;
+    let mut nvram_in: Option<String> = None;
+    let mut nvram_out: Option<String> = None;
+    let mut iop_find: Vec<u32> = Vec::new();
+    let mut iop_dis: Vec<(u32, u32)> = Vec::new();
+    let mut dump_ram: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -304,6 +317,35 @@ fn main() {
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
             "--no-idle" => no_idle = true,
+            // --disc <image>: disc in the drive at power-on (or at --insert <frame>, like closing
+            // the tray); --eject <frame> opens the tray; --fastboot skips menu and logo;
+            // --cdvd-accurate uses the CAV / seek-distance drive timing; --live prints the TTYs
+            // while running; --stop-on <text> ends the run when the EE TTY shows <text>.
+            "--disc" => disc_path = args.next(),
+            "--insert" => insert_at = args.next().and_then(|s| s.parse().ok()),
+            "--eject" => eject_at = args.next().and_then(|s| s.parse().ok()),
+            "--fastboot" => fastboot = true,
+            // --ee-break <pc hex>: diagnostics, see FastBoot::debug_break.
+            "--ee-break" => ee_break = args.next().and_then(|s| u32::from_str_radix(&s, 16).ok()),
+            "--cdvd-accurate" => cdvd_accurate = true,
+            "--live" => live = true,
+            "--rpc-trace" => ps2_core::sif::RPC_TRACE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--cdvd-trace" => ps2_core::iop::cdvd::TRACE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--stop-on" => stop_on = args.next(),
+            // --nvram <file>: mechacon NVRAM (1 KiB, console settings) at power-on;
+            // --nvram-save <file>: write it at the end.
+            "--nvram" => nvram_in = args.next(),
+            "--nvram-save" => nvram_out = args.next(),
+            // --dump-ram <prefix>: write <prefix>.ee (32 MiB) and <prefix>.iop (2 MiB) at the end.
+            "--dump-ram" => dump_ram = args.next(),
+            // --iop-find <imm hex>: IOP code with loads/stores using this 16-bit offset
+            // (diagnostics); --iop-dis <addr hex>,<count>: disassemble IOP memory.
+            "--iop-find" => iop_find.push(args.next().and_then(|s| u32::from_str_radix(&s, 16).ok()).unwrap_or(0)),
+            "--iop-dis" => {
+                let s = args.next().unwrap_or_default();
+                let (a, n) = s.split_once(',').unwrap_or((&s, "32"));
+                iop_dis.push((u32::from_str_radix(a, 16).unwrap_or(0), n.parse().unwrap_or(32)));
+            }
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
@@ -316,7 +358,27 @@ fn main() {
         std::fs::create_dir_all(&out_dir).expect("create target/bios-frames");
     }
     let mut sys = System::new();
+    if cdvd_accurate {
+        sys.bus.iop.cdvd.timing = ps2_core::iop::cdvd::Timing::Accurate;
+    }
+    sys.fast_boot.enabled = fastboot;
+    sys.fast_boot.debug_break = ee_break;
+    let disc = disc_path.as_ref().map(|p| ps2_core::disc::Disc::open(std::path::Path::new(p)).unwrap_or_else(|e| panic!("disc: {e}")));
+    let mut disc = disc;
+    if let Some(d) = &disc {
+        println!("--- disc: {}", d.describe());
+    }
+    if insert_at.is_none() {
+        if let Some(d) = disc.take() {
+            sys.insert_disc(d);
+        }
+    }
     sys.boot_bios(&data);
+    if let Some(p) = &nvram_in {
+        let n = std::fs::read(p).expect("read nvram");
+        sys.bus.iop.cdvd.nvram[..n.len().min(1024)].copy_from_slice(&n[..n.len().min(1024)]);
+    }
+    let (mut tty_seen, mut itty_seen) = (0usize, 0usize);
     sys.bus.gs.prof.enabled = prof || sysprof;
     if sysprof {
         sys.prof.enabled = true;
@@ -352,8 +414,37 @@ fn main() {
         if f == std::env::var("SAMPLE_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0) {
             SAMPLING.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if Some(f) == insert_at {
+            if let Some(d) = disc.take() {
+                println!("--- frame {f}: disc inserted (tray closed)");
+                sys.insert_disc(d);
+            }
+        }
+        if Some(f) == eject_at {
+            println!("--- frame {f}: tray opened, disc {}", if sys.eject_disc().is_some() { "removed" } else { "absent" });
+        }
         sys.run_frame();
         per_frame.push((tf.elapsed().as_secs_f64() * 1e3, (gfx_ns(&sys) - g0) as f64 / 1e6));
+        if live {
+            if sys.bus.tty.len() > tty_seen {
+                for l in String::from_utf8_lossy(&sys.bus.tty[tty_seen..]).lines() {
+                    println!("[f{f} ee] {l}");
+                }
+                tty_seen = sys.bus.tty.len();
+            }
+            if sys.bus.iop.tty.len() > itty_seen {
+                for l in String::from_utf8_lossy(&sys.bus.iop.tty[itty_seen..]).lines() {
+                    println!("[f{f} iop] {l}");
+                }
+                itty_seen = sys.bus.iop.tty.len();
+            }
+        }
+        if let Some(s) = &stop_on {
+            if String::from_utf8_lossy(&sys.bus.tty).contains(s.as_str()) {
+                println!("--- frame {f}: EE TTY shows {s:?}, stopping");
+                break;
+            }
+        }
         if sys.ee.halted {
             println!("EE halted in frame {f}");
             break;
@@ -401,6 +492,42 @@ fn main() {
             sys.frame,
             sys.bus.sched.now(),
             non_black(&sys.fb)
+        );
+    }
+    if let Some(p) = &dump_ram {
+        std::fs::write(format!("{p}.ee"), &sys.bus.ram).expect("dump");
+        std::fs::write(format!("{p}.iop"), &sys.bus.iop.ram).expect("dump");
+    }
+    for imm in &iop_find {
+        for a in (0..0x20_0000u32).step_by(4) {
+            let op = sys.bus.iop_peek32(a);
+            let o = op >> 26;
+            if ((0x20..=0x2B).contains(&o) && op & 0xFFFF == *imm) || (matches!(o, 0x0F | 0x0D | 0x09) && op & 0xFFFF == *imm && (o != 0x0F || *imm >= 0x8000)) {
+                println!("iop {a:08x}: {}", disassemble(op, a));
+            }
+        }
+    }
+    for (a, n) in &iop_dis {
+        for k in 0..*n {
+            let x = a + 4 * k;
+            println!("  {x:08x}: {:08x}  {}", sys.bus.iop_peek32(x), disassemble(sys.bus.iop_peek32(x), x));
+        }
+    }
+    if let Some(p) = &nvram_out {
+        std::fs::write(p, &sys.bus.iop.cdvd.nvram).expect("write nvram");
+    }
+    if let Some(d) = &sys.bus.iop.cdvd.drive {
+        let s = &d.stats;
+        let cmds: Vec<String> = s.ncmds.iter().enumerate().filter(|e| *e.1 > 0).map(|(c, n)| format!("{c:02x}:{n}")).collect();
+        println!(
+            "--- cdvd: status {:02x} type {:02x} N-cmds [{}] sectors {} dma bytes {} seeks {} fast boot {:?}",
+            d.status,
+            sys.bus.iop.cdvd.disc_type_reg(),
+            cmds.join(" "),
+            s.sectors,
+            s.dma_bytes,
+            s.seeks,
+            sys.fast_boot.started
         );
     }
     if quiet {

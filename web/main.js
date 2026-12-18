@@ -22,12 +22,20 @@ const KEY_BITS = {
 const ARROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const ELF_EXT = /\.elf$/i;
 const BIOS_EXT = /\.(bin|rom)$/i;
+const DISC_EXT = /\.(iso|bin)$/i;
+const UNSUPPORTED_DISC_EXT = /\.(cue|chd|cso|zso|mdf|mds|nrg|img|ccd|gz|7z|zip|rar)$/i;
+const BIOS_SIZE = 4 * 1024 * 1024;
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
 const ctx = canvas.getContext('2d');
 const fileInput = $('file');
 const biosInput = $('biosFile');
+const discInput = $('discFile');
+const ejectBtn = $('ejectBtn');
+const fastBootBox = $('fastBoot');
+const discNameEl = $('discName');
+const discInfoEl = $('discInfo');
 const demoBtn = $('demo');
 const pauseBtn = $('pause');
 const resetBtn = $('reset');
@@ -179,6 +187,9 @@ function onWorkerMessage(msg) {
     case 'renderer':
       showRenderer(msg);
       break;
+    case 'disc':
+      showDisc(msg);
+      break;
     case 'peek':
       peekWaiters.get(msg.id)?.(msg.bytes);
       peekWaiters.delete(msg.id);
@@ -225,6 +236,44 @@ function updateStats(s) {
     el.gpu.textContent = g + c;
   }
 }
+
+// ---- disc -------------------------------------------------------------------
+
+const DISC_TYPES = { 0x12: 'PS2-CD', 0x14: 'PS2-DVD', 0x10: 'PS1-CD', 0xfd: 'Audio-CD', 0xfe: 'DVD-Video', 0xff: 'unbekannt' };
+
+function showDisc(msg) {
+  if (!msg.ok && msg.message) appendLog(`[disc] Abbild nicht verwendbar: ${msg.message}\n`);
+  const has = msg.name !== null && msg.name !== undefined;
+  discNameEl.textContent = has ? msg.name : 'keine';
+  // info: "name (PS2-DVD, 2295104 Sektoren, ...) Start: cdrom0:\..." – the name is shown already.
+  let info = has ? msg.info || '' : '';
+  if (has && info.startsWith(msg.name)) info = info.slice(msg.name.length).trim();
+  discInfoEl.textContent = info || (has ? `(${DISC_TYPES[msg.discType] || 'unbekannt'})` : '');
+  ejectBtn.disabled = !has;
+}
+
+function insertDisc(file) {
+  if (UNSUPPORTED_DISC_EXT.test(file.name)) {
+    appendLog(`[disc] ${file.name}: dieses Format wird nicht unterstützt. Unterstützt sind .iso (2048-Byte-Sektoren) und rohe .bin-Abbilder mit einer Datenspur (2352 Bytes); Mehrspur-.cue, CHD und CSO bitte vorher in ein .iso umwandeln.\n`);
+    return;
+  }
+  appendLog(`[disc] lege ${file.name} ein (${(file.size / 1048576).toFixed(1)} MiB, wird lokal gelesen) ...\n`);
+  // The File object itself goes to the worker (no copy of the contents).
+  worker.postMessage({ type: 'insertDisc', file });
+}
+
+discInput.addEventListener('change', () => {
+  const file = discInput.files[0];
+  if (file) insertDisc(file);
+  discInput.value = '';
+});
+$('discBtn').addEventListener('click', () => discInput.click());
+ejectBtn.addEventListener('click', () => worker.postMessage({ type: 'ejectDisc' }));
+fastBootBox.checked = false;
+fastBootBox.addEventListener('change', () => {
+  worker.postMessage({ type: 'fastBoot', on: fastBootBox.checked });
+  appendLog(`[disc] Schnellstart ${fastBootBox.checked ? 'an' : 'aus'} (wirkt beim nächsten BIOS-Start oder Reset).\n`);
+});
 
 // ---- loading ----------------------------------------------------------------
 
@@ -284,8 +333,8 @@ resetBtn.addEventListener('click', () => {
   worker.postMessage({ type: 'reset' });
 });
 
-// Drag & drop of a file anywhere on the page. .elf loads as ELF, .bin/.rom as BIOS,
-// anything else is tried as ELF.
+// Drag & drop of a file anywhere on the page. .elf loads as ELF, .iso as disc, .bin/.rom of
+// exactly 4 MiB as BIOS, any other .bin as disc image, anything else is tried as ELF.
 let dragDepth = 0;
 const hasFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
 
@@ -309,7 +358,11 @@ window.addEventListener('drop', (e) => {
   dragDepth = 0;
   overlay.classList.remove('show');
   const file = e.dataTransfer.files[0];
-  if (file) loadFile(file, BIOS_EXT.test(file.name) ? 'bios' : 'elf');
+  if (!file) return;
+  if (ELF_EXT.test(file.name)) loadFile(file, 'elf');
+  else if (BIOS_EXT.test(file.name) && (file.size === BIOS_SIZE || /\.rom$/i.test(file.name))) loadFile(file, 'bios');
+  else if (DISC_EXT.test(file.name) || UNSUPPORTED_DISC_EXT.test(file.name)) insertDisc(file);
+  else loadFile(file, 'elf');
 });
 
 // ---- keyboard -------------------------------------------------------------
@@ -340,4 +393,4 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) setButtons(0);
 });
 
-appendLog('Bereit. ELF laden, BIOS laden, Demo starten oder Datei auf die Seite ziehen.\n');
+appendLog('Bereit. ELF laden, BIOS laden, Disc laden, Demo starten oder Datei auf die Seite ziehen.\n');

@@ -85,6 +85,10 @@ pub struct Ee {
     pub jit: jit::JitState,
     /// Exit information written by JIT-compiled code.
     pub(crate) jio: jit::JitIo,
+    /// PC trap for the fast-boot hook (`crate::fastboot`): block execution stops before the
+    /// first block whose start pc lies in `trap_lo .. trap_lo + trap_len` (0: off).
+    pub trap_lo: u32,
+    pub trap_len: u32,
 }
 
 impl Default for Ee {
@@ -129,6 +133,8 @@ impl Ee {
             io_hist: None,
             jit: jit::JitState::default(),
             jio: jit::JitIo::default(),
+            trap_lo: 0,
+            trap_len: 0,
         };
         ee.reset();
         ee

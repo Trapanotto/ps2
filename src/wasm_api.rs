@@ -341,3 +341,115 @@ pub extern "C" fn ps2_jit_hash(which: u32) -> u32 {
         (h >> (32 * (which & 1))) as u32
     })
 }
+
+// ---- Disc images ---------------------------------------------------------------------
+//
+// The image stays in the host (a `File` in the worker); the core reads blocks through the
+// import `env.disc_read` (see `disc::HostSource`). Sequence: `ps2_disc_probe` with the first
+// bytes and the file size, then `ps2_disc_insert`. Messages and the description of the
+// inserted disc are in `ps2_disc_msg_*`.
+
+static DISC_MSG: Mutex<String> = Mutex::new(String::new());
+static DISC_PROBE: Mutex<Option<(crate::disc::Layout, u64)>> = Mutex::new(None);
+
+fn disc_msg(s: String) {
+    *DISC_MSG.lock().unwrap_or_else(|e| e.into_inner()) = s;
+}
+
+/// Detects the image format from its first bytes (`disc::PROBE_BYTES` or the whole file if
+/// smaller) and the file size. Returns the block size the host must use for `disc_read`
+/// (2048, or 2352 for raw images), or 0 if the image is not usable (message in
+/// `ps2_disc_msg_*`).
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ps2_disc_probe(ptr: *const u8, len: usize, size_lo: u32, size_hi: u32) -> u32 {
+    let head = std::slice::from_raw_parts(ptr, len);
+    let size = size_lo as u64 | (size_hi as u64) << 32;
+    match crate::disc::probe_layout(head, size) {
+        Ok(layout) => {
+            let sectors = crate::disc::sector_count(layout, size);
+            *DISC_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some((layout, sectors));
+            disc_msg(String::new());
+            layout.block as u32
+        }
+        Err(e) => {
+            *DISC_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            disc_msg(e);
+            0
+        }
+    }
+}
+
+/// Inserts the probed image (closing the tray if a BIOS is running). `name` is shown in
+/// messages. Returns the disc type register value; the description is in `ps2_disc_msg_*`.
+/// # Safety
+/// `ptr` must point to `len` readable bytes (UTF-8).
+#[no_mangle]
+pub unsafe extern "C" fn ps2_disc_insert(ptr: *const u8, len: usize) -> u32 {
+    let name = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+    let probe = *DISC_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((layout, sectors)) = probe else {
+        disc_msg("Kein geprüftes Abbild".into());
+        return 0;
+    };
+    #[cfg(target_arch = "wasm32")]
+    let src: Box<dyn crate::disc::SectorSource> = Box::new(crate::disc::HostSource::new(sectors, layout));
+    #[cfg(not(target_arch = "wasm32"))]
+    let src: Box<dyn crate::disc::SectorSource> = {
+        let _ = sectors;
+        Box::new(crate::disc::MemSource(Vec::new()))
+    };
+    let disc = crate::disc::Disc::new(src, layout, &name);
+    let t = disc.info.type_code as u32;
+    disc_msg(disc.describe());
+    with(|s| s.insert_disc(disc));
+    t
+}
+
+/// Opens the tray and removes the disc. Returns 1 if there was one.
+#[no_mangle]
+pub extern "C" fn ps2_disc_eject() -> u32 {
+    with(|s| s.eject_disc().is_some() as u32)
+}
+
+/// Description of the inserted disc (or empty) into `ps2_disc_msg_*`; returns its type code
+/// (0 = none).
+#[no_mangle]
+pub extern "C" fn ps2_disc_info() -> u32 {
+    with(|s| match s.disc() {
+        Some(d) => {
+            disc_msg(d.describe());
+            d.info.type_code as u32
+        }
+        None => {
+            disc_msg(String::new());
+            0
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_disc_msg_ptr() -> *const u8 {
+    DISC_MSG.lock().unwrap_or_else(|e| e.into_inner()).as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_disc_msg_len() -> usize {
+    DISC_MSG.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Fast boot (skip the BIOS menu and logo, start the disc's boot file directly). Takes
+/// effect at the next BIOS start.
+#[no_mangle]
+pub extern "C" fn ps2_fast_boot(on: u32) {
+    with(|s| s.fast_boot.enabled = on != 0)
+}
+
+/// Drive timing: 0 = fast (default), 1 = closer to the real drive (seek and spin-up times).
+#[no_mangle]
+pub extern "C" fn ps2_cdvd_timing(accurate: u32) {
+    with(|s| {
+        s.bus.iop.cdvd.timing = if accurate != 0 { crate::iop::cdvd::Timing::Accurate } else { crate::iop::cdvd::Timing::Fast }
+    })
+}

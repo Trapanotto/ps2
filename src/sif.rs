@@ -412,3 +412,46 @@ mod diag {
         println!("fb {}x{} non-black pixels: {nz}", sys.fb_width, sys.fb_height);
     }
 }
+
+/// Diagnostics: log SIF command packets (`examples/bios.rs --rpc-trace`).
+pub static RPC_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs a SIF command packet that has just landed at IOP address `p` (SIF1) or EE address
+/// `p` (SIF0): header {psize|dsize<<8, dest, cid, opt} and the RPC fields.
+pub fn trace_packet(bus: &Bus, p: u32, dir: &str) {
+    let w: Vec<u32> = (0..14)
+        .map(|i| {
+            let a = p + 4 * i;
+            if dir == "EE->IOP" {
+                bus.iop_peek32(a)
+            } else {
+                bus.peek32(a)
+            }
+        })
+        .collect();
+    let cid = w[2];
+    if cid & 0x7FFF_FFF0 != 0 || cid & 0x8000_0000 == 0 {
+        return;
+    }
+    let name = match cid {
+        0x8000_0000 => "CHANGE_SADDR",
+        0x8000_0001 => "SET_SREG",
+        0x8000_0002 => "INIT_CMD",
+        0x8000_0003 => "RESET_CMD",
+        0x8000_0008 => "RPC_END",
+        0x8000_0009 => "RPC_BIND",
+        0x8000_000A => "RPC_CALL",
+        0x8000_000C => "RPC_RDATA",
+        _ => "?",
+    };
+    let detail = match cid {
+        0x8000_0009 => format!("sid {:08x} client {:08x}", w[8], w[7]),
+        0x8000_000A => {
+            let data: Vec<u32> = if dir == "EE->IOP" { (0..(w[9].min(32) + 3) / 4).map(|i| bus.iop_peek32(w[1] + 4 * i)).collect() } else { vec![] };
+            format!("fno {} send {} recv {:08x}/{} server {:08x} data@{:08x} {:08x?}", w[8] as i32, w[9], w[10], w[11], w[13], w[1], data)
+        }
+        0x8000_0008 => format!("for cid {:08x} client {:08x} server {:08x}", w[8], w[7], w[9]),
+        _ => format!("{:08x?}", &w[3..8]),
+    };
+    eprintln!("[sifcmd] t={} {dir} {name} {detail}", bus.sched.now());
+}

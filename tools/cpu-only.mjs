@@ -13,7 +13,7 @@ const best = { 0: [], 1: [] }, worst = { 0: 1e9, 1: 1e9 };
 for (let r = 0; r < reps; r++) {
   for (const on of [0, 1]) {
     const jit = createJitHost();
-    const x = new WebAssembly.Instance(module, { env: { ...jit.env } }).exports;
+    const x = new WebAssembly.Instance(module, { env: { ...jit.env, disc_read: () => -1 } }).exports;
     jit.attach(x);
     x.ps2_init();
     x.ps2_jit_enable(on);

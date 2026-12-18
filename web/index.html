@@ -44,6 +44,10 @@
     cursor: pointer;
   }
   button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; border-color: var(--border); }
+  .discbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 18px; color: var(--muted); }
+  .discbar b { color: var(--text); font-weight: 600; }
+  .discbar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .screen-wrap { display: flex; justify-content: center; }
   canvas#screen, canvas#screenGpu {
@@ -131,6 +135,8 @@
     <div class="buttons">
       <button id="loadBtn" type="button">ELF laden</button>
       <button id="biosBtn" type="button">BIOS laden</button>
+      <button id="discBtn" type="button">Disc laden</button>
+      <button id="ejectBtn" type="button" disabled>Auswerfen</button>
       <button id="demo" type="button">Demo starten</button>
       <button id="pause" type="button">Pause/Weiter</button>
       <button id="reset" type="button">Reset</button>
@@ -143,9 +149,16 @@
       </label>
       <input id="file" type="file" accept=".elf,application/octet-stream" hidden>
       <input id="biosFile" type="file" accept=".bin,.rom,application/octet-stream" hidden>
+      <input id="discFile" type="file" accept=".iso,.bin,application/x-iso9660-image,application/octet-stream" hidden>
     </div>
   </header>
-  <p class="note">BIOS-Dateien werden nur lokal im Browser verarbeitet. Verwende ausschließlich den Dump deiner eigenen Konsole.</p>
+  <p class="note">BIOS-Dateien und Disc-Abbilder werden nur lokal im Browser verarbeitet und nirgendwohin hochgeladen; ein Abbild wird dabei nicht komplett in den Speicher kopiert, sondern bei Bedarf stückweise von deiner Festplatte gelesen. Verwende ausschließlich Dumps deiner eigenen Konsole und deiner eigenen Discs.</p>
+  <div class="discbar">
+    <span>Disc: <b id="discName">keine</b> <span id="discInfo"></span></span>
+    <label title="Startet das Programm der Disc direkt, ohne BIOS-Menü und PS2-Logo. Wirkt beim nächsten BIOS-Start (Reset).">
+      <input id="fastBoot" type="checkbox"> Schnellstart (BIOS-Intro überspringen)
+    </label>
+  </div>
 
   <div class="screen-wrap">
     <canvas id="screen" width="640" height="448"></canvas>
@@ -184,7 +197,7 @@
   </section>
 </main>
 
-<div id="dropOverlay">ELF (.elf) oder BIOS (.bin/.rom) hier ablegen</div>
+<div id="dropOverlay">ELF (.elf), BIOS (.bin/.rom, 4 MiB) oder Disc-Abbild (.iso/.bin) hier ablegen</div>
 
 <script type="module" src="./main.js"></script>
 </body>

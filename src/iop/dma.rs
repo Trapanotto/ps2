@@ -43,6 +43,8 @@ pub struct Chan {
     pub tadr: u32,
     /// Data moved, completion event pending.
     pub busy: bool,
+    /// SIF1: start address of the current packet (diagnostics).
+    pub pkt: u32,
     /// SIF1: words left in the current packet / packet had END or IRQ.
     pub words_left: u32,
     pub tag_end: bool,
@@ -225,12 +227,44 @@ fn try_start(bus: &mut Bus, c: usize) {
         crate::sif::service(bus);
         return;
     }
+    // Drive mode: channel 3 moves data as the drive delivers sectors (`cdvd::dma_service`).
+    if c == CH_CDVD && crate::iop::cdvd::dma_service(bus) {
+        return;
+    }
     let words = if c == CH_SIF0 { run_sif0(bus) } else { run_block(bus, c) };
     bus.iop.dma.ch[c].busy = true;
     bus.sched.schedule(Event::IopDma(c as u8), (words * CYCLES_PER_WORD).max(MIN_DELAY));
     if c == CH_SIF0 {
         crate::sif::service(bus);
     }
+}
+
+impl Dma {
+    /// Channel 3 is started, enabled and its completion is not pending.
+    pub fn dma3_ready(&self) -> bool {
+        let ch = &self.ch[CH_CDVD];
+        ch.chcr & CHCR_START != 0 && !ch.busy && self.enabled(CH_CDVD)
+    }
+}
+
+/// CDVD drive mode: one block of `data` (at most `bsize` bytes) into IOP RAM at MADR.
+pub fn cdvd_block(bus: &mut Bus, data: &[u8], bsize: usize) {
+    let madr = bus.iop.dma.ch[CH_CDVD].madr;
+    ram_write(bus, madr, data);
+    let ch = &mut bus.iop.dma.ch[CH_CDVD];
+    ch.madr = ch.madr.wrapping_add(bsize as u32) & 0x00FF_FFFF;
+    let blocks = (ch.bcr >> 16).saturating_sub(1);
+    ch.bcr = (ch.bcr & 0xFFFF) | blocks << 16;
+}
+
+/// CDVD drive mode: all blocks moved (or the command's data ended): completion event.
+pub fn cdvd_done(bus: &mut Bus) {
+    let ch = &mut bus.iop.dma.ch[CH_CDVD];
+    if ch.busy {
+        return;
+    }
+    ch.busy = true;
+    bus.sched.schedule(Event::IopDma(CH_CDVD as u8), MIN_DELAY);
 }
 
 /// Block transfer for device channels. Returns words moved.
@@ -331,6 +365,7 @@ pub fn sif1_progress(bus: &mut Bus) -> bool {
             f.pop_front();
             f.pop_front();
             ch.madr = a & 0x00FF_FFFF;
+            ch.pkt = ch.madr;
             ch.words_left = (n.wrapping_add(3) & !3) & 0x000F_FFFF;
             ch.tag_end = a & 0xC000_0000 != 0;
             moved = true;
@@ -350,6 +385,10 @@ pub fn sif1_progress(bus: &mut Bus) -> bool {
         let ch = &mut bus.iop.dma.ch[c];
         ch.madr = madr;
         ch.words_left -= n;
+        if ch.words_left == 0 && crate::sif::RPC_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+            let p = ch.pkt;
+            crate::sif::trace_packet(bus, p, "EE->IOP");
+        }
         moved = true;
     }
 }

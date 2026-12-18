@@ -1403,6 +1403,9 @@ impl Ee {
         // loop head candidate).
         let mut prev_end = 0u32;
         loop {
+            if self.pc.wrapping_sub(self.trap_lo) < self.trap_len {
+                break; // fast-boot trap (see `trap_lo`); `System` takes over
+            }
             let Some(e) = self.lookup(bus, self.pc, &mut arena) else {
                 if first {
                     self.blocks.arena = arena;

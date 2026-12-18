@@ -19,6 +19,9 @@ pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const SCRATCHPAD_SIZE: usize = 0x4000;
 pub const BIOS_SIZE: usize = 4 * 1024 * 1024;
 pub const BIOS_BASE: u32 = 0x1FC0_0000;
+/// CDVD drive registers (shared with the IOP, which sees them at the same address).
+const CDVD_LO: u32 = 0x1F40_2000;
+const CDVD_HI: u32 = 0x1F40_2040;
 
 pub struct Bus {
     pub ram: Vec<u8>,
@@ -211,6 +214,14 @@ impl Bus {
         if let Some(m) = self.mem(p, 1) {
             return m[0];
         }
+        if (CDVD_LO..CDVD_HI).contains(&p) {
+            // The CDVD registers are visible to the EE as well; OSDSYS reads the disc type
+            // (0x1F40200F) and the drive status directly.
+            if self.code.probe {
+                self.code.probe_dirty = true;
+            }
+            return crate::iop::cdvd::read8(self, p);
+        }
         (self.io_read32(p & !3) >> ((p & 3) * 8)) as u8
     }
 
@@ -282,6 +293,11 @@ impl Bus {
         self.note_ram_write(p, 1);
         if let Some(m) = self.mem_mut(p, 1) {
             m[0] = val;
+            return;
+        }
+        if (CDVD_LO..CDVD_HI).contains(&p) {
+            self.iop_epoch = self.iop_epoch.wrapping_add(1);
+            crate::iop::cdvd::write8(self, p, val);
             return;
         }
         // Byte-wide I/O writes are treated as zero-extended register writes.

@@ -55,6 +55,8 @@ struct Chan {
     tag_end: bool,
     /// SIF0: quadwords received since the start (for completion timing).
     moved: u64,
+    /// SIF0: EE address of the current packet (diagnostics).
+    pkt: u32,
 }
 
 #[derive(Default)]
@@ -285,6 +287,7 @@ pub fn sif0_progress(bus: &mut Bus) -> bool {
             ch.chcr = (ch.chcr & 0xFFFF) | (lo & 0xFFFF_0000);
             ch.qwc = lo & 0xFFFF;
             ch.madr = hi & 0xFFFF_FFF0;
+            ch.pkt = ch.madr;
             ch.moved += 1;
             if id == 7 || (irq && ch.chcr & CHCR_TIE != 0) {
                 ch.tag_end = true;
@@ -309,6 +312,10 @@ pub fn sif0_progress(bus: &mut Bus) -> bool {
         write_mem(&mut bus.ram, &mut bus.scratchpad, madr, &data);
         bus.code.note_write_range(madr, data.len());
         bus.dmac.scratch = data;
+        if bus.dmac.chans[c].qwc == 0 && crate::sif::RPC_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+            let p = bus.dmac.chans[c].pkt;
+            crate::sif::trace_packet(bus, p, "IOP->EE");
+        }
         moved = true;
     }
 }
