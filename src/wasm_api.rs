@@ -220,7 +220,10 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
 }
 
 /// JIT tuning (benchmarks): `key` 0 = hit threshold before a block seeds a region,
-/// 1 = regions per compiled module, 2 = plans stop at blocks other regions cover (0/1).
+/// 1 = regions per compiled module, 2 = plans stop at blocks other regions cover (0/1),
+/// 3 = name region functions after their seed pc (profiling), 4 = count transitions in
+/// generated code (`emit::COUNTERS`, profiling), 5 = record chain-end reasons (stats 32..63),
+/// 6 = KiB of generated code compiled per frame at most (0: unlimited).
 #[no_mangle]
 pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
     with(|s| {
@@ -229,6 +232,10 @@ pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
             0 => j.threshold = value.clamp(1, 60000) as u16,
             1 => j.batch = value.max(1) as usize,
             2 => j.share = value != 0,
+            3 => j.names = value != 0,
+            4 => crate::ee::jit::emit::COUNT.store(value != 0, core::sync::atomic::Ordering::Relaxed),
+            5 => crate::ee::jit::emit::REASONS.store(value != 0, core::sync::atomic::Ordering::Relaxed),
+            6 => j.frame_budget = value as usize * 1024,
             _ => {}
         }
     });
@@ -238,7 +245,8 @@ pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
 /// 5 compile failures, 6 region calls, 7 resumes, 8 invalidated blocks, 9 freed regions,
 /// 10 flushes, 11 live regions, 12..17 exits by kind, 18 guest cycles in compiled code,
 /// 19..23 interpreted chain cycles by reason (see `JitStats::interp`), 24..26 block-boundary
-/// exits by next pc (`JitStats::next`), 27 region-to-region chaining calls, 32..63 exits by
+/// exits by next pc (`JitStats::next`), 27 region-to-region chaining calls, 28 `Ee::run` calls,
+/// 29 idle skips, 30 polling-loop skips, 31 single steps, 32..63 exits by
 /// reason (`JitStats::reasons`).
 #[no_mangle]
 pub extern "C" fn ps2_jit_stat(i: u32) -> f64 {
@@ -263,6 +271,12 @@ pub extern "C" fn ps2_jit_stat(i: u32) -> f64 {
             24..=26 => t.next[i as usize - 24],
             32..=63 => t.reasons[i as usize - 32],
             27 => t.hops,
+            28 => s.ee.stats.runs,
+            29 => s.ee.stats.idle_skips,
+            30 => s.ee.stats.loop_skips,
+            31 => s.ee.stats.stepped,
+            64 => t.rechecks,
+            65..=72 => crate::ee::jit::emit::COUNTERS[i as usize - 65].load(core::sync::atomic::Ordering::Relaxed),
             _ => 0,
         };
         v as f64
@@ -272,15 +286,17 @@ pub extern "C" fn ps2_jit_stat(i: u32) -> f64 {
 static JIT_MSG: Mutex<String> = Mutex::new(String::new());
 
 /// Differential JIT fuzz (`ee::jit::fuzz`): `rounds` random programs of `cycles` EE cycles
-/// each, interpreter vs JIT. `broken` != 0 mistranslates XOR on purpose (the fuzzer must
+/// each, interpreter vs JIT. `broken` bit 0 mistranslates XOR, bit 2 VMADD on purpose (the fuzzer must
 /// notice). Returns the number of failing programs; `ps2_jit_msg_*` describes the first
 /// one and the JIT activity.
 #[no_mangle]
 pub extern "C" fn ps2_jit_fuzz(seed: u32, rounds: u32, cycles: u32, broken: i32) -> u32 {
     use core::sync::atomic::Ordering;
     crate::ee::jit::emit::BREAK_XOR.store(broken & 1 != 0, Ordering::Relaxed);
+    crate::ee::jit::emit::BREAK_COP2.store(broken & 4 != 0, Ordering::Relaxed);
     let r = crate::ee::jit::fuzz::run_opts(seed as u64 | (seed as u64) << 32, rounds, cycles as u64, broken & 2 != 0);
     crate::ee::jit::emit::BREAK_XOR.store(false, Ordering::Relaxed);
+    crate::ee::jit::emit::BREAK_COP2.store(false, Ordering::Relaxed);
     *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
         "{} rounds, {} failing | region calls {} resumes {} regions {} exits {:?} | runs while probing {} probe skips {} | {}",
         r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.first

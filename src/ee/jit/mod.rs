@@ -99,6 +99,7 @@ pub(crate) mod off {
     use super::super::block::{CodePages, Entry};
     use super::super::Ee;
     use crate::bus::Bus;
+    use crate::vu::Vu;
     use super::JitIo;
     use core::mem::offset_of;
     pub const GPR: usize = offset_of!(Ee, gpr);
@@ -134,6 +135,21 @@ pub(crate) mod off {
     pub const BUS_PROBE_EXT: usize = CODE + offset_of!(CodePages, probe_ext);
     pub const BUS_PROBE_DIRTY: usize = CODE + offset_of!(CodePages, probe_dirty);
     pub const BUS_IOP_EPOCH: usize = offset_of!(Bus, iop_epoch);
+    /// VU0 registers (relative to the bus pointer).
+    const VU0: usize = offset_of!(Bus, vu0);
+    pub const VU_VF: usize = VU0 + offset_of!(Vu, vf);
+    pub const VU_VI: usize = VU0 + offset_of!(Vu, vi);
+    pub const VU_ACC: usize = VU0 + offset_of!(Vu, acc);
+    pub const VU_Q: usize = VU0 + offset_of!(Vu, q);
+    pub const VU_P: usize = VU0 + offset_of!(Vu, p);
+    pub const VU_I: usize = VU0 + offset_of!(Vu, i);
+    pub const VU_R: usize = VU0 + offset_of!(Vu, r);
+    pub const VU_MAC: usize = VU0 + offset_of!(Vu, mac);
+    pub const VU_STATUS: usize = VU0 + offset_of!(Vu, status);
+    pub const VU_CLIP: usize = VU0 + offset_of!(Vu, clip);
+    pub const VU_TPC: usize = VU0 + offset_of!(Vu, tpc);
+    pub const VU_CMSAR: usize = VU0 + offset_of!(Vu, cmsar);
+    pub const VU_FBRST: usize = VU0 + offset_of!(Vu, fbrst);
     pub const ENTRY_SIZE: usize = core::mem::size_of::<Entry>();
     pub const ENTRY_PC: usize = offset_of!(Entry, pc);
     pub const ENTRY_START: usize = offset_of!(Entry, start);
@@ -216,6 +232,8 @@ pub struct JitStats {
     pub reasons: [u64; 32],
     /// Region-to-region chaining calls made by generated code.
     pub hops: u64,
+    /// Entries that re-checked their block against the interpreter's copy (`same_block`).
+    pub rechecks: u64,
 }
 
 /// Entry table slot (read by generated code for chaining between regions): block pc,
@@ -237,6 +255,10 @@ pub struct JitState {
     pub threshold: u16,
     /// Regions per compiled module (a smaller queue is compiled when `run_frame` ends).
     pub batch: usize,
+    /// Generated code bytes compiled per frame at most (0: unlimited); the queue waits for
+    /// the next frame beyond it (bounds the compile hitch of a frame).
+    pub frame_budget: usize,
+    frame_bytes: usize,
     regions: Vec<Option<Region>>,
     free: Vec<u32>,
     /// Direct-mapped entry table: (pc, region + 1, block).
@@ -247,6 +269,8 @@ pub struct JitState {
     pub diag: bool,
     /// Plans stop at blocks other regions already cover (less duplicated code).
     pub share: bool,
+    /// Name region functions after their seed pc ("name" section, for profilers).
+    pub names: bool,
     pub none_hist: std::collections::HashMap<u32, u64>,
     pub log: String,
     pub call_hist: HashMap<String, u64>,
@@ -265,6 +289,8 @@ impl Default for JitState {
             enabled: cfg!(target_arch = "wasm32"),
             threshold: 32,
             batch: 16,
+            frame_budget: 256 << 10,
+            frame_bytes: 0,
             regions: Vec::new(),
             free: Vec::new(),
             emap: vec![EEnt::NONE; MAP_MASK + 1],
@@ -272,6 +298,7 @@ impl Default for JitState {
             seen_flushes: 0,
             diag: false,
             share: true,
+            names: false,
             none_hist: Default::default(),
             log: String::new(),
             call_hist: HashMap::new(),
@@ -409,6 +436,10 @@ impl JitState {
         }
     }
 
+    fn budget_left(&self) -> bool {
+        self.frame_budget == 0 || self.frame_bytes < self.frame_budget
+    }
+
     fn hit_count(&self, pc: u32) -> u16 {
         match self.hits.get(map_index(pc)) {
             Some(&(p, n)) if p == pc => n,
@@ -464,7 +495,7 @@ impl Ee {
             }
             self.jit.addrs = a;
         }
-        if self.jit.queue.len() >= self.jit.batch {
+        if self.jit.queue.len() >= self.jit.batch && self.jit.budget_left() {
             self.jit_compile_queue(bus);
         }
     }
@@ -492,8 +523,11 @@ impl Ee {
                 }
                 self.jit.addrs = a;
             }
-            self.jit_compile_queue(bus);
+            if self.jit.budget_left() {
+                self.jit_compile_queue(bus);
+            }
         }
+        self.jit.frame_bytes = 0;
     }
 
     /// Try to run block `e` (just looked up by `run`) as compiled code. Returns the cycle
@@ -521,6 +555,7 @@ impl Ee {
             // (Compared with its copy, not memory: a revalidated block can be shorter than a
             // fresh decode, and the interpreter runs its copy.)
             let pb = &r.blocks[bi];
+            self.jit.stats.rechecks += 1;
             if same_block(&r.ins[pb.start..pb.start + pb.len], arena, &e) {
                 r.jgen[4 * bi] = e.gen;
                 r.jgen[4 * bi + 1] = e.start;
@@ -569,7 +604,15 @@ impl Ee {
         let im = Imports::declare(&mut m);
         let t_region = m.sig(&[wasm::I32, wasm::I32, wasm::I64, wasm::I64, wasm::I64, wasm::I32, wasm::I32], &[wasm::I64]);
         let mut pending: Vec<Region> = Vec::new();
-        for seed in seeds {
+        let mut size = 0usize;
+        let mut seeds = seeds.into_iter();
+        while let Some(seed) = seeds.next() {
+            if self.jit.frame_budget != 0 && self.jit.frame_bytes + size >= self.jit.frame_budget {
+                // Over this frame's budget: the rest waits for the next frame.
+                self.jit.queue.push(seed);
+                self.jit.queue.extend(seeds);
+                break;
+            }
             // Already an entry of a live region?
             if let Some(&EEnt(pc, rid, ..)) = self.jit.emap.get(map_index(seed)) {
                 if pc == seed && rid != 0 {
@@ -601,13 +644,18 @@ impl Ee {
             a.jgen = jgen.as_ptr() as usize as u32;
             let body = emit::emit(&plan, a, im);
             let bytes = body.len();
+            size += bytes;
             m.func(t_region, body);
+            if self.jit.names {
+                m.names.push(format!("r{:08x}", plan.blocks[0].pc));
+            }
             pending.push(Region { fidx: 0, ins, jgen, blocks: plan.blocks, refs: 0, bytes });
         }
         if pending.is_empty() {
             return;
         }
         let bin = m.encode();
+        self.jit.frame_bytes += bin.len();
         let mut idx = vec![0u32; pending.len()];
         if !host_compile(&bin, &mut idx) {
             self.jit.stats.compile_fail += 1;
@@ -748,7 +796,14 @@ fn status(ee: &Ee) -> u32 {
 pub unsafe extern "C" fn ps2jit_call(ee: *mut Ee, bus: *mut Bus, ins: *const Ins, now: u64) -> u64 {
     let (ee, bus, i) = (&mut *ee, &mut *bus, &*ins);
     if ee.jit.diag {
-        *ee.jit.call_hist.entry(crate::ee::disasm::disassemble(i.op, i.pc).split(' ').next().unwrap_or("").to_string()).or_insert(0) += 1;
+        let k = if i.op >> 26 == 0x12 {
+            let f = i.op & 0x3F;
+            let sub = if f >= 0x3C { ((i.op >> 4) & 0x7C) | (i.op & 3) | 0x100 } else { f };
+            format!("cop2:{:x}:{:x}:{:x}", (i.op >> 21) & 31, sub, (i.op >> 21) & 15)
+        } else {
+            crate::ee::disasm::disassemble(i.op, i.pc).split(' ').next().unwrap_or("").to_string()
+        };
+        *ee.jit.call_hist.entry(k).or_insert(0) += 1;
     }
     let n = block::dispatch(i.h, ee, bus, i, now);
     ee.jio.st = status(ee);

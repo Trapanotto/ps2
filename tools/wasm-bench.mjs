@@ -1,6 +1,7 @@
 // WASM timing and JIT verification under Node.
 //
-//   node tools/wasm-bench.mjs <ps2_core.wasm> loops            CPU-bound guest loops + demo, JIT off/on
+//   node tools/wasm-bench.mjs <ps2_core.wasm> loops [reps]     throughput workloads (integer, load/store,
+//        FPU, COP2; fixed work with a checksum) + demo, JIT off/on
 //   node tools/wasm-bench.mjs <ps2_core.wasm> bios <bios.bin> [frames] [reps]
 //        BIOS boot, ms per 50-frame segment, JIT off/on interleaved (`reps` runs each)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> verify <bios.bin|demo> [frames] [press frames, comma-separated]
@@ -64,24 +65,72 @@ function elf(words) {
   return b;
 }
 
-const LOOPS = [
-  ['j/nop', [0x08080000, 0], 1],
-  ['alu', [0x25080001, 0x01085021, 0x08080000, 0], 1],
-  ['ram ld/sd', [0x3c090030, 0xdd280000, 0xfd280008, 0x08080001, 0], 6 / 4],
-  ['alu16', [0x25080001, 0x01284826, 0x000850c0, 0x016a5821, 0x01896025, 0x016c6823, 0x01a8702a,
-    0x310f00ff, 0x020b802d, 0x00098882, 0x2652ffff, 0x0248982b, 0x0128a027, 0x000ba938, 0x1500fff1, 0], 1],
+// Throughput workloads: a fixed number of iterations of a loop body whose results feed the
+// next iteration and memory (nothing an idle / loop skip can shortcut), then `done: j done`.
+// Time to reach `done` over instructions executed = ns per guest instruction; the final
+// registers and the 4 KiB buffer at 0x300000 form a checksum that must match with the JIT
+// off and on.
+const R = (f, rs, rt, rd, sa = 0) => (rs << 21 | rt << 16 | rd << 11 | sa << 6 | f) >>> 0;
+const I = (op, rs, rt, imm) => (op << 26 | rs << 21 | rt << 16 | (imm & 0xffff)) >>> 0;
+const F = (f, ft, fs, fd) => (0x11 << 26 | 0x10 << 21 | ft << 16 | fs << 11 | fd << 6 | f) >>> 0;
+const V = (f, ft, fs, fd, dest = 0xf) => (0x12 << 26 | 1 << 25 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f) >>> 0;
+const [T0, T1, T2, T3, T4, T5, S0, S1, S2, S4, T9] = [8, 9, 10, 11, 12, 13, 16, 17, 18, 20, 25];
+const BUF = 0x300000;
+// Common prologue: t9 = iterations, s4 = buffer, s1 = s4, seeds in t0..t3.
+const prologue = (n) => [I(0x0f, 0, T9, n >>> 16), I(0x0d, T9, T9, n & 0xffff), I(0x0f, 0, S4, BUF >>> 16), R(0x21, S4, 0, S1),
+  I(0x09, 0, T0, 0x1234), I(0x09, 0, T1, 0x5678), I(0x09, 0, T2, 0x0f0f), I(0x09, 0, T3, 7)];
+// Closes the loop body `b` (started at word `top`): t9--, bne back, then done: j done.
+function loop(pre, body) {
+  const top = pre.length;
+  const w = [...pre, ...body, I(0x09, T9, T9, -1)];
+  w.push(I(0x05, T9, 0, top - (w.length + 1)), 0);
+  const done = w.length;
+  w.push((0x08000000 | ((0x200000 >>> 2) + done)) >>> 0, 0);
+  return { words: w, done: 0x200000 + 4 * done, body: body.length + 3 };
+}
+const fbits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+const li = (r, v) => [I(0x0f, 0, r, v >>> 16), I(0x0d, r, r, v & 0xffff)];
+const WORKLOADS = [
+  // dependent integer chain
+  ['int', 4_000_000, (n) => loop(prologue(n), [R(0x21, T1, T0, T1), R(0x26, T0, T1, T0), R(0x00, 0, T1, T2, 3), R(0x23, T0, T2, T0),
+    R(0x02, 0, T0, T3, 5), R(0x21, T1, T3, T1), R(0x2d, S0, T1, S0), R(0x2a, T0, T1, T4), R(0x21, S0, T4, S0)])],
+  // loads and stores walking a 4 KiB buffer
+  ['load/store', 3_000_000, (n) => loop(prologue(n), [I(0x23, S1, T0, 0), R(0x21, T1, T0, T1), I(0x2b, S1, T1, 4), I(0x37, S1, T2, 8),
+    R(0x2d, T3, T2, T3), I(0x3f, S1, T3, 16), I(0x20, S1, T4, 5), R(0x21, T1, T4, T1), I(0x28, S1, T1, 24),
+    I(0x09, S2, S2, 32), I(0x0c, S2, S2, 0xfe0), R(0x21, S4, S2, S1)])],
+  // FPU: add / mul / sub / div / compare + branch
+  ['fpu', 2_000_000, (n) => loop([...prologue(n), ...li(T0, fbits(1.5)), ...li(T1, fbits(0.999)), ...li(T2, fbits(1000)), ...li(T3, fbits(3))].concat(
+    [[T0, 1], [T1, 5], [T2, 9], [T3, 7], [T0, 2]].map(([r, f]) => (0x11 << 26 | 4 << 21 | r << 16 | f << 11) >>> 0)), [
+    F(0, 2, 1, 1), F(2, 5, 1, 3), F(1, 1, 3, 4), F(3, 7, 4, 6), F(0, 6, 8, 8), F(0x34, 9, 8, 0),
+    (0x11 << 26 | 8 << 21 | 0 << 16 | 2) >>> 0, 0, F(1, 9, 8, 8), I(0x39, S4, 8, 0x40)])],
+  // COP2 macro: matrix x vector (MULAx / MADDAy / MADDAz / MADDw), add, lqc2 / sqc2
+  ['cop2', 2_000_000, (n) => loop([...prologue(n), ...li(T0, fbits(0.5)), (0x12 << 26 | 5 << 21 | T0 << 16 | 4 << 11) >>> 0,
+    (0x12 << 26 | 5 << 21 | T0 << 16 | 5 << 11) >>> 0, (0x12 << 26 | 5 << 21 | T0 << 16 | 6 << 11) >>> 0,
+    (0x12 << 26 | 5 << 21 | T0 << 16 | 7 << 11) >>> 0], [
+    I(0x36, S1, 1, 0), V(0x3c, 1, 4, 0x06), V(0x3d, 1, 5, 0x02), V(0x3e, 1, 6, 0x02), V(0x0b, 1, 7, 2),
+    V(0x28, 3, 2, 3), I(0x3e, S1, 3, 16), V(0x2c, 2, 1, 8, 0x8), I(0x09, S2, S2, 32), I(0x0c, S2, S2, 0xfe0), R(0x21, S4, S2, S1)])],
 ];
 
-async function loopRun(words, cpi, jitOn, frames = 100) {
+async function workRun(build, n, jitOn) {
   const x = await fresh(jitOn);
+  const { words, done, body } = build(n);
   const e = elf(words);
   if (x.ps2_load_elf(put(x, e), e.length) !== 0) throw new Error('load');
-  for (let f = 0; f < 20; f++) x.ps2_run_frame(); // warm-up (JIT tiering, V8 tier-up)
-  const c0 = x.ps2_cycles();
+  // GPU mode: no software display composition per frame (the workloads draw nothing).
+  x.ps2_gpu_enable(1);
   const t = clk();
-  for (let f = 0; f < frames; f++) x.ps2_run_frame();
+  let f = 0;
+  for (; f < 5000 && (x.ps2_pc() >>> 0) !== done && (x.ps2_pc() >>> 0) !== done + 4; f++) {
+    x.ps2_run_frame();
+    x.ps2_gpu_pkg();
+    x.ps2_gpu_consumed();
+  }
   const el = clk() - t;
-  return { ms: el / frames, ns: el * 1e6 / ((x.ps2_cycles() - c0) / cpi), x };
+  let h = 0x811c9dc5;
+  const mix = (v) => { h = Math.imul(h ^ (v >>> 0), 0x01000193) >>> 0; };
+  for (let r = 1; r < 32; r++) mix(x.ps2_gpr(r));
+  new Uint32Array(x.memory.buffer, x.ps2_ram_ptr() + BUF, 1024).forEach(mix);
+  return { ns: el * 1e6 / (n * body), frames: f, sum: h.toString(16), x };
 }
 
 async function demoRun(jitOn, frames = 120) {
@@ -101,15 +150,17 @@ const fmt = (a, d = 2) => { const s = stats(a); return `${s.min.toFixed(d)} (..$
 
 if (cmd === 'loops') {
   const reps = Number(rest[0] || 3);
-  for (const [name, words, cpi] of LOOPS) {
+  for (const [name, n, build] of WORKLOADS) {
     const off = [], on = [];
-    let last;
+    let a, b;
     for (let r = 0; r < reps; r++) {
-      off.push((await loopRun(words, cpi, false)).ns);
-      last = await loopRun(words, cpi, true);
-      on.push(last.ns);
+      a = await workRun(build, n, false);
+      off.push(a.ns);
+      b = await workRun(build, n, true);
+      on.push(b.ns);
     }
-    console.log(`${name.padEnd(10)} ns/instr  off ${fmt(off)}  on ${fmt(on)}  speed-up ${(stats(off).min / stats(on).min).toFixed(2)}x | ${jitSummary(last.x)}`);
+    const ok = a.sum === b.sum ? `checksum ${a.sum}` : `CHECKSUM MISMATCH off ${a.sum} on ${b.sum}`;
+    console.log(`${name.padEnd(10)} ns/instr  off ${fmt(off)}  on ${fmt(on)}  speed-up ${(stats(off).min / stats(on).min).toFixed(2)}x | ${ok}, ${b.frames} frames, loop skips ${b.x.ps2_jit_stat(30)} idle ${b.x.ps2_jit_stat(29)} | ${jitSummary(b.x)}`);
   }
   const off = [], on = [];
   let last;

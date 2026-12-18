@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn gs_download_via_dma_and_fifo() {
         let mut bus = Bus::new();
-        let mut ad = |regs: &[(u64, u64)]| {
+        let ad = |regs: &[(u64, u64)]| {
             let mut p = Vec::new();
             p.extend_from_slice(&(regs.len() as u64 | 1 << 15 | 1 << 60).to_le_bytes());
             p.extend_from_slice(&0xEu64.to_le_bytes());

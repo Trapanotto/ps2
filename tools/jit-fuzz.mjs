@@ -1,6 +1,7 @@
 // Differential JIT fuzz under Node: node tools/jit-fuzz.mjs <ps2_core.wasm> [rounds] [seed] [cycles]
 // Runs random EE programs through the block interpreter and the JIT (`ps2_jit_fuzz`), then
-// repeats a short run with a deliberately mistranslated XOR, which must be detected.
+// repeats short runs with a deliberately mistranslated XOR and VMADD (computed as VMSUB),
+// which must be detected.
 import { readFileSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
@@ -29,5 +30,7 @@ for (let r = 0; r < rounds; r += chunk) {
 console.log(`${rounds} programs: ${fails} failing (${((performance.now() - t) / 1000).toFixed(1)} s) | compiled modules ${jit.stats.modules}, compile ${jit.stats.compileMs.toFixed(0)} ms`);
 
 const broken = x.ps2_jit_fuzz(seed, 200, cycles, 1);
-console.log(`deliberately broken XOR: ${broken} of 200 programs detected | ${msg()}`);
-process.exit(fails === 0 && broken > 0 ? 0 : 1);
+console.log(`deliberately broken XOR: ${broken} of 200 programs detected | ${msg().slice(0, 300)}`);
+const brokenVu = x.ps2_jit_fuzz(seed, 200, cycles, 4);
+console.log(`deliberately broken VMADD: ${brokenVu} of 200 programs detected | ${msg().slice(0, 300)}`);
+process.exit(fails === 0 && broken > 0 && brokenVu > 0 ? 0 : 1);

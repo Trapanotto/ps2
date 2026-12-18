@@ -237,7 +237,12 @@ impl System {
         let entry = elf::load(data, &mut self.bus)?;
         // The loader writes RAM directly: drop any code decoded from it.
         self.bus.code.invalidate_all();
+        // `hle::boot` resets the EE: front-end JIT settings survive (as in `boot_bios`).
+        let j = &self.ee.jit;
+        let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
         hle::boot(&mut self.ee, &mut self.bus, entry);
+        let n = &mut self.ee.jit;
+        (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
         Ok(())
     }
 
@@ -245,9 +250,10 @@ impl System {
     pub fn boot_bios(&mut self, data: &[u8]) {
         // Front-end settings survive the reset (JIT switch and tuning).
         let j = &self.ee.jit;
-        let jit = (j.enabled, j.threshold, j.batch, j.share);
+        let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
         *self = Self::new();
-        (self.ee.jit.enabled, self.ee.jit.threshold, self.ee.jit.batch, self.ee.jit.share) = jit;
+        let n = &mut self.ee.jit;
+        (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
         self.bus.bios = data.to_vec();
         self.bus.bios.resize(crate::bus::BIOS_SIZE, 0);
         self.iop_enabled = true;

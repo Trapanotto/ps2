@@ -1410,6 +1410,10 @@ impl Ee {
                         self.probe_end(bus, false);
                     }
                     self.stats.stepped += 1;
+                    if self.jit.diag {
+                        let w = super::mem::rd32(bus, self.pc);
+                        *self.jit.call_hist.entry(format!("step@{:08x}:{}", self.pc, super::disasm::disassemble(w, self.pc))).or_insert(0) += 1;
+                    }
                     return self.step(bus);
                 }
                 break;
@@ -1711,7 +1715,10 @@ pub(crate) fn scan(bus: &mut Bus, pc: u32, block_max: usize, arena: &mut Vec<Ins
                         break;
                     }
                     let mut slot = decode(mem::rd32(bus, ds), ds);
-                    if slot.kind != Kind::Plain {
+                    // BREAK / SYSCALL in a delay slot (compilers' `beql divisor, zero, 1f;
+                    // break 7` division checks) ends the block after the slot.
+                    let trap_slot = slot.kind == Kind::Term && slot.ins.op >> 26 == 0 && matches!(slot.ins.op & 0x3F, 0x0C | 0x0D);
+                    if slot.kind != Kind::Plain && !trap_slot {
                         break;
                     }
                     let mut br = d.ins;
@@ -1730,7 +1737,7 @@ pub(crate) fn scan(bus: &mut Bus, pc: u32, block_max: usize, arena: &mut Vec<Ins
                         br.h,
                         H::h_beq | H::h_bne | H::h_blez | H::h_bgtz | H::h_bltz | H::h_bgez | H::h_bltzal | H::h_bgezal
                     );
-                    if !cond {
+                    if !cond || trap_slot {
                         break;
                     }
                     a = ds.wrapping_add(4);

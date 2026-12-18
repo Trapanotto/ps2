@@ -23,7 +23,6 @@ const T7: u32 = 15;
 const S0: u32 = 16;
 const S1: u32 = 17;
 const S2: u32 = 18;
-const T8: u32 = 24;
 const T9: u32 = 25;
 const SP: u32 = 29;
 const RA: u32 = 31;
@@ -103,9 +102,6 @@ impl Asm {
     }
     fn sw(&mut self, rt: u32, off: i32, base: u32) {
         self.emit(itype(0x2B, base, rt, off as u32));
-    }
-    fn ld(&mut self, rt: u32, off: i32, base: u32) {
-        self.emit(itype(0x37, base, rt, off as u32));
     }
     fn sd(&mut self, rt: u32, off: i32, base: u32) {
         self.emit(itype(0x3F, base, rt, off as u32));

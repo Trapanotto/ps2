@@ -5,6 +5,7 @@
 //! `--loops`: only the CPU loop timings (repeat with `--reps N`, the minimum is printed;
 //! `--step` runs them through the reference per-instruction loop instead of blocks).
 //! `--raw`: `Ee::step` / `Ee::run` called directly in a tight loop.
+//! `--disasm <ram dump> <hex address> <count>`: disassemble guest code from a RAM image.
 
 use std::time::Instant;
 
@@ -25,6 +26,19 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    if let Some(i) = args.iter().position(|a| a == "--disasm") {
+        // --disasm <ram dump> <hex address> <count>: list guest code from a RAM image.
+        let ram = std::fs::read(&args[i + 1]).expect("ram dump");
+        let a0 = u32::from_str_radix(args[i + 2].trim_start_matches("0x"), 16).expect("address");
+        let n: u32 = args.get(i + 3).and_then(|s| s.parse().ok()).unwrap_or(32);
+        for k in 0..n {
+            let a = a0 + 4 * k;
+            let p = (a & 0x1FF_FFFF) as usize;
+            let w = u32::from_le_bytes(ram[p..p + 4].try_into().unwrap());
+            println!("{a:08x}: {w:08x}  {}", ps2_core::ee::disasm::disassemble(w, a));
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--hash") {
         let elf = std::fs::read("web/demo.elf").expect("run gen_demo first");
         let mut sys = ps2_core::system::System::new();

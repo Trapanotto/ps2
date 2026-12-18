@@ -7,9 +7,12 @@
 
 use super::super::block::{Ins, H, F_BRANCH, F_DELAY, F_EXIT, F_MEM, IDLE_GIVE_UP, MAP_MASK, PARK_MAX, PROBE_GIVE_UP};
 use super::super::cop0::exc;
-use super::wasm::{op::*, Func, Label, I32, I64};
+use super::wasm::{op::*, Func, Label, F64, I32, I64, V128};
 use super::{off, PBlock, Plan};
 use crate::bus::RAM_SIZE;
+
+mod cop2;
+pub use cop2::BREAK_COP2;
 
 /// Exit kinds written to `Ee::jio.kind`.
 pub const K_PLAIN: u32 = 0;
@@ -108,6 +111,13 @@ pub struct Addrs {
 /// Debug knob for the fuzzer: deliberately mistranslate one instruction kind.
 pub static BREAK_XOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Diagnostics knob: generated code records why chains end (`JitIo::reason`).
+pub static REASONS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Profiling knob: generated code counts events in `COUNTERS` (0 static transitions,
+/// 1 spins, 2 dynamic transitions, 3 far transitions, 4 region entries).
+pub static COUNT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static COUNTERS: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
 const HI: usize = 32;
 const LO: usize = 33;
 
@@ -140,7 +150,9 @@ fn kind(i: &Ins) -> Kind {
             _ => Kind::Fpu,
         },
         H::h_mmi => Kind::Mmi,
-        H::h_cop2 | H::h_mfc0 | H::h_lqc2 | H::h_sqc2 => Kind::Call,
+        H::h_cop2 if cop2::decode(i.op).is_some() => Kind::Inline,
+        H::h_lqc2 | H::h_sqc2 => Kind::Inline,
+        H::h_cop2 | H::h_mfc0 => Kind::Call,
         _ => Kind::Inline,
     }
 }
@@ -164,6 +176,11 @@ fn cost(i: &Ins) -> u64 {
     if i.h == H::h_cop1 {
         if let Some(c) = fpu_inline(i.op) {
             return c;
+        }
+    }
+    if i.h == H::h_cop2 {
+        if let Some(v) = cop2::decode(i.op) {
+            return cop2::cost(v);
         }
     }
     match i.h {
@@ -244,6 +261,10 @@ struct Em<'a> {
     l_t0: u32,
     /// Loop label at the start of the block being emitted.
     cur_loop: Option<Label>,
+    /// SIMD / float scratch for inline COP2 code (allocated only when used).
+    lv: [u32; 14],
+    lf: u32,
+    l_q: u32,
 }
 
 const L_EE: u32 = 0;
@@ -311,6 +332,12 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
     }
     let stash: Vec<u32> = (0..nstash).map(|_| f.local(I64)).collect();
     let l_t0 = f.local(I64);
+    let vu = p.ins.iter().any(|i| matches!(i.h, H::h_lqc2 | H::h_sqc2) || (i.h == H::h_cop2 && kind(i) == Kind::Inline));
+    let (lv, lf, l_q) = if vu {
+        (core::array::from_fn(|_| f.local(V128)), f.local(F64), f.local(I32))
+    } else {
+        ([0; 14], 0, 0)
+    };
     let mut e = Em {
         f,
         p,
@@ -339,6 +366,9 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
         stash,
         l_t0,
         cur_loop: None,
+        lv,
+        lf,
+        l_q,
     };
     e.body();
     e.f.finish()
@@ -364,6 +394,8 @@ fn writes(i: &Ins) -> Vec<usize> {
             0x00 | 0x02 => vec![rt],
             _ => vec![],
         },
+        H::h_cop2 => cop2::gpr_write(i.op).into_iter().collect(),
+        H::h_lqc2 | H::h_sqc2 => vec![],
         H::h_generic => match i.op >> 26 {
             0x1A | 0x1B | 0x22 | 0x26 => vec![rt],
             _ => vec![],
@@ -541,6 +573,7 @@ impl Em<'_> {
             }
         }
         self.f.get(L_ENTRY).set(self.l_state);
+        self.count(4);
         // Chain exits already pending (`run` does not require iop_sync / halted clear).
         self.ee();
         self.f.mem(I32_LOAD8_U, off::IOP_SYNC as u32);
@@ -832,9 +865,11 @@ impl Em<'_> {
             self.f.end();
         }
         if spin {
+            self.count(1);
             let l = self.cur_loop.unwrap();
             self.f.br(l);
         } else {
+            self.count(0);
             self.f.u32c(h as u32).set(self.l_state);
             let d = self.disp.unwrap();
             self.f.br(d);
@@ -922,6 +957,7 @@ impl Em<'_> {
             self.f.end();
         }
         self.f.end();
+        self.count(2);
         self.f.get(self.l_c).set(self.l_state);
         let d = self.disp.unwrap();
         self.f.br(d);
@@ -1035,6 +1071,7 @@ impl Em<'_> {
         self.f.get(L_EE).get(L_BUS).get(L_NOW).get(L_LIM).get(L_STOP);
         self.f.get(xp).mem(I32_LOAD, 8).get(L_FLAGS);
         self.f.get(xp).mem(I32_LOAD, 12);
+        self.count(3);
         self.f.call_indirect(self.im.region);
         self.f.op(RETURN);
         self.f.end();
@@ -1117,7 +1154,18 @@ impl Em<'_> {
         self.f.br(bad);
         self.f.end();
     }
+    /// Profiling: `COUNTERS[k] += 1` (only with `COUNT` set at compile time).
+    /// Profiling: increment `COUNTERS[k]` (when `COUNT` is set at compile time).
+    fn count(&mut self, k: usize) {
+        if COUNT.load(core::sync::atomic::Ordering::Relaxed) {
+            let a = COUNTERS[k].as_ptr() as usize as u32;
+            self.f.i32c(0).i32c(0).mem(I64_LOAD, a).i64c(1).op(I64_ADD).mem(I64_STORE, a);
+        }
+    }
     fn note_reason(&mut self, reason: u32) {
+        if !REASONS.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         self.ee();
         self.f.u32c(reason).mem(I32_STORE, off::JIO_REASON as u32);
     }
@@ -1494,6 +1542,8 @@ impl Em<'_> {
             H::h_lb | H::h_lbu | H::h_lh | H::h_lhu | H::h_lw | H::h_lwu | H::h_ld | H::h_lq | H::h_lwc1 => self.load(i, gk),
             H::h_sb | H::h_sh | H::h_sw | H::h_sd | H::h_sq | H::h_swc1 => self.store(i, gk),
             H::h_cop1 if fpu_inline(i.op).is_some() => self.fpu_arith(i),
+            H::h_cop2 => self.cop2(i),
+            H::h_lqc2 | H::h_sqc2 => self.lsqc2(i, gk),
             H::h_cop1 => self.cop1_move(i),
             H::h_generic => {
                 if is_bc1(i.op) {

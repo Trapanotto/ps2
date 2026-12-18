@@ -8,6 +8,8 @@
 /// Value types.
 pub const I32: u8 = 0x7F;
 pub const I64: u8 = 0x7E;
+pub const F64: u8 = 0x7C;
+pub const V128: u8 = 0x7B;
 /// Block type "no result".
 pub const VOID: u8 = 0x40;
 
@@ -56,6 +58,27 @@ pub mod op {
     pub const RETURN: u8 = 0x0F;
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
+    pub const F32_EQ: u8 = 0x5B;
+    pub const F32_NE: u8 = 0x5C;
+    pub const F32_LT: u8 = 0x5D;
+    pub const F32_GT: u8 = 0x5E;
+    pub const F32_LE: u8 = 0x5F;
+    pub const F32_GE: u8 = 0x60;
+    pub const F64_EQ: u8 = 0x61;
+    pub const F64_NE: u8 = 0x62;
+    pub const F64_LT: u8 = 0x63;
+    pub const F32_ABS: u8 = 0x8B;
+    pub const F32_NEG: u8 = 0x8C;
+    pub const F32_SQRT: u8 = 0x91;
+    pub const F32_DIV: u8 = 0x95;
+    pub const F64_ABS: u8 = 0x99;
+    pub const F64_SQRT: u8 = 0x9F;
+    pub const F64_ADD: u8 = 0xA0;
+    pub const F64_SUB: u8 = 0xA1;
+    pub const F64_MUL: u8 = 0xA2;
+    pub const F64_DIV: u8 = 0xA3;
+    pub const F32_DEMOTE_F64: u8 = 0xB6;
+    pub const F64_PROMOTE_F32: u8 = 0xBB;
     pub const F32_ADD: u8 = 0x92;
     pub const F32_SUB: u8 = 0x93;
     pub const F32_MUL: u8 = 0x94;
@@ -135,6 +158,56 @@ pub mod op {
     pub const I64_EXTEND_I32_U: u8 = 0xAD;
     pub const I32_EXTEND8_S: u8 = 0xC0;
     pub const I32_EXTEND16_S: u8 = 0xC1;
+}
+
+/// SIMD opcodes (after the 0xFD prefix).
+#[allow(dead_code)]
+pub mod simd {
+    pub const V128_LOAD: u32 = 0x00;
+    pub const V128_STORE: u32 = 0x0B;
+    pub const I32X4_SPLAT: u32 = 0x11;
+    pub const F32X4_SPLAT: u32 = 0x13;
+    pub const F64X2_SPLAT: u32 = 0x14;
+    pub const I32X4_EXTRACT_LANE: u32 = 0x1B;
+    pub const I32X4_REPLACE_LANE: u32 = 0x1C;
+    pub const I64X2_EXTRACT_LANE: u32 = 0x1D;
+    pub const I32X4_EQ: u32 = 0x37;
+    pub const I32X4_NE: u32 = 0x38;
+    pub const I32X4_LT_S: u32 = 0x39;
+    pub const F32X4_EQ: u32 = 0x41;
+    pub const F32X4_LT: u32 = 0x43;
+    pub const F32X4_GT: u32 = 0x44;
+    pub const F32X4_LE: u32 = 0x45;
+    pub const F32X4_GE: u32 = 0x46;
+    pub const F64X2_NE: u32 = 0x48;
+    pub const F64X2_LT: u32 = 0x49;
+    pub const V128_NOT: u32 = 0x4D;
+    pub const V128_AND: u32 = 0x4E;
+    pub const V128_ANDNOT: u32 = 0x4F;
+    pub const V128_OR: u32 = 0x50;
+    pub const V128_XOR: u32 = 0x51;
+    pub const V128_BITSELECT: u32 = 0x52;
+    pub const V128_ANY_TRUE: u32 = 0x53;
+    pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5E;
+    pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5F;
+    pub const I8X16_BITMASK: u32 = 0x64;
+    pub const I8X16_NARROW_I16X8_S: u32 = 0x65;
+    pub const I16X8_NARROW_I32X4_S: u32 = 0x85;
+    pub const I32X4_BITMASK: u32 = 0xA4;
+    pub const I32X4_SHL: u32 = 0xAB;
+    pub const I32X4_SHR_S: u32 = 0xAC;
+    pub const I32X4_SHR_U: u32 = 0xAD;
+    pub const F32X4_ABS: u32 = 0xE0;
+    pub const F32X4_NEG: u32 = 0xE1;
+    pub const F32X4_ADD: u32 = 0xE4;
+    pub const F32X4_SUB: u32 = 0xE5;
+    pub const F32X4_MUL: u32 = 0xE6;
+    pub const F64X2_ABS: u32 = 0xEC;
+    pub const F64X2_ADD: u32 = 0xF0;
+    pub const F64X2_SUB: u32 = 0xF1;
+    pub const F64X2_MUL: u32 = 0xF2;
+    pub const I32X4_TRUNC_SAT_F32X4_S: u32 = 0xF8;
+    pub const F32X4_CONVERT_I32X4_S: u32 = 0xFA;
 }
 
 /// Natural alignment exponent of a memory op (only a hint).
@@ -218,6 +291,39 @@ impl Func {
         uleb(&mut self.code, f as u64);
         self
     }
+    /// SIMD instruction without immediates.
+    pub fn v(&mut self, o: u32) -> &mut Self {
+        self.code.push(0xFD);
+        uleb(&mut self.code, o as u64);
+        self
+    }
+    /// `v128.load` / `v128.store` with a constant offset.
+    pub fn vmem(&mut self, o: u32, offset: u32) -> &mut Self {
+        self.v(o);
+        uleb(&mut self.code, 4);
+        uleb(&mut self.code, offset as u64);
+        self
+    }
+    /// `v128.const` from four i32 lanes.
+    pub fn vconst(&mut self, l: [u32; 4]) -> &mut Self {
+        self.v(0x0C);
+        for x in l {
+            self.code.extend_from_slice(&x.to_le_bytes());
+        }
+        self
+    }
+    /// `i8x16.shuffle`.
+    pub fn shuffle(&mut self, lanes: [u8; 16]) -> &mut Self {
+        self.v(0x0D);
+        self.code.extend_from_slice(&lanes);
+        self
+    }
+    pub fn f64c(&mut self, v: f64) -> &mut Self {
+        self.code.push(0x44);
+        self.code.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
     /// `call_indirect` through table 0 (the core's function table) with signature `ty`.
     pub fn call_indirect(&mut self, ty: u32) -> &mut Self {
         self.code.push(op::CALL_INDIRECT);
@@ -327,6 +433,8 @@ pub struct Module {
     types: Vec<Sig>,
     imports: Vec<(String, u32)>,
     funcs: Vec<(u32, Vec<u8>)>,
+    /// Function names for the "name" section (profiling; empty = none).
+    pub names: Vec<String>,
 }
 
 impl Default for Module {
@@ -337,7 +445,7 @@ impl Default for Module {
 
 impl Module {
     pub fn new() -> Self {
-        Self { types: Vec::new(), imports: Vec::new(), funcs: Vec::new() }
+        Self { types: Vec::new(), imports: Vec::new(), funcs: Vec::new(), names: Vec::new() }
     }
     pub fn sig(&mut self, params: &[u8], results: &[u8]) -> u32 {
         let s = Sig { params: params.to_vec(), results: results.to_vec() };
@@ -427,6 +535,20 @@ impl Module {
             b.extend_from_slice(body);
         }
         section(&mut out, 10, b);
+        if !self.names.is_empty() {
+            let mut b = Vec::new();
+            name(&mut b, "name");
+            let mut sub = Vec::new();
+            uleb(&mut sub, self.names.len() as u64);
+            for (k, n) in self.names.iter().enumerate() {
+                uleb(&mut sub, ni + k as u64);
+                name(&mut sub, n);
+            }
+            b.push(1);
+            uleb(&mut b, sub.len() as u64);
+            b.extend_from_slice(&sub);
+            section(&mut out, 0, b);
+        }
         out
     }
 }

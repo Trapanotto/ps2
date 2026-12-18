@@ -55,7 +55,7 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
         let rs = (r >> 16) as u32 % 32;
         let rt = (r >> 24) as u32 % 32;
         let imm = (r >> 32) as i32 as i16 as i32;
-        match r % 12 {
+        match r % 15 {
             0 | 1 => {
                 const F: [u32; 37] = [
                     0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18,
@@ -170,6 +170,8 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
                     0,
                 ]);
             }
+            12 | 13 => prog.push(cop2_op(r, rnd.next())),
+            14 => prog.push(fpu_op(r)),
             _ => prog.push(0),
         }
     }
@@ -177,6 +179,74 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
     prog.push(j(BASE));
     prog.push(0);
     prog
+}
+
+/// A random VU0 macro instruction or COP2 move (never VCALLMS / CTC2 FBRST, CMSAR1).
+fn cop2_op(r: u64, r2: u64) -> u32 {
+    let reg = |x: u64| if x % 4 == 0 { (x >> 2) as u32 % 32 } else { (x >> 2) as u32 % 6 };
+    let (ft, fs, fd) = (reg(r >> 8), reg(r >> 16), reg(r >> 24));
+    let dest = if (r >> 32) % 3 == 0 { 0xF } else { (r >> 34) as u32 & 0xF };
+    let gpr = 3 + (r >> 40) as u32 % 29;
+    let macro_ = |f: u32, fd: u32| (0x12 << 26) | (1 << 25) | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | f;
+    match r2 % 16 {
+        // the BIOS's favourites: MULAx / MADDAy / MADDAz / MADDw, MULq, ADDy, FTOI4, DIV, WAITQ
+        0 => macro_(0x3C | (r2 >> 8) as u32 % 4, 0x06),
+        1 => macro_(0x3C | (r2 >> 8) as u32 % 4, 0x02),
+        2 => macro_(0x08 + (r2 >> 8) as u32 % 4, fd),
+        3 => macro_(0x1C, fd),
+        4 => macro_((r2 >> 8) as u32 % 4, fd),
+        5 => macro_(0x3C | (r2 >> 8) as u32 % 4, 0x05),
+        6 => macro_(0x3C | (r2 >> 8) as u32 % 4, 0x0E), // DIV / SQRT / RSQRT / WAITQ
+        7 => macro_(0x3C | (r2 >> 8) as u32 % 4, 0x0C), // MOVE / MR32
+        8 => macro_(0x28 + (r2 >> 8) as u32 % 8, fd),
+        9 => (0x12 << 26) | (2 << 21) | (gpr << 16) | (((r2 >> 8) as u32 % 32) << 11), // cfc2
+        10 => {
+            let rd = [0, 1, 5, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27][(r2 >> 8) as usize % 13];
+            (0x12 << 26) | (6 << 21) | (gpr << 16) | (rd << 11) // ctc2
+        }
+        11 => (0x12 << 26) | (1 << 21) | (gpr << 16) | (fs << 11), // qmfc2
+        12 => (0x12 << 26) | (5 << 21) | (gpr << 16) | (fs << 11), // qmtc2
+        13 => i(if r2 & 0x100 != 0 { 0x36 } else { 0x3E }, 1, fs, ((r2 >> 16) as i32 & 0x1F0) - 0x80), // lqc2 / sqc2
+        _ => {
+            // anything else (not VCALLMS)
+            let f = (r2 >> 8) as u32 % 0x40;
+            let f = if matches!(f, 0x38 | 0x39) { 0x3F } else { f };
+            macro_(f, (r2 >> 16) as u32 % 32)
+        }
+    }
+}
+
+/// A random COP1 instruction (single / word formats).
+fn fpu_op(r: u64) -> u32 {
+    const F: [u32; 25] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x16, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x24, 0x28, 0x29,
+        0x30, 0x32, 0x34, 0x36, 0x34, 0x03,
+    ];
+    let reg = |x: u64| (x as u32) % 8;
+    let (ft, fs, fd) = (reg(r >> 8), reg(r >> 16), reg(r >> 24));
+    if (r >> 40) % 8 == 0 {
+        return (0x11 << 26) | (0x14 << 21) | (fs << 11) | (fd << 6) | 0x20; // cvt.s.w
+    }
+    (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | F[(r >> 44) as usize % F.len()]
+}
+
+/// A float bit pattern biased towards the PS2 special cases (denormals, exponent 255,
+/// results that round to the smallest normal, overflow).
+fn special_float(r: u64) -> u32 {
+    let sign = ((r & 1) as u32) << 31;
+    let mant = (r >> 8) as u32 & 0x7F_FFFF;
+    let e = match (r >> 1) % 10 {
+        0 => 0,
+        1 => 255,
+        2 => 1 + (r >> 40) as u32 % 3,
+        3 => 60 + (r >> 40) as u32 % 8,
+        4 => 250 + (r >> 40) as u32 % 6,
+        5 => 190 + (r >> 40) as u32 % 8,
+        6 => return (r >> 32) as u32,
+        _ => 120 + (r >> 40) as u32 % 16,
+    };
+    let mant = if (r >> 5) % 5 == 0 { 0 } else { mant };
+    sign | e << 23 | mant
 }
 
 fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
@@ -204,6 +274,24 @@ fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
     for r in 3..32 {
         s = s.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
         ee.gpr[r] = (s as u128) << 64 | (s >> (r % 40)) as u128;
+    }
+    let mut fl = Rng(round.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    for r in 1..32 {
+        for l in 0..4 {
+            bus.vu0.vf[r][l] = special_float(fl.next());
+        }
+    }
+    for l in 0..4 {
+        bus.vu0.acc[l] = special_float(fl.next());
+    }
+    bus.vu0.q = special_float(fl.next());
+    bus.vu0.i = special_float(fl.next());
+    for r in 0..32 {
+        ee.fpr[r] = special_float(fl.next());
+    }
+    for k in 16..48 {
+        // float data for LQC2 / LWC1 (offsets 0x40..0xC0 from r1)
+        bus.write32(DATA + 4 * k, special_float(fl.next()));
     }
     ee.gpr[1] = DATA as u128;
     ee.gpr[2] = BASE as u128;
@@ -254,8 +342,15 @@ fn compare(a: &(Box<Ee>, Box<Bus>), b: &(Box<Ee>, Box<Bus>)) -> Option<String> {
         let r = (0..32).find(|&r| ae.cop0[r] != be.cop0[r]).unwrap();
         return Some(format!("cop0[{r}] {:08x} vs {:08x}", ae.cop0[r], be.cop0[r]));
     }
-    if (ab.vu0.vf, ab.vu0.vi) != (bb.vu0.vf, bb.vu0.vi) {
-        return Some("vu0".into());
+    let (u, v) = (&ab.vu0, &bb.vu0);
+    if let Some(r) = (0..32).find(|&r| u.vf[r] != v.vf[r]) {
+        return Some(format!("vu0 vf{r} {:08x?} vs {:08x?}", u.vf[r], v.vf[r]));
+    }
+    if (u.vi, u.acc, u.q, u.p, u.i, u.r) != (v.vi, v.acc, v.q, v.p, v.i, v.r) {
+        return Some(format!("vu0 vi/acc/q/p/i/r {:x?} vs {:x?}", (u.vi, u.acc, u.q, u.p, u.i, u.r), (v.vi, v.acc, v.q, v.p, v.i, v.r)));
+    }
+    if (u.mac, u.status, u.clip, u.cmsar) != (v.mac, v.status, v.clip, v.cmsar) {
+        return Some(format!("vu0 mac/status/clip {:x?} vs {:x?}", (u.mac, u.status, u.clip), (v.mac, v.status, v.clip)));
     }
     if ab.ram[0x1000..0x2_1000] != bb.ram[0x1000..0x2_1000] {
         return Some("ram".into());
