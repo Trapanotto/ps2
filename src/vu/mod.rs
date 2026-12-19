@@ -26,6 +26,7 @@
 
 mod cop2;
 mod float;
+pub mod jit;
 mod lower;
 mod micro;
 mod upper;
@@ -110,6 +111,11 @@ pub struct Vu {
     /// VI register written by the previous instruction and its old value (branch hazard).
     pub(crate) vi_backup_prev: Option<(usize, u16)>,
     pub(crate) vi_backup_cur: Option<(usize, u16)>,
+
+    /// Writes to `code` (`note_code_write`; VIF MPG, EE stores): validation of compiled code.
+    pub code_gen: u64,
+    /// Micro program recompiler (VU1).
+    pub jit: jit::VuJit,
 }
 
 impl Vu {
@@ -149,6 +155,8 @@ impl Vu {
             vf_ready: [[0; 4]; 32],
             vi_backup_prev: None,
             vi_backup_cur: None,
+            code_gen: 0,
+            jit: jit::VuJit::default(),
         }
     }
 

@@ -1,7 +1,8 @@
 // WASM timing and JIT verification under Node.
 //
 //   node tools/wasm-bench.mjs <ps2_core.wasm> loops [reps]     throughput workloads (integer, load/store,
-//        FPU, COP2; fixed work with a checksum) + demo, JIT off/on
+//        FPU, COP2; fixed work with a checksum), VU1 micro program, demo; JIT off/on
+//   node tools/wasm-bench.mjs <ps2_core.wasm> vu1 [reps]       only the VU1 workload (ns per pair)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> bios <bios.bin> [frames] [reps]
 //        BIOS boot, ms per 50-frame segment, JIT off/on interleaved (`reps` runs each)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> verify <bios.bin|demo> [frames] [press frames, comma-separated]
@@ -177,7 +178,30 @@ const stats = (a) => {
 };
 const fmt = (a, d = 2) => { const s = stats(a); return `${s.min.toFixed(d)} (..${s.max.toFixed(d)})`; };
 
-if (cmd === 'loops') {
+// VU1: transform / clip / perspective loop over 600 vertices per run (`vu::jit::fuzz::bench`),
+// 5 runs = 3000 vertices per "frame", 60 frames; ns per instruction pair, recompiler off / on.
+async function vu1Bench(reps) {
+  const verts = 600, runs = 300;
+  const off = [], on = [];
+  const hashes = {};
+  for (let r = 0; r < reps; r++) {
+    for (const j of [0, 1]) {
+      const x = await fresh(false);
+      const t = clk();
+      const pairs = x.ps2_vu1_bench(verts, runs, j);
+      const el = clk() - t;
+      (j ? on : off).push(el * 1e6 / pairs);
+      hashes[j] = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len()));
+      if (r === 0 && j) console.log(`vu1        ${pairs} pairs per measurement, ${x.jit.stats.modules} modules, compile ${x.jit.stats.compileMs.toFixed(1)} ms`);
+    }
+  }
+  const ok = hashes[0] === hashes[1] ? `state ${hashes[0]}` : `STATE MISMATCH off ${hashes[0]} on ${hashes[1]}`;
+  console.log(`vu1        ns/pair   off ${fmt(off)}  on ${fmt(on)}  speed-up ${(stats(off).min / stats(on).min).toFixed(2)}x | ${ok}`);
+}
+
+if (cmd === 'vu1') {
+  await vu1Bench(Number(rest[0] || 3));
+} else if (cmd === 'loops') {
   const reps = Number(rest[0] || 3);
   for (const [name, n, build] of WORKLOADS) {
     const off = [], on = [];
@@ -191,6 +215,7 @@ if (cmd === 'loops') {
     const ok = a.sum === b.sum ? `checksum ${a.sum}` : `CHECKSUM MISMATCH off ${a.sum} on ${b.sum}`;
     console.log(`${name.padEnd(10)} ns/instr  off ${fmt(off)}  on ${fmt(on)}  speed-up ${(stats(off).min / stats(on).min).toFixed(2)}x | ${ok}, ${b.frames} frames, loop skips ${b.x.ps2_jit_stat(30)} idle ${b.x.ps2_jit_stat(29)} | ${jitSummary(b.x)}`);
   }
+  await vu1Bench(reps);
   const off = [], on = [];
   let last;
   for (let r = 0; r < reps; r++) {

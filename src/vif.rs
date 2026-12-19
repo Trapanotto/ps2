@@ -315,6 +315,9 @@ fn process(bus: &mut Bus, n: usize, mut d: &[u8]) {
                     code[a..a + 4].copy_from_slice(w);
                     p += 4;
                 }
+                if n == 1 {
+                    bus.vu1.note_code_write(); // VU1 recompiler: re-validate compiled code
+                }
                 d = &d[take..];
                 let left = left - take as u32;
                 if left == 0 {

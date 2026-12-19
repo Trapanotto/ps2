@@ -216,6 +216,11 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
         if on == 0 {
             s.ee.jit.flush();
         }
+        // The VU1 recompiler follows the global switch (`ps2_jit_config` key 7 alone).
+        s.bus.vu1.jit.enabled = on != 0;
+        if on == 0 {
+            s.bus.vu1.jit.flush();
+        }
     });
 }
 
@@ -223,10 +228,25 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
 /// 1 = regions per compiled module, 2 = plans stop at blocks other regions cover (0/1),
 /// 3 = name region functions after their seed pc (profiling), 4 = count transitions in
 /// generated code (`emit::COUNTERS`, profiling), 5 = record chain-end reasons (stats 32..63),
-/// 6 = KiB of generated code compiled per frame at most (0: unlimited).
+/// 6 = KiB of generated code compiled per frame at most (0: unlimited), 7 = VU1 recompiler
+/// on / off (off drops its code), 8 = VU1 runs of an entry before it is compiled.
 #[no_mangle]
 pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
     with(|s| {
+        match key {
+            7 => {
+                s.bus.vu1.jit.enabled = value != 0;
+                if value == 0 {
+                    s.bus.vu1.jit.flush();
+                }
+                return;
+            }
+            8 => {
+                s.bus.vu1.jit.threshold = value.max(1);
+                return;
+            }
+            _ => {}
+        }
         let j = &mut s.ee.jit;
         match key {
             0 => j.threshold = value.clamp(1, 60000) as u16,
@@ -302,6 +322,71 @@ pub extern "C" fn ps2_jit_fuzz(seed: u32, rounds: u32, cycles: u32, broken: i32)
         r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.tlb_faults, r.first
     );
     r.failures
+}
+
+/// VU1 recompiler counter `i` (`vu::jit::VuJitStats`): 0 enabled, 1 runs, 2 region calls,
+/// 3 pairs in compiled code, 4 pairs interpreted in JIT runs, 5 compiles, 6 compile
+/// failures, 7 wasm bytes, 8 invalidated, 9 re-validated, 10 live regions, 11 cap exits,
+/// 12 runs left to the interpreter.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_stat(i: u32) -> f64 {
+    with(|s| {
+        let j = &s.bus.vu1.jit;
+        let t = &j.stats;
+        (match i {
+            0 => j.enabled as u64,
+            1 => t.runs,
+            2 => t.calls,
+            3 => t.pairs_jit,
+            4 => t.pairs_interp,
+            5 => t.compiles,
+            6 => t.compile_fail,
+            7 => t.wasm_bytes,
+            8 => t.invalidated,
+            9 => t.revalidated,
+            10 => t.live,
+            11 => t.cap_exits,
+            12 => t.bypass,
+            _ => 0,
+        }) as f64
+    })
+}
+
+/// Differential VU1 recompiler fuzz (`vu::jit::fuzz`): `rounds` random micro programs, `runs`
+/// VU1 runs each, interpreter vs JIT. `broken` sets `vu::jit::emit::BREAK` (deliberate
+/// mistranslations the fuzzer must notice). Returns the number of failing programs;
+/// `ps2_jit_msg_*` describes the first one and the JIT activity.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_fuzz(seed: u32, rounds: u32, runs: u32, broken: u32) -> u32 {
+    use core::sync::atomic::Ordering;
+    crate::vu::jit::emit::BREAK.store(broken, Ordering::Relaxed);
+    let r = crate::vu::jit::fuzz::run_opts(seed as u64 | (seed as u64) << 32, rounds, runs, true);
+    crate::vu::jit::emit::BREAK.store(0, Ordering::Relaxed);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+        "{} rounds, {} failing | VU1 runs {} region calls {} pairs jit {} interp {} | compiles {} revalidated {} cap exits {} xgkicks {} | {}",
+        r.rounds, r.failures, r.runs, r.calls, r.pairs_jit, r.pairs_interp, r.compiles, r.revalidated, r.caps, r.xgkicks, r.first
+    );
+    r.failures
+}
+
+/// Hand-written VU1 programs (transform / clip / perspective / XGKICK loop, lighting),
+/// `runs` runs each, interpreter vs JIT. Returns the number of differing runs; the message
+/// holds both state hashes.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_selftest(runs: u32) -> u32 {
+    let (a, b, f, m) = crate::vu::jit::fuzz::selftest(runs);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!("interp {a:016x} jit {b:016x} failing {f} |{m}");
+    f
+}
+
+/// VU1 benchmark: `runs` runs of a transform loop over `verts` vertices with the recompiler
+/// on (`jit` 1) or off. Returns the number of instruction pairs executed; the message holds
+/// the resulting state hash.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_bench(verts: u32, runs: u32, jit: i32) -> f64 {
+    let (pairs, h) = crate::vu::jit::fuzz::bench(verts, runs, jit != 0);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!("{h:016x}");
+    pairs as f64
 }
 
 /// Diagnostics: `on` != 0 starts recording exits to pcs without a region; 0 writes the

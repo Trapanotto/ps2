@@ -212,7 +212,10 @@ impl Bus {
             let m = match (p >> 14) & 3 {
                 0 => &mut self.vu0.code,
                 1 => &mut self.vu0.data,
-                2 => &mut self.vu1.code,
+                2 => {
+                    self.vu1.note_code_write(); // VU1 recompiler: re-validate compiled code
+                    &mut self.vu1.code
+                }
                 _ => &mut self.vu1.data,
             };
             m.get_mut(i..i + len)
