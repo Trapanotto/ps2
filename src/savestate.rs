@@ -11,6 +11,10 @@
 //! * derived caches: decoded EE blocks (`Ee::blocks`, `Bus::code` page tracking), the EE and
 //!   VU1 JIT code caches, the MMU's host page tables (rebuilt from the TLB), the GS texture
 //!   cache and the WebGPU recorder;
+//! * EE idle-skip heuristics: the per-block give-up counters live in the block cache and the
+//!   polling-loop probe (`Ee::probe`) restarts. Fast-forwarding is timing-neutral by design
+//!   (see `system.rs`), so this changes only which loops get skipped, never the guest state
+//!   (checked by the tests below and by `examples/bios.rs --save-state / --load-state`);
 //! * front-end settings and diagnostics: `System::ee_mode`, profiling, statistics, traces,
 //!   recorders, the host audio output ring.
 //!
@@ -423,14 +427,14 @@ pub(crate) use snap_enum;
 
 snap_struct!(crate::bus::Bus {
     ram, scratchpad, sched, intc, timers, dmac, gif, gs, hle, iop, sif, vif, vu0, vu1, ipu, tty,
-    pad_buttons, io_misc, mch_ricm, mch_drd, rdram_sdevid, code, iop_epoch, mmu
-} skip { bios, io_unknown });
+    pad_buttons, io_misc, mch_ricm, mch_drd, rdram_sdevid, iop_epoch, mmu
+} skip { bios, io_unknown, code });
 
 snap_struct!(crate::ee::Ee {
     gpr, pc, next_pc, hi, lo, sa, cop0, fpr, facc, fcr31, in_delay_slot, branch_pending, halted,
-    cur_pc, blk_limit, blk_hard, blk_target, count_base, io_impure, blk_cont, probe, probing,
-    iop_sync, trap_lo, trap_len
-} skip { block_max, idle_skip, blocks, stats, hot, sample, hard_hist, io_hist, jit, jio });
+    cur_pc, blk_limit, blk_hard, blk_target, count_base, io_impure, blk_cont, iop_sync, trap_lo,
+    trap_len
+} skip { block_max, idle_skip, blocks, probe, probing, stats, hot, sample, hard_hist, io_hist, jit, jio });
 
 snap_struct!(crate::ee::tlb::Tlb { mask, hi, lo0, lo1, g });
 snap_struct!(crate::ee::tlb::Fault { code, tlb, refill, vaddr });
@@ -536,8 +540,13 @@ impl Snap for crate::scheduler::Event {
 
 impl crate::ee::Ee {
     /// After `load_state`: drop decoded blocks and compiled code (they are rebuilt from
-    /// memory on demand).
+    /// memory on demand) and any polling-loop probe in progress (it restarts; skipping is
+    /// timing-neutral, see `system.rs`).
     fn after_state_load(&mut self, bus: &mut crate::bus::Bus) {
+        self.probing = false;
+        bus.code.probe = false;
+        bus.code.probe_dirty = false;
+        bus.code.probe_ext = false;
         let mut arena = std::mem::take(&mut self.blocks.arena);
         self.flush_blocks(bus, &mut arena);
         self.blocks.arena = arena;
@@ -612,6 +621,14 @@ impl System {
         let i = &b.iop;
         vec![
             ("ee", fnv(&blob(&self.ee))),
+            ("ee_regs", {
+                let e = &self.ee;
+                fnv(&blob(&((&e.gpr, &e.pc, &e.next_pc, &e.hi, &e.lo, &e.sa), (&e.cop0, &e.fpr, &e.facc, &e.fcr31, &e.in_delay_slot, &e.branch_pending, &e.halted))))
+            }),
+            ("ee_blk", {
+                let e = &self.ee;
+                fnv(&blob(&(&e.cur_pc, &e.blk_limit, &e.blk_hard, &e.blk_target, &e.count_base, &e.io_impure, &e.blk_cont)))
+            }),
             ("iop_cpu", fnv(&blob(&self.iop))),
             ("ee_ram", fnv(&b.ram)),
             ("scratchpad", fnv(&b.scratchpad)),
@@ -628,7 +645,7 @@ impl System {
             ("vu1", fnv(&blob(&b.vu1))),
             ("ipu", fnv(&blob(&b.ipu))),
             ("mmu", fnv(&blob(&b.mmu))),
-            ("bus_misc", fnv(&blob(&(&b.pad_buttons, &b.io_misc, &b.mch_ricm, &b.mch_drd, &b.rdram_sdevid, &b.iop_epoch, &b.code)))),
+            ("bus_misc", fnv(&blob(&(&b.pad_buttons, &b.io_misc, &b.mch_ricm, &b.mch_drd, &b.rdram_sdevid, &b.iop_epoch)))),
             ("iop_ram", fnv(&i.ram)),
             ("iop_dev", fnv(&blob(&(&i.scratch, &i.intc, &i.timers, &i.dma, &i.sio2, &i.io_misc)))),
             ("cdvd", fnv(&blob(&i.cdvd))),
@@ -636,6 +653,7 @@ impl System {
             ("tty", fnv(&blob(&(&b.tty, &i.tty)))),
             ("system", fnv(&blob(&(&self.scanline, &self.frame, &self.fast_boot)))),
             ("fb", fnv(&self.fb)),
+            ("all", fnv(&self.save_state())),
         ]
     }
 }
