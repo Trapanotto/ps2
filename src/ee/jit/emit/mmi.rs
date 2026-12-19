@@ -42,7 +42,7 @@ pub(crate) fn is_sa_op(op: u32) -> bool {
 /// the block.
 fn mtc0_plain(rd: usize) -> bool {
     use super::super::super::cop0::*;
-    !matches!(rd, INDEX | RANDOM | ENTRYLO0 | ENTRYLO1 | CONTEXT | PAGEMASK | WIRED | BADVADDR | COUNT | ENTRYHI | COMPARE | STATUS | CAUSE | PRID)
+    !matches!(rd, INDEX | RANDOM | ENTRYLO0 | ENTRYLO1 | CONTEXT | PAGEMASK | WIRED | BADVADDR | COUNT | ENTRYHI | COMPARE | STATUS | CAUSE | PRID | 25)
 }
 
 /// MTC0 that is decoded as a block-continuing `h_generic` and writes a plain word.
@@ -53,7 +53,8 @@ pub(crate) fn is_mtc0_plain(op: u32) -> bool {
 /// MFC0 (`h_mfc0`) of a register that reads as stored (not Count / Cause / Random).
 pub(crate) fn is_mfc0_plain(op: u32) -> bool {
     use super::super::super::cop0::{CAUSE, COUNT, RANDOM};
-    !matches!(((op >> 11) & 31) as usize, CAUSE | COUNT | RANDOM)
+    // 25: the performance counters (MFPS / MFPC) count cycles and are caught up on access.
+    !matches!(((op >> 11) & 31) as usize, CAUSE | COUNT | RANDOM | 25)
 }
 
 /// Cycle cost of MMI instruction `op` (`mmi::execute`).
