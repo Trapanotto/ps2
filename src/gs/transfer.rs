@@ -151,8 +151,251 @@ impl Gs {
         }
     }
 
+    /// 64 bits of host->local transfer data (HWREG write).
+    pub(super) fn trx_write(&mut self, d: u64) {
+        #[cfg(test)]
+        if self.use_ref {
+            return self.trx_write_ref(d);
+        }
+        self.trx_data(&d.to_le_bytes());
+    }
+
+    /// Host->local data for the transfer in progress: `data` is a whole number of 64-bit words
+    /// (HWREG writes or IMAGE quadwords). Words after the last pixel of the rectangle are
+    /// dropped. Equivalent to feeding `trx_write_ref` one word at a time.
+    pub(super) fn trx_data(&mut self, data: &[u8]) {
+        if !self.trx.active || data.len() < 8 {
+            return;
+        }
+        let t = self.trx;
+        let bpp = bits_per_pixel(t.psm);
+        let total = t.w as u64 * t.h as u64;
+        let done = t.y as u64 * t.w as u64 + t.x as u64;
+        let bits = (total - done) * bpp as u64 - t.ncarry as u64 * 8;
+        let n = ((bits + 63) / 64).min((data.len() / 8) as u64) as usize;
+        let data = &data[..n * 8];
+        if self.gpu.is_some() {
+            // Recorded for the GPU and also written to the CPU-side VRAM below, so the
+            // software renderer can take over after a GPU device loss.
+            self.gpu_trx_data(data);
+        }
+        if bpp == 24 {
+            // 3-byte pixels straddle 64-bit words: assemble them first.
+            let mut px: Vec<u32> = Vec::with_capacity(data.len() / 3 + 2);
+            let (mut carry, mut nc) = (t.carry, t.ncarry);
+            let mut rest = data;
+            // Finish a pixel left over from the previous call byte-wise.
+            while nc != 0 && !rest.is_empty() {
+                carry |= (rest[0] as u32) << (nc * 8);
+                nc += 1;
+                rest = &rest[1..];
+                if nc == 3 {
+                    px.push(carry);
+                    carry = 0;
+                    nc = 0;
+                }
+            }
+            // 24 bytes are 8 pixels.
+            let mut groups = rest.chunks_exact(24);
+            for c in &mut groups {
+                for k in 0..8 {
+                    px.push(c[3 * k] as u32 | (c[3 * k + 1] as u32) << 8 | (c[3 * k + 2] as u32) << 16);
+                }
+            }
+            for &b in groups.remainder() {
+                carry |= (b as u32) << (nc * 8);
+                nc += 1;
+                if nc == 3 {
+                    px.push(carry);
+                    carry = 0;
+                    nc = 0;
+                }
+            }
+            self.trx.carry = carry;
+            self.trx.ncarry = nc;
+            let k = px.len().min((total - done) as usize);
+            self.trx_pixels(Src::Px(&px[..k]), k);
+        } else {
+            let k = (data.len() * 8 / bpp as usize).min((total - done) as usize);
+            self.trx_pixels(Src::Bytes(data, bpp), k);
+        }
+    }
+
+    /// Write `npx` pixels from `src` into the rectangle, continuing at the current position.
+    fn trx_pixels(&mut self, src: Src, npx: usize) {
+        let mut t = self.trx;
+        let psm = t.psm;
+        let swz = t.swz;
+        let (pw, _) = swz.page_size();
+        let vram: &mut [u32; VRAM_WORDS] = (&mut self.vram[..]).try_into().unwrap();
+        let mut buf = [0u32; 128];
+        let mut pi = 0usize;
+        while pi < npx {
+            let ya = (t.sy + t.y) & 0x7FF;
+            let row = swz.row(t.bp, t.bw, ya);
+            // One pixel row of the rectangle, split at page boundaries.
+            let mut left = (t.w - t.x).min((npx - pi) as u32);
+            while left > 0 {
+                let xa = (t.sx + t.x) & 0x7FF;
+                let k = left.min(pw - (xa & (pw - 1))) as usize;
+                let px = src.fill(pi, k, &mut buf);
+                let (lo, hi) = write_chunk(vram, psm, &row, xa, px);
+                self.texcache.mark_page(swz.page_of(lo));
+                self.texcache.mark_page(swz.page_of(hi));
+                pi += k;
+                t.x += k as u32;
+                left -= k as u32;
+            }
+            if t.x >= t.w {
+                t.x = 0;
+                t.y += 1;
+            }
+        }
+        if t.y >= t.h {
+            t.active = false;
+        }
+        self.trx = t;
+    }
+}
+
+/// Pixel source of a transfer chunk.
+enum Src<'a> {
+    /// Packed little-endian pixels of 32, 16, 8 or 4 bits.
+    Bytes(&'a [u8], u32),
+    /// Already assembled pixels (PSMCT24).
+    Px(&'a [u32]),
+}
+
+impl<'a> Src<'a> {
+    /// Pixels `i..i + k` as u32 values (`buf` is scratch space for the decoded ones).
     #[inline(always)]
-    fn trx_put(&mut self, v: u32) {
+    fn fill<'b>(&'b self, i: usize, k: usize, buf: &'b mut [u32; 128]) -> &'b [u32] {
+        match *self {
+            Src::Px(p) => &p[i..i + k],
+            Src::Bytes(b, bpp) => {
+                let out = &mut buf[..k];
+                match bpp {
+                    32 => {
+                        for (o, c) in out.iter_mut().zip(b[i * 4..(i + k) * 4].chunks_exact(4)) {
+                            *o = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        }
+                    }
+                    16 => {
+                        for (o, c) in out.iter_mut().zip(b[i * 2..(i + k) * 2].chunks_exact(2)) {
+                            *o = u16::from_le_bytes([c[0], c[1]]) as u32;
+                        }
+                    }
+                    8 => {
+                        for (o, &c) in out.iter_mut().zip(&b[i..i + k]) {
+                            *o = c as u32;
+                        }
+                    }
+                    _ => {
+                        for (j, o) in out.iter_mut().enumerate() {
+                            *o = ((b[(i + j) >> 1] >> (((i + j) & 1) * 4)) & 0xF) as u32;
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Write `px` into one row of local memory starting at (masked) x `xa`; the pixels stay inside
+/// one page column. Returns the lowest and highest unit address written.
+#[inline(always)]
+fn write_chunk(m: &mut [u32; VRAM_WORDS], psm: u32, row: &RowAddr, xa: u32, px: &[u32]) -> (u32, u32) {
+    let mut lo = u32::MAX;
+    let mut hi = 0u32;
+    // Sub-word formats: `$at` addresses units, `$f(word index, unit address, pixel)` stores.
+    macro_rules! each {
+        ($at:expr, $f:expr) => {{
+            for (i, &v) in px.iter().enumerate() {
+                let a = $at(xa + i as u32);
+                lo = lo.min(a);
+                hi = hi.max(a);
+                $f(a, v);
+            }
+        }};
+    }
+    const WM: usize = VRAM_WORDS - 1;
+    match psm {
+        PSMCT24 | PSMZ24 => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0xFF00_0000) | (v & 0xFF_FFFF)),
+        PSMT8H => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0x00FF_FFFF) | (v << 24)),
+        PSMT4HL => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0xF0FF_FFFF) | ((v & 0xF) << 24)),
+        PSMT4HH => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0x0FFF_FFFF) | ((v & 0xF) << 28)),
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => each!(|x| row.at_g::<6, 7>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 1) as usize & WM];
+            let s = (a & 1) << 4;
+            *w = (*w & !(0xFFFF << s)) | ((v & 0xFFFF) << s);
+        }),
+        PSMT8 => each!(|x| row.at_g::<7, 8>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 2) as usize & WM];
+            let s = (a & 3) << 3;
+            *w = (*w & !(0xFF << s)) | ((v & 0xFF) << s);
+        }),
+        PSMT4 => each!(|x| row.at_g::<7, 9>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 3) as usize & WM];
+            let s = (a & 7) << 2;
+            *w = (*w & !(0xF << s)) | ((v & 0xF) << s);
+        }),
+        _ => words8(m, row, xa, px, &mut lo, &mut hi, |_, v| v),
+    }
+    (lo, hi)
+}
+
+/// Word-unit formats (the 32-bit layouts and the formats that own part of a word).
+/// A pixel row of an 8x8 block is 8 words in 4 adjacent pairs, 4 words apart (words 0, 4, 8, 12
+/// from the row start), and a block never straddles a page, so whole aligned 8-pixel groups need
+/// a single address computation. `f(old word, pixel)` gives the new word.
+#[inline(always)]
+fn words8<F: Fn(u32, u32) -> u32>(
+    m: &mut [u32; VRAM_WORDS],
+    row: &RowAddr,
+    xa: u32,
+    px: &[u32],
+    lo: &mut u32,
+    hi: &mut u32,
+    f: F,
+) {
+    const WM: usize = VRAM_WORDS - 1;
+    let n = px.len();
+    let mut i = 0usize;
+    while i < n && (xa + i as u32) & 7 != 0 {
+        let a = row.at32(xa + i as u32);
+        let w = &mut m[a as usize & WM];
+        *w = f(*w, px[i]);
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 1;
+    }
+    while i + 8 <= n {
+        let a = row.at32(xa + i as u32);
+        let d: &mut [u32; 14] = (&mut m[a as usize..a as usize + 14]).try_into().unwrap();
+        let s: &[u32; 8] = px[i..i + 8].try_into().unwrap();
+        for (k, &o) in [0usize, 1, 4, 5, 8, 9, 12, 13].iter().enumerate() {
+            d[o] = f(d[o], s[k]);
+        }
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 8;
+    }
+    while i < n {
+        let a = row.at32(xa + i as u32);
+        let w = &mut m[a as usize & WM];
+        *w = f(*w, px[i]);
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 1;
+    }
+}
+
+/// Reference implementation: one pixel at a time through `Swizzle::addr`.
+#[cfg(test)]
+impl Gs {
+    #[inline(always)]
+    fn trx_put_ref(&mut self, v: u32) {
         let t = &mut self.trx;
         if !t.active {
             return;
@@ -171,34 +414,34 @@ impl Gs {
     }
 
     /// 64 bits of host->local transfer data (HWREG write or half an IMAGE qword).
-    pub(super) fn trx_write(&mut self, d: u64) {
+    pub(super) fn trx_write_ref(&mut self, d: u64) {
         if !self.trx.active {
             return;
         }
         if self.gpu.is_some() {
             // Recorded for the GPU and also written to the CPU-side VRAM below, so the
             // software renderer can take over after a GPU device loss.
-            self.gpu_trx_write(d);
+            self.gpu_trx_write_ref(d);
             self.trx.active = true;
         }
         match bits_per_pixel(self.trx.psm) {
             32 => {
-                self.trx_put(d as u32);
-                self.trx_put((d >> 32) as u32);
+                self.trx_put_ref(d as u32);
+                self.trx_put_ref((d >> 32) as u32);
             }
             16 => {
                 for k in 0..4 {
-                    self.trx_put(((d >> (k * 16)) & 0xFFFF) as u32);
+                    self.trx_put_ref(((d >> (k * 16)) & 0xFFFF) as u32);
                 }
             }
             8 => {
                 for k in 0..8 {
-                    self.trx_put(((d >> (k * 8)) & 0xFF) as u32);
+                    self.trx_put_ref(((d >> (k * 8)) & 0xFF) as u32);
                 }
             }
             4 => {
                 for k in 0..16 {
-                    self.trx_put(((d >> (k * 4)) & 0xF) as u32);
+                    self.trx_put_ref(((d >> (k * 4)) & 0xF) as u32);
                 }
             }
             _ => {
@@ -210,13 +453,14 @@ impl Gs {
                         let v = self.trx.carry;
                         self.trx.carry = 0;
                         self.trx.ncarry = 0;
-                        self.trx_put(v);
+                        self.trx_put_ref(v);
                     }
                 }
             }
         }
     }
 }
+
 
 impl Gs {
     /// Pack the local->host rectangle `p` = [psm, bp, bw, sx, sy, w, h] from `vram`.

@@ -22,9 +22,12 @@ mod regs;
 pub mod replay;
 mod span;
 mod transfer;
+mod tri;
 pub mod vram;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod xfertest;
 
 use draw::Vertex;
 use gif::GifPath;
@@ -37,7 +40,7 @@ const CSR_HSINT: u32 = 1 << 2;
 const CSR_VSINT: u32 = 1 << 3;
 
 /// Per-context drawing registers (raw 64-bit values, decoded at draw setup).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Context {
     pub xyoffset: u64,
     pub tex0: u64,
@@ -79,6 +82,10 @@ pub struct Gs {
     /// CSR event flags (bits 0..4).
     csr: u32,
     field: bool,
+    /// Display weaving (see the display module): last two field pictures (by parity) and
+    /// the geometry / parity of the last one.
+    weave_buf: [Vec<u8>; 2],
+    weave_key: Option<((u32, u32, bool), u32)>,
     imr: u32,
     busdir: u64,
     siglblid: u64,
@@ -143,6 +150,16 @@ pub struct Gs {
     pub rec: Option<Vec<u8>>,
     /// Diagnostics / tests: always use the generic per-pixel pipeline.
     pub generic_only: bool,
+    /// Tests: use the per-word reference GIF / image transfer code.
+    #[cfg(test)]
+    pub(crate) use_ref: bool,
+    /// Diagnostics / tests: draw triangles with the per-pixel reference loop, but consult the
+    /// texture cache like the row pipeline (	ri) does, so both leave identical state.
+    pub tri_reference: bool,
+    /// Last decoded drawing state (see setup_draw).
+    draw_cache: Option<(draw::DrawKey, pixel::DrawCtx)>,
+    /// Row buffers of the triangle pipeline.
+    tri_bufs: tri::Bufs,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -161,11 +178,18 @@ impl Gs {
             preg: [0; 16],
             csr: 0,
             field: false,
+            weave_buf: [Vec::new(), Vec::new()],
+            weave_key: None,
             imr: 0x7F00,
             stats: [0; STAT_COUNT],
             prof: prof::Prof::default(),
             rec: None,
             generic_only: false,
+            #[cfg(test)]
+            use_ref: false,
+            tri_reference: false,
+            draw_cache: None,
+            tri_bufs: tri::Bufs::default(),
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,
@@ -368,11 +392,17 @@ impl Gs {
             self.gif_path = path;
         }
         let t = self.prof.start();
-        for qw in data.chunks_exact(16) {
-            let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
-            let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
-            self.gif_qword(lo, hi);
+        #[cfg(test)]
+        if self.use_ref {
+            for qw in data.chunks_exact(16) {
+                let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
+                self.gif_qword(lo, hi);
+            }
+            self.prof.stop(prof::P_GIF, t);
+            return;
         }
+        self.gif_run(&data[..data.len() & !15]);
         self.prof.stop(prof::P_GIF, t);
     }
 

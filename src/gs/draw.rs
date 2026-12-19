@@ -6,7 +6,8 @@
 
 use super::pixel::*;
 use super::prof::*;
-use super::span::{sprite_span, tri_span};
+use super::span::sprite_span;
+use super::tri::tri_rows;
 use super::texcache::{block_span, texel_bounds};
 use super::vram::*;
 use super::Gs;
@@ -76,6 +77,15 @@ pub(super) fn cl8(v: f64) -> i32 {
 #[inline(always)]
 fn sext(v: u64, bits: u32) -> i32 {
     ((v << (64 - bits)) as i64 >> (64 - bits)) as i32
+}
+
+/// Cache key of Gs::build_draw: drawing attributes, context registers and the general
+/// registers DIMX, TEXA, FOGCOL, PABE, COLCLAMP, DTHE, SCANMSK.
+#[derive(Clone, PartialEq)]
+pub(super) struct DrawKey {
+    attr: u64,
+    cx: super::Context,
+    regs: [u64; 7],
 }
 
 /// Interpolated attributes: r, g, b, a, fog, s|u, t|v, q.
@@ -247,12 +257,56 @@ impl Gs {
 
     fn setup_draw_inner(&mut self, q: f32) -> DrawCtx {
         let attr = if self.prmodecont & 1 != 0 { self.prim } else { self.prmode };
+        let tme = attr & (1 << 4) != 0;
+        let cx = self.ctx[((attr >> 9) & 1) as usize];
+        let tex0 = cx.tex0;
+        if tme && is_indexed(((tex0 >> 20) & 0x3F) as u32) && self.gpu.is_none() {
+            self.refresh_pal(tex0);
+        }
+        // Everything uild_draw reads (the primitive type bits 0..2 are not used).
+        let key = DrawKey {
+            attr: attr & !7,
+            cx,
+            regs: [self.dimx, self.texa, self.fogcol, self.pabe, self.colclamp, self.dthe, self.scanmsk],
+        };
+        let mut c = match &self.draw_cache {
+            Some((k, c)) if *k == key => c.clone(),
+            _ => {
+                let c = self.build_draw(attr, cx);
+                self.draw_cache = Some((key, c.clone()));
+                c
+            }
+        };
+        // Magnification or minification filter by the LOD; it only needs computing when the
+        // two filters differ.
+        let t1 = cx.tex1;
+        let mag = (t1 >> 5) & 1 != 0;
+        let min = matches!((t1 >> 6) & 7, 1 | 4 | 5);
+        c.tex.linear = if mag == min || (!tme && self.gpu.is_none()) {
+            mag
+        } else {
+            let lod = if t1 & 1 != 0 {
+                sext(t1 >> 32, 12) as f32 / 16.0
+            } else {
+                (1.0 / q.abs()).log2() * (1u32 << ((t1 >> 19) & 3)) as f32 + sext(t1 >> 32, 12) as f32 / 16.0
+            };
+            if lod > 0.0 {
+                min
+            } else {
+                mag
+            }
+        };
+        c
+    }
+
+    /// The DrawCtx of drawing attributes ttr (PRIM / PRMODE) and context cx, except the
+    /// texture filter (TexCtx::linear, decided per primitive).
+    fn build_draw(&self, attr: u64, cx: super::Context) -> DrawCtx {
         let iip = attr & (1 << 3) != 0;
         let tme = attr & (1 << 4) != 0;
         let fge = attr & (1 << 5) != 0;
         let abe = attr & (1 << 6) != 0;
         let fst = attr & (1 << 8) != 0;
-        let cx = self.ctx[((attr >> 9) & 1) as usize];
 
         let frame = cx.frame;
         let fpsm = ((frame >> 24) & 0x3F) as u32;
@@ -292,24 +346,9 @@ impl Gs {
             PSMT4HH => TexKind::I4HH,
             _ => TexKind::C32,
         };
-        if tme && is_indexed(tpsm) && self.gpu.is_none() {
-            self.refresh_pal(tex0);
-        }
         let tw = ((tex0 >> 26) & 0xF).min(10) as u32;
         let th = ((tex0 >> 30) & 0xF).min(10) as u32;
         let cl = cx.clamp;
-        let t1 = cx.tex1;
-        let lod = if t1 & 1 != 0 {
-            sext(t1 >> 32, 12) as f32 / 16.0
-        } else {
-            (1.0 / q.abs()).log2() * (1u32 << ((t1 >> 19) & 3)) as f32
-                + sext(t1 >> 32, 12) as f32 / 16.0
-        };
-        let linear = if lod > 0.0 {
-            matches!((t1 >> 6) & 7, 1 | 4 | 5)
-        } else {
-            (t1 >> 5) & 1 != 0
-        };
         let tex = TexCtx {
             tex0,
             tws: tw,
@@ -330,7 +369,7 @@ impl Gs {
             ta0: (self.texa & 0xFF) as u32,
             ta1: ((self.texa >> 32) & 0xFF) as u32,
             aem: (self.texa >> 15) & 1 != 0,
-            linear,
+            linear: false,
         };
 
         DrawCtx {
@@ -438,7 +477,7 @@ impl Gs {
     }
 
     fn draw_triangle(&mut self, vs: [Vertex; 3]) {
-        let c = self.setup_draw(vs[2].q);
+        let mut c = self.setup_draw(vs[2].q);
         let mut p = [(0i64, 0i64); 3];
         for i in 0..3 {
             p[i] = ((vs[i].x - c.ofx) as i64, (vs[i].y - c.ofy) as i64);
@@ -452,6 +491,13 @@ impl Gs {
             p.swap(1, 2);
             vv.swap(1, 2);
             area = -area;
+        }
+        let miny = p[0].1.min(p[1].1).min(p[2].1);
+        let maxy = p[0].1.max(p[1].1).max(p[2].1);
+        let ys = ceil_div(miny, 16).max(c.sc[1] as i64);
+        let ye = floor_div(maxy, 16).min(c.sc[3] as i64);
+        if ys > ye {
+            return;
         }
         let mut at = [[0f64; 8]; 3];
         let mut zz = [0f64; 3];
@@ -487,13 +533,6 @@ impl Gs {
         };
         let zsx = zgx * 16.0;
 
-        let miny = p[0].1.min(p[1].1).min(p[2].1);
-        let maxy = p[0].1.max(p[1].1).max(p[2].1);
-        let ys = ceil_div(miny, 16).max(c.sc[1] as i64);
-        let ye = floor_div(maxy, 16).min(c.sc[3] as i64);
-        if ys > ye {
-            return;
-        }
         // Edges a->b: (xa, ya, dx, dy, bias). Inside: dx*(Py-ya) - dy*(Px-xa) - bias >= 0.
         let mut edges = [(0i64, 0i64, 0i64, 0i64, 0i64); 3];
         for (i, &(ia, ib)) in [(0usize, 1usize), (1, 2), (2, 0)].iter().enumerate() {
@@ -503,11 +542,10 @@ impl Gs {
             edges[i] = (p[ia].0, p[ia].1, dx, dy, if top_left { 0 } else { 1 });
         }
         let (x0, y0) = (p[0].0 as f64, p[0].1 as f64);
-        let pal = &self.pal;
-        let vram = &mut self.vram[..];
-        if let Some(f) = c.fast_flags().filter(|_| !self.generic_only) {
-            let s = TriSetup { at0: at[0], gx, gy, sx, z0: zz[0], zgx, zgy, zsx, x0, y0, ys, ye, edges };
-            let mut c = c;
+        if !self.generic_only {
+            // The texture cache is consulted the same way with `tri_reference`, so that both
+            // leave identical cache state.
+            let kind = c.tex.kind;
             let mut lin: &[u32] = &[];
             if c.tme {
                 if let Some(i) = self.cached_texture(&c) {
@@ -515,13 +553,21 @@ impl Gs {
                     lin = &self.texcache.entries[i].data;
                 }
             }
-            let f = if c.tex.kind == TexKind::Lin { f & !F_T32 } else { f };
-            let pal = &self.pal;
-            let vram = &mut self.vram[..];
-            let n = dispatch_flags!(f, tri_fast(&c, pal, lin, vram, &s));
-            self.prof.pixels[P_TRI] += n;
-            return;
+            if !self.tri_reference {
+                let s = TriSetup { at0: at[0], gx, gy, sx, z0: zz[0], zgx, zgy, zsx, x0, y0, ys, ye, edges };
+                let vram: &mut Vram = (&mut self.vram[..]).try_into().unwrap();
+                if let Some(n) = tri_rows(&c, &self.pal, lin, vram, &s, &mut self.tri_bufs) {
+                    count_path(2);
+                    self.prof.pixels[P_TRI] += n;
+                    return;
+                }
+                count_path(3);
+            }
+            // The reference samples the texture in VRAM.
+            c.tex.kind = kind;
         }
+        let pal = &self.pal;
+        let vram = &mut self.vram[..];
         let mut vals = [0f64; 8];
         for py in ys..=ye {
             if !c.row_ok(py as i32) {
@@ -784,98 +830,3 @@ pub(super) struct TriSetup {
     pub(super) edges: [(i64, i64, i64, i64, i64); 3],
 }
 
-/// Covered pixel range [lo, hi] of row `py` (empty if lo > hi).
-#[inline(always)]
-pub(super) fn tri_row_bounds(c: &DrawCtx, edges: &[(i64, i64, i64, i64, i64); 3], py: i64) -> (i64, i64) {
-    let py16 = py * 16;
-    let mut lo = c.sc[0] as i64;
-    let mut hi = c.sc[2] as i64;
-    for &(xa, ya, dx, dy, bias) in edges {
-        let cc = dx * (py16 - ya) + dy * xa - bias;
-        if dy == 0 {
-            if cc < 0 {
-                hi = lo - 1;
-                break;
-            }
-        } else if dy > 0 {
-            hi = hi.min(floor_div(cc, 16 * dy));
-        } else {
-            lo = lo.max(ceil_div(-cc, -16 * dy));
-        }
-    }
-    (lo, hi)
-}
-
-/// Fill a triangle with `plot_fast::<F>`; returns the number of pixels covered.
-///
-/// Attribute stepping is the same f64 sequence as the generic loop: each attribute is stepped
-/// independently, so skipping the ones `F` does not use leaves the others bit-identical.
-fn tri_fast<const F: u32>(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut [u32], s: &TriSetup) -> u64 {
-    let vram: &mut Vram = vram.try_into().unwrap();
-    let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
-    if let Some(n) = tri_span(c, pal, lin, vram, s, F) {
-        count_path(2);
-        return n;
-    }
-    count_path(3);
-    let tme = F & F_TME != 0;
-    let mut n = 0u64;
-    for py in s.ys..=s.ye {
-        if !c.row_ok(py as i32) {
-            continue;
-        }
-        let (lo, hi) = tri_row_bounds(c, &s.edges, py);
-        if lo > hi {
-            continue;
-        }
-        n += (hi - lo + 1) as u64;
-        let fx = (lo * 16) as f64 - s.x0;
-        let fy = (py * 16) as f64 - s.y0;
-        let mut vals = [0f64; 8];
-        for k in 0..8 {
-            vals[k] = s.at0[k] + s.gx[k] * fx + s.gy[k] * fy;
-        }
-        let mut z = s.z0 + s.zgx * fx + s.zgy * fy;
-        // Flat shading: the colour gradients are (signed) zeros, the values never change.
-        let flat = [cl8(vals[0]), cl8(vals[1]), cl8(vals[2]), cl8(vals[3])];
-        let fr = c.fb_swz.row(c.fbp, c.fbw, py as u32);
-        let zr = c.z_swz.row(c.zbp, c.fbw, py as u32);
-        for px in lo..=hi {
-            // Values at this pixel; step to the next one right away (the pixel may be skipped).
-            let cur = vals;
-            let zi = (z as u32).min(c.zmax);
-            if c.iip {
-                for k in 0..4 {
-                    vals[k] += s.sx[k];
-                }
-            }
-            if tme {
-                vals[5] += s.sx[5];
-                vals[6] += s.sx[6];
-                if !c.fst {
-                    vals[7] += s.sx[7];
-                }
-            }
-            z += s.zsx;
-            let za = if zuse { zr.at32(px as u32) } else { 0 };
-            if F & F_ZTEST != 0 && !ztest_fast(c, vram, za, zi) {
-                continue;
-            }
-            let col = if c.iip { [cl8(cur[0]), cl8(cur[1]), cl8(cur[2]), cl8(cur[3])] } else { flat };
-            let t = if !tme {
-                0
-            } else {
-                let (u, v) = if c.fst {
-                    (ffloor(cur[5]), ffloor(cur[6]))
-                } else {
-                    let iq = 1.0 / cur[7];
-                    (ffloor(cur[5] * iq * c.tw16), ffloor(cur[6] * iq * c.th16))
-                };
-                sample(&c.tex, pal, vram, lin, u, v)
-            };
-            let fa = fr.at32(px as u32);
-            plot_fast::<F>(c, vram, fa, za, zi, col, t);
-        }
-    }
-    n
-}

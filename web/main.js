@@ -215,6 +215,13 @@ function updateStats(s) {
   el.state.textContent = stateText(s);
   el.fps.textContent = s.fps.toFixed(1);
   el.speed.textContent = `${s.speed.toFixed(1)} %`;
+  if (s.pace) {
+    // Pacing details (clock, time per frame, lateness) as tooltip; ps2Pace for debugging.
+    window.ps2Pace = s.pace;
+    (window.ps2PaceLog || (window.ps2PaceLog = [])).push(s.pace);
+    if (window.ps2PaceLog.length > 4000) window.ps2PaceLog.shift();
+    el.speed.title = `Takt: ${s.pace.mode === 'audio' ? 'Audio' : 'Uhr'}, Frame ${s.pace.frameMs.toFixed(1)} ms (max ${s.pace.frameMax.toFixed(1)}), Verspätung ${s.pace.lateMs.toFixed(1)} ms`;
+  }
   el.pc.textContent = hex32(s.pc);
   // The IOP only runs meaningfully under a BIOS boot.
   el.iopPc.textContent = s.bios && s.hasProgram && !s.errored ? hex32(s.iopPc) : '–';

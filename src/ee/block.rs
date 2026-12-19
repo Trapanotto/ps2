@@ -2401,3 +2401,20 @@ mod tests {
         assert!(total_blocks > 10_000, "{total_blocks}");
     }
 }
+
+/// Coverage tooling (`crate::coverage`): the block interpreter's decode of one instruction
+/// word. Returns the instruction, the kind (0 plain, 1 branch, 2 terminator) and the
+/// "pure" flag.
+pub(crate) fn coverage_decode(op: u32, pc: u32) -> (Ins, u8, bool) {
+    let d = decode(op, pc);
+    let k = match d.kind {
+        Kind::Plain => 0,
+        Kind::Branch => 1,
+        Kind::Term => 2,
+    };
+    let mut ins = d.ins;
+    if d.kind == Kind::Branch {
+        ins.flags |= F_BRANCH; // `scan` sets this for every branch kind
+    }
+    (ins, k, d.pure_)
+}

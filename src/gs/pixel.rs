@@ -292,7 +292,7 @@ pub(super) fn sample_row<const LIN: bool, const T32: bool>(
     })
 }
 #[inline(always)]
-fn atest(m: u32, a: i32, aref: i32) -> bool {
+pub(super) fn atest(m: u32, a: i32, aref: i32) -> bool {
     match m {
         0 => false,
         1 => true,

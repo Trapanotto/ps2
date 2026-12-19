@@ -580,8 +580,9 @@ fn out_px(out: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn interlaced_frame_mode_doubles_lines() {
     let mut gs = display_lines_fixture();
     gs.write_priv(0x1200_0020, 3); // SMODE2: INT | FFMD
-    let mut out = Vec::new();
-    let (w, h) = gs.render_display(&mut out);
+    // A first field (no previous one to weave with) is line-doubled at its own position:
+    // even field (FIELD 0 scanned out, toggled at this vblank) on rows 2y, 2y + 1.
+    let (w, h, out) = show_field(&mut gs);
     assert_eq!((w, h), (640, 512));
     let a = [0x10, 0x20, 0x30, 0xFF];
     let b = [0x40, 0x50, 0x60, 0xFF];
@@ -596,6 +597,15 @@ fn interlaced_frame_mode_doubles_lines() {
         assert_eq!(out_px(&out, w, x, 510), c);
         assert_eq!(out_px(&out, w, x, 511), c);
     }
+    // Odd first field: line y on rows 2y + 1 and 2y + 2 (row 0 repeats line 0).
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 0); // progressive first (even field), so no field is stored
+    show_field(&mut gs);
+    gs.write_priv(0x1200_0020, 3);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..6).map(|y| out_px(&out, w, 0, y)).collect();
+    assert_eq!(col, [a, a, a, b, b, black]);
+    assert_eq!([out_px(&out, w, 0, 510), out_px(&out, w, 0, 511)], [black, c]);
 }
 
 #[test]
@@ -614,6 +624,103 @@ fn interlaced_field_mode_is_not_doubled() {
     assert_eq!(out_px(&out, w, 0, 2), black);
     assert_eq!(out_px(&out, w, 0, 255), c);
     assert_eq!(out_px(&out, w, 0, 256), black);
+}
+
+/// One displayed field: vertical blank start (FIELD toggles), then the picture.
+fn show_field(gs: &mut Gs) -> (u32, u32, Vec<u8>) {
+    gs.on_vblank(true);
+    let mut out = Vec::new();
+    let (w, h) = gs.render_display(&mut out);
+    (w, h, out)
+}
+
+/// FRAME-read interlace: each field renders a 256-line picture; the output weaves the field
+/// just scanned out with the previous one (parity from CSR.FIELD before the toggle).
+#[test]
+fn interlaced_frame_mode_weaves_fields() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 3); // SMODE2: INT | FFMD
+    let a = [0x10, 0x20, 0x30, 0xFF];
+    let b = [0x40, 0x50, 0x60, 0xFF];
+    let c = [0x70, 0x80, 0x90, 0xFF];
+    let d = [0x11, 0x22, 0x33, 0xFF];
+    let e = [0x44, 0x55, 0x66, 0xFF];
+    // First field (FIELD 0 -> 1 at this vblank: field 0 was shown): no previous field yet,
+    // so every line is doubled.
+    let field0 = gs.read_priv(0x1200_1000) >> 13 & 1;
+    assert_eq!(field0, 0);
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 512));
+    assert_eq!([out_px(&out, w, 5, 0), out_px(&out, w, 5, 1), out_px(&out, w, 5, 2)], [a, a, b]);
+    // Second field (odd): new content in lines 0 / 1; it fills the odd output rows. The even
+    // rows show the first field where it lies between this field's neighbouring lines (row 2:
+    // b between d and e), else the nearest bound (row 0, above the picture: only d).
+    sprite(&mut gs, 6, rgba(0x11, 0x22, 0x33, 0x80), 0, 0, 640, 1, 0);
+    sprite(&mut gs, 6, rgba(0x44, 0x55, 0x66, 0x80), 0, 1, 640, 2, 0);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
+    assert_eq!(col, [d, d, b, e]);
+    assert_eq!([out_px(&out, w, 5, 510), out_px(&out, w, 5, 511)], [c, c]);
+    // Third field (even again): even rows show the current lines. Row 1: the second field's
+    // d is outside [e, c] (motion), clamped per channel to e; row 3: e lies in [black, e].
+    sprite(&mut gs, 6, rgba(0x70, 0x80, 0x90, 0x80), 0, 0, 640, 1, 0);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
+    assert_eq!(col, [c, e, e, e]);
+    // A geometry change (here: progressive) drops the stored field.
+    gs.write_priv(0x1200_0020, 0);
+    show_field(&mut gs);
+    gs.write_priv(0x1200_0020, 3);
+    let (w, _, out) = show_field(&mut gs);
+    assert_eq!([out_px(&out, w, 5, 0), out_px(&out, w, 5, 1)], [c, c]);
+}
+
+/// Two read circuits blended with a fixed alpha, circuit 2 reading the same buffer one line
+/// lower (DISPFB2.DBY = 1, as GTA III's loading screens do for a flicker filter).
+#[test]
+fn two_circuits_fixed_alpha_with_dby_offset() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 1); // SMODE2: INT, FIELD read
+    // PMODE: EN1 | EN2 | MMOD, ALP = 0x80.
+    gs.write_priv(0x1200_0000, 3 | 1 << 5 | 0x80 << 8);
+    gs.write_priv(0x1200_0070, 10 << 9); // DISPFB1
+    gs.write_priv(0x1200_0090, 10 << 9 | 1u64 << 43); // DISPFB2: DBY = 1
+    let disp = |dy: u64, dh: u64| 2559u64 << 32 | dh << 44 | 3 << 23 | dy << 12 | 0x27C;
+    gs.write_priv(0x1200_0080, disp(50, 447)); // DISPLAY1
+    gs.write_priv(0x1200_00A0, disp(50, 446)); // DISPLAY2
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 448));
+    let mix = |s: [u8; 3], d: [u8; 3]| -> [u8; 4] {
+        let m = |s: u8, d: u8| ((s as u32 * 0x80 + d as u32 * (255 - 0x80)) / 255) as u8;
+        [m(s[0], d[0]), m(s[1], d[1]), m(s[2], d[2]), 0xFF]
+    };
+    let (a, b, c, k) = ([0x10, 0x20, 0x30], [0x40, 0x50, 0x60], [0x70, 0x80, 0x90], [0, 0, 0]);
+    assert_eq!(out_px(&out, w, 9, 0), mix(a, b)); // line 0 over line 1
+    assert_eq!(out_px(&out, w, 9, 1), mix(b, k)); // line 1 over line 2
+    assert_eq!(out_px(&out, w, 9, 254), mix(k, c)); // line 254 over line 255
+    assert_eq!(out_px(&out, w, 9, 255), mix(c, k));
+}
+
+/// DISPLAYn.DY: a circuit starting lower on the screen is shifted down against the other.
+#[test]
+fn two_circuits_dy_offset_shifts_circuit() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 0); // progressive
+    gs.write_priv(0x1200_0000, 3 | 1 << 5 | 0xFF << 8); // EN1 | EN2 | MMOD, ALP = 1.0
+    gs.write_priv(0x1200_0070, 10 << 9);
+    let disp = |dy: u64| 2559u64 << 32 | 255 << 44 | 3 << 23 | dy << 12;
+    gs.write_priv(0x1200_0080, disp(27)); // circuit 1 starts 2 lines below circuit 2
+    gs.write_priv(0x1200_00A0, disp(25));
+    gs.write_priv(0x1200_00E0, 0x0A0B0C); // BGCOLOR
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 256));
+    // Rows 0 / 1: circuit 1 not yet started, circuit 2 (lines 0, 1) shows through.
+    assert_eq!(out_px(&out, w, 3, 0), [0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 1), [0x40, 0x50, 0x60, 0xFF]);
+    // Row 2: circuit 1 line 0 (alpha 1.0).
+    assert_eq!(out_px(&out, w, 3, 2), [0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 3), [0x40, 0x50, 0x60, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 4), [0, 0, 0, 0xFF]);
 }
 
 // ---- fast pipeline vs generic pipeline ----------------------------------------------------
@@ -1181,4 +1288,256 @@ fn download_sees_earlier_draws_only() {
     let q = gs.download_read();
     assert_eq!(q as u32, u32::from_le_bytes([10, 20, 30, 40]));
     assert_eq!(px(&gs, 0, 0), u32::from_le_bytes([99, 99, 99, 99]));
+}
+
+// ---- triangle row pipeline vs per-pixel reference -----------------------------------------
+
+/// Rounds of `triangle_rows_match_reference` (environment `TRI_DIFF_ROUNDS`).
+fn tri_diff_rounds() -> u64 {
+    std::env::var("TRI_DIFF_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3000)
+}
+
+/// One random triangle vertex list for `triangle_rows_match_reference`: (x, y) in 1/16 pixel
+/// relative to the drawing offset.
+fn tri_diff_vertices(r: &mut Rng, n: usize) -> Vec<(i64, i64)> {
+    let class = r.below(12);
+    let (cx, cy) = (r.below(420 * 16) as i64 - 20 * 16, r.below(340 * 16) as i64 - 20 * 16);
+    let (sx, sy): (i64, i64) = match class {
+        0 => (2 * 16, 2 * 16),         // sub-pixel / tiny
+        1..=3 => (24 * 16, 24 * 16),   // small
+        4..=7 => (150 * 16, 150 * 16), // medium
+        8 | 9 => (3 * 16, 60 * 16),    // thin and tall
+        _ => (1500 * 16, 1500 * 16),   // huge (also far outside the scissor)
+    };
+    let mut v: Vec<(i64, i64)> = (0..n)
+        .map(|_| (cx + r.below(2 * sx as u64) as i64 - sx, cy + r.below(2 * sy as u64) as i64 - sy))
+        .collect();
+    if class == 9 {
+        // Slanted sliver: long thin triangles (rows far apart at x far apart).
+        let dy = r.below(120 * 16) as i64 - 60 * 16;
+        // Often along the direction in which narrow buffers repeat (x - 64 * width per 32 rows).
+        let dx = if r.below(2) == 0 { r.below(300 * 16) as i64 - 150 * 16 } else { -dy * [2, 4, 12][r.below(3) as usize] };
+        v[1] = (v[0].0 + dx, v[0].1 + dy);
+        v[2] = (v[1].0 + r.below(6 * 16) as i64 - 3 * 16, v[1].1 + r.below(6 * 16) as i64 - 3 * 16);
+    }
+    match r.below(12) {
+        // Degenerate: two equal vertices, or collinear.
+        0 => v[1] = v[0],
+        1 => v[2] = ((v[0].0 + v[1].0) / 2, (v[0].1 + v[1].1) / 2),
+        // Axis-aligned edges on pixel centres (fill rule of horizontal / vertical edges).
+        2 => {
+            v[1].1 = v[0].1;
+            v[2].0 = v[0].0;
+            for p in v.iter_mut() {
+                p.0 &= !15;
+                p.1 &= !15;
+            }
+        }
+        // Vertices on the pixel grid.
+        3 => {
+            for p in v.iter_mut() {
+                p.0 &= !15;
+                p.1 &= !15;
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+/// Random drawing states x random triangles (lists, strips with shared edges, fans; tiny,
+/// degenerate, clipped and huge ones): the row pipeline (`tri`) must leave exactly the VRAM (frame,
+/// Z) and texture-cache state of the per-pixel reference loop (`Gs::tri_reference`), and the VRAM
+/// of the generic pipeline (`Gs::generic_only`).
+#[test]
+fn triangle_rows_match_reference() {
+    let mut r = Rng(0x2545_F491_4F6C_DD1D);
+    let mut gs = [setup(), setup(), setup()];
+    gs[1].tri_reference = true;
+    gs[2].generic_only = true;
+    // Textures (blocks): CT32 128x128 at 0x2000, CT16 64x64 at 0x2400, PSMT8 128x128 at 0x2800,
+    // PSMT4 128x128 at 0x2C00, CLUTs at 0x3000 (CT32) / 0x3040 (CT16), CT32 256x256 (too large
+    // for the texture cache) at 0x3400.
+    let bytes = |r: &mut Rng, n: usize| (0..n).map(|_| r.next() as u8).collect::<Vec<u8>>();
+    let tex: Vec<(u64, u64, u64, u64, Vec<u8>)> = vec![
+        (0x2000, 2, PSMCT32 as u64, 128, bytes(&mut r, 128 * 128 * 4)),
+        (0x2400, 1, PSMCT16 as u64, 64, bytes(&mut r, 64 * 64 * 2)),
+        (0x2800, 2, PSMT8 as u64, 128, bytes(&mut r, 128 * 128)),
+        (0x2C00, 2, PSMT4 as u64, 128, bytes(&mut r, 128 * 64)),
+        (0x3000, 1, PSMCT32 as u64, 16, bytes(&mut r, 16 * 16 * 4)),
+        (0x3040, 1, PSMCT16 as u64, 16, bytes(&mut r, 16 * 16 * 2)),
+        (0x3400, 4, PSMCT32 as u64, 256, bytes(&mut r, 256 * 256 * 4)),
+    ];
+    // Some content in frame and Z areas.
+    let junk = bytes(&mut r, 384 * 320 * 4);
+    for g in gs.iter_mut() {
+        for (bp, bw, psm, w, d) in &tex {
+            upload(g, *bp, *bw, *psm, *w, *w, d);
+        }
+        upload(g, 0, 6, PSMCT32 as u64, 384, 320, &junk);
+        upload(g, 0x800, 6, PSMCT32 as u64, 384, 320, &junk);
+    }
+    let rounds = tri_diff_rounds();
+    let mut drawn = 0u64;
+    for round in 0..rounds {
+        let mut regs: Vec<(u8, u64)> = Vec::new();
+        // Frame: usually at 0 (or inside a texture: render to texture), width 6.
+        let fpsm = [PSMCT32, PSMCT32, PSMCT24, PSMCT16, PSMCT16S][r.below(5) as usize] as u64;
+        // Sometimes inside a texture, or at the end of VRAM (rows wrap around).
+        let fbp = match r.below(40) {
+            0 | 1 => [0x2000u64, 0x2400, 0x3400][r.below(3) as usize] >> 5,
+            2 => 0x3F00 >> 5,
+            _ => 0,
+        };
+        // A narrow buffer: wider triangles wrap into the page row below.
+        let fbw = [1u64, 2, 6, 6, 6, 6][r.below(6) as usize];
+        let fbmsk = match r.below(8) {
+            0 => r.next() & 0xFFFF_FFFF,
+            1 => 0xFF00_0000,
+            _ => 0,
+        };
+        regs.push((FRAME_1, fbp | fbw << 16 | fpsm << 24 | fbmsk << 32));
+        let zpsm = [0u64, 1, 2, 10][r.below(4) as usize];
+        let zbp = if r.below(30) == 0 { fbp } else { 0x800 >> 5 };
+        regs.push((ZBUF_1, zbp | zpsm << 24 | (r.below(3) == 0) as u64 * (1 << 32)));
+        let mut test = 0u64;
+        if r.below(3) == 0 {
+            test |= 1 | r.below(8) << 1 | r.below(256) << 4 | r.below(4) << 12;
+        }
+        if r.below(6) == 0 {
+            test |= 1 << 14 | r.below(2) << 15;
+        }
+        if r.below(4) != 0 {
+            test |= 1 << 16 | [0u64, 1, 2, 2, 3, 3][r.below(6) as usize] << 17;
+        }
+        regs.push((TEST_1, test));
+        regs.push((ALPHA_1, r.below(256) | r.below(256) << 32));
+        regs.push((0x49, (r.below(5) == 0) as u64)); // PABE
+        regs.push((0x46, (r.below(4) != 0) as u64)); // COLCLAMP
+        regs.push((0x4A, (r.below(5) == 0) as u64)); // FBA_1
+        regs.push((0x45, r.below(2))); // DTHE
+        regs.push((0x44, r.next())); // DIMX
+        regs.push((0x3D, r.below(1 << 24))); // FOGCOL
+        regs.push((0x3B, r.below(256) | r.below(2) << 15 | r.below(256) << 32)); // TEXA
+        regs.push((0x22, if r.below(10) == 0 { 2 + r.below(2) } else { 0 })); // SCANMSK
+        let sc = if r.below(3) == 0 {
+            let (x0, y0) = (r.below(380), r.below(316));
+            scissor(x0, y0, (x0 + r.below(200)).min(383), (y0 + r.below(200)).min(319))
+        } else if r.below(20) == 0 {
+            scissor(0, 0, 2047, 2047)
+        } else {
+            scissor(0, 0, 383, 319)
+        };
+        regs.push((SCISSOR_1, sc));
+        let (ofx, ofy) = if r.below(2) == 0 { (0, 0) } else { ((2048 - 192) * 16, (2048 - 160) * 16) };
+        regs.push((XYOFFSET_1, ofx | ofy << 32));
+        // Texture.
+        let k = r.below(7);
+        let (tbp, tbw, tpsm, tw) = match k {
+            0 => (0x2000u64, 2u64, PSMCT32 as u64, 7u64),
+            1 => (0x2000, 2, PSMCT24 as u64, 7),
+            2 => (0x2400, 1, PSMCT16 as u64, 6),
+            3 => (0x2800, 2, PSMT8 as u64, 7),
+            4 => (0x2C00, 2, PSMT4 as u64, 7),
+            5 => (0x3400, 4, PSMCT32 as u64, 8),
+            _ => (0x2000, 2, PSMCT32 as u64, 4 + r.below(4)),
+        };
+        let th = if r.below(4) == 0 { tw - 1 } else { tw };
+        let (cbp, cpsm) = if r.below(2) == 0 { (0x3000u64, 0u64) } else { (0x3040, PSMCT16 as u64) };
+        let tex0 = tbp | tbw << 14 | tpsm << 20 | tw << 26 | th << 30 | r.below(2) << 34 | r.below(4) << 35 | cbp << 37 | cpsm << 51 | 1 << 61;
+        regs.push((TEX0_1, tex0));
+        let tex1 = r.below(2) | r.below(4) << 19 | r.below(2) << 5 | r.below(6) << 6 | (r.below(64) << 32);
+        regs.push((0x14, tex1));
+        let (wms, wmt) = (r.below(4), r.below(4));
+        let lim = |r: &mut Rng, sz: u64| {
+            let (a, b) = (r.below(1 << sz), r.below(1 << sz));
+            (a.min(b), a.max(b))
+        };
+        let (minu, maxu) = lim(&mut r, tw);
+        let (minv, maxv) = lim(&mut r, th);
+        regs.push((0x08, wms | wmt << 2 | minu << 4 | maxu << 14 | minv << 24 | maxv << 34));
+        let kind = [3u64, 4, 5][r.below(3) as usize];
+        let fst = r.below(2);
+        let prim = kind | r.below(2) << 3 | r.below(3).min(1) << 4 | (r.below(4) == 0) as u64 * (1 << 5) | r.below(2) << 6 | fst << 8;
+        regs.push((PRIM, prim));
+        let n = if kind == 3 { 3 } else { 3 + r.below(5) as usize };
+        let zbits = match zpsm {
+            0 => 32,
+            1 => 24,
+            _ => 16,
+        };
+        for (x, y) in tri_diff_vertices(&mut r, n) {
+            let q = match r.below(10) {
+                0 => -(0.5 + r.below(100) as f32 / 50.0),
+                1 => r.below(4) as f32 * 1e-3,
+                _ => 0.2 + r.below(1000) as f32 / 400.0,
+            };
+            regs.push((RGBAQ, rgba(r.next() as u8, r.next() as u8, r.next() as u8, r.next() as u8) & 0xFFFF_FFFF | (q.to_bits() as u64) << 32));
+            let s = (r.below(3000) as f32 - 1000.0) / 1000.0 * q;
+            let t = (r.below(3000) as f32 - 1000.0) / 1000.0 * q;
+            regs.push((0x02, s.to_bits() as u64 | (t.to_bits() as u64) << 32));
+            regs.push((UV, r.below(0x4000) | r.below(0x4000) << 16));
+            let z = if r.below(3) == 0 { r.next() & 0xFFFF_FFFF } else { r.below(1 << zbits) };
+            let xy = ((x + ofx as i64).clamp(0, 0xFFFF) as u64) | ((y + ofy as i64).clamp(0, 0xFFFF) as u64) << 16;
+            if r.below(4) == 0 {
+                regs.push((0x04, xy | (z & 0xFF_FFFF) << 32 | r.below(256) << 56)); // XYZF2
+            } else {
+                regs.push((XYZ2, xy | z << 32));
+            }
+        }
+        let pk = ad(&regs);
+        let p0 = gs[0].prof.pixels[super::prof::P_TRI];
+        for g in gs.iter_mut() {
+            g.gif_transfer(&pk);
+        }
+        drawn += gs[0].prof.pixels[super::prof::P_TRI] - p0;
+        let diff = |a: &Gs, b: &Gs| a.vram.iter().zip(b.vram.iter()).position(|(x, y)| x != y);
+        if let Some(i) = diff(&gs[0], &gs[1]) {
+            panic!("round {round}: vram differs from the reference at word {i:#x}: {:08x} vs {:08x}; regs {regs:x?}", gs[0].vram[i], gs[1].vram[i]);
+        }
+        if let Some(i) = diff(&gs[0], &gs[2]) {
+            panic!("round {round}: vram differs from the generic pipeline at word {i:#x}: {:08x} vs {:08x}; regs {regs:x?}", gs[0].vram[i], gs[2].vram[i]);
+        }
+        assert!(
+            gs[0].texcache.page_stamp == gs[1].texcache.page_stamp && gs[0].texcache.write_seq == gs[1].texcache.write_seq,
+            "round {round}: texture cache state differs"
+        );
+    }
+    let pc = |i: usize| super::prof::PATHS[i].load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("triangle_rows_match_reference: {rounds} rounds, {drawn} pixels; row pipeline / declined (all tests so far): {} / {}", pc(2), pc(3));
+    // The run must actually draw (a sanity check on the generator).
+    assert!(drawn > rounds * 200, "only {drawn} pixels drawn");
+}
+
+/// Narrow buffers repeat every 32 rows 64 pixels further left: slanted slivers along that
+/// direction cover pixels of distinct rows with the same frame and Z address. The row pipeline
+/// must keep the reference order for them (depth test after the depth write of the earlier row).
+#[test]
+fn triangle_rows_aliasing_rows_match_reference() {
+    let mut r = Rng(0x5DEE_CE66_D1CE_4E5B);
+    let mut gs = [setup(), setup()];
+    gs[1].tri_reference = true;
+    for round in 0..400 {
+        let fbw = 1 + r.below(2);
+        let mut regs = vec![
+            (FRAME_1, fbw << 16),
+            (ZBUF_1, 0x800 >> 5),
+            (TEST_1, 1 << 16 | (2 + r.below(2)) << 17),
+            (SCISSOR_1, scissor(0, 0, 383, 319)),
+            (PRIM, 3 | 0x08),
+        ];
+        let (x, y) = (100 + r.below(150) as i64, 10 + r.below(200) as i64);
+        let dy = 32 + r.below(40) as i64;
+        let dx = -dy * 2 * fbw as i64;
+        let vs = [(x * 16, y * 16), ((x + dx) * 16, (y + dy) * 16), ((x + dx) * 16 + 40, (y + dy) * 16 - 20)];
+        for (vx, vy) in vs {
+            regs.push((RGBAQ, rgba(r.next() as u8, r.next() as u8, r.next() as u8, 0x80)));
+            regs.push((XYZ2, (vx.max(0) as u64) | (vy.max(0) as u64) << 16 | (r.below(1 << 20) << 32)));
+        }
+        let pk = ad(&regs);
+        for g in gs.iter_mut() {
+            g.gif_transfer(&pk);
+        }
+        assert!(gs[0].vram == gs[1].vram, "round {round}: vram differs from the reference");
+    }
 }

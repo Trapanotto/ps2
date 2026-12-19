@@ -33,6 +33,8 @@ fn main() {
     let mut secs = 0f64;
     let mut bytes = 0u64;
     let mut max_ops = 0usize;
+    let mut pkg_hash = 0xcbf29ce484222325u64;
+    let fold = |h: u64, b: &[u8]| b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
     println!("frames      ms/frame batches  ops   prims  tilerefs states  upKB  pkgKB  split: feedback war mapping op | self-fb readbacks");
     while n < frames {
         let t = Instant::now();
@@ -44,6 +46,12 @@ fn main() {
             break;
         }
         secs += el;
+        for v in [&g.ops, &g.prims, &g.states, &g.tiles, &g.index] {
+            for w in v.iter() {
+                pkg_hash = fold(pkg_hash, &w.to_le_bytes());
+            }
+        }
+        pkg_hash = fold(pkg_hash, &g.upload);
         bytes += (g.prims.len() + g.states.len() + g.tiles.len() + g.index.len() + g.ops.len()) as u64 * 4 + g.upload.len() as u64;
         max_ops = max_ops.max(g.ops.len() / OP_WORDS);
         g.consumed();
@@ -78,4 +86,5 @@ fn main() {
             max_ops = 0;
         }
     }
+    println!("package hash {pkg_hash:016x}");
 }
