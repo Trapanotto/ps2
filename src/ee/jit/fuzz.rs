@@ -50,6 +50,9 @@ const SAFE_WORDS: [u32; 8] = [
 /// Random program of `N` instructions plus `j BASE; nop`.
 fn program(rnd: &mut Rng) -> Vec<u32> {
     let mut prog = Vec::new();
+    // One program in four is MMI-heavy (about 60 % of the picks), so that each of the
+    // ~190 MMI / SA encodings is exercised often enough with chained edge values.
+    let heavy = rnd.next() % 4 == 0;
     while prog.len() < N as usize {
         let k = prog.len() as u32;
         let r = rnd.next();
@@ -57,7 +60,7 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
         let rs = (r >> 16) as u32 % 32;
         let rt = (r >> 24) as u32 % 32;
         let imm = (r >> 32) as i32 as i16 as i32;
-        match r % 17 {
+        match if heavy && (r >> 61) < 5 { 15 } else { r % 17 } {
             0 | 1 => {
                 const F: [u32; 37] = [
                     0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18,
@@ -193,9 +196,9 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
                     let x = 3 + (r >> 40) as u32 % 6;
                     prog.push(i(0x1E, 1, x, (EDGE - DATA) as i32 + 16 * ((r >> 48) as i32 % 32)));
                 }
-                prog.push(mmi_op(rnd.next()));
+                prog.push(mmi_pick(rnd));
                 if (r >> 52) % 3 == 0 {
-                    prog.push(mmi_op(rnd.next()));
+                    prog.push(mmi_pick(rnd));
                 }
             }
             _ => prog.push(0),
@@ -274,6 +277,34 @@ fn mmi_op(r: u64) -> u32 {
         14 if (r >> 50) & 1 == 0 => (rs << 21) | 0x29,                             // mtsa
         14 => (rd << 11) | 0x28,                                                   // mfsa
         _ => w(0x28, 0x1B),                                                        // qfsrv
+    }
+}
+
+/// An MMI / SA instruction. While a deliberately broken MMI translation is selected
+/// (`emit::BREAK_MMI`, fuzzer self-check), half of the picks are instructions it affects.
+fn mmi_pick(rnd: &mut Rng) -> u32 {
+    let k = crate::ee::jit::emit::BREAK_MMI.load(core::sync::atomic::Ordering::Relaxed);
+    let w = mmi_op(rnd.next());
+    if k == 0 || rnd.next() % 2 == 0 {
+        return w;
+    }
+    (0..4000).map(|_| mmi_op(rnd.next())).find(|&w| affected(k, w)).unwrap_or(w)
+}
+
+/// Whether broken MMI variant `k` changes instruction `w`.
+fn affected(k: u32, w: u32) -> bool {
+    let (f, sub) = (w & 0x3F, (w >> 6) & 31);
+    let mmi = w >> 26 == 0x1C;
+    match k {
+        1 => mmi && f == 0x28 && sub == 0x18,                           // PADDUB
+        2 => mmi && f == 0x08 && matches!(sub, 0x10 | 0x11),            // PADDSW / PSUBSW
+        3 => mmi && f == 0x28 && sub == 0x1B,                           // QFSRV
+        4 => mmi && f == 0x00,                                          // MADD
+        5 => mmi && (matches!(f, 0x1A | 0x1B) || (matches!(f, 0x09 | 0x29) && sub == 0x0D) || (f == 0x09 && sub == 0x1D)),
+        6 => mmi && f == 0x30 && sub == 2,                              // PMFHL.SLW
+        7 => mmi && f == 0x09 && sub == 0x15,                           // PHMSBH
+        8 => w >> 26 == 1 && matches!((w >> 16) & 31, 0x18 | 0x19),     // MTSAB / MTSAH
+        _ => false,
     }
 }
 
