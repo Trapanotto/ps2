@@ -307,6 +307,10 @@ fn main() {
     // --float accurate|fast: float mode of the EE FPU and the VUs (`System::set_float_accurate`).
     let mut float_accurate = false;
     let mut mc_trace: Option<usize> = None;
+    // --gs loop|sync|async: split GS (gs::stream): back end in-process through the stream,
+    // on a thread returning every picture, or on a thread pipelined (pictures and their
+    // hashes are taken from the back end at the end).
+    let mut gs_split: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -387,6 +391,7 @@ fn main() {
             // --mc-trace <n>: print the first n SIO2 transfers (pad / card) at the end.
             "--mc-trace" => mc_trace = args.next().and_then(|s| s.parse().ok()),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+            "--gs" => gs_split = args.next(),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
         }
@@ -404,6 +409,14 @@ fn main() {
     sys.fast_boot.enabled = fastboot;
     sys.fast_boot.debug_break = ee_break;
     sys.set_float_accurate(float_accurate);
+    let gs_async = gs_split.as_deref() == Some("async");
+    match gs_split.as_deref() {
+        None => {}
+        Some("loop") => sys.bus.gs.set_remote(Some(ps2_core::gs::stream::LoopLink::new())),
+        Some("sync") => sys.bus.gs.set_remote(Some(ps2_core::gs::stream::ThreadLink::spawn(true, 0, false))),
+        Some("async") => sys.bus.gs.set_remote(Some(ps2_core::gs::stream::ThreadLink::spawn(false, 1, true))),
+        Some(m) => panic!("--gs {m}: expected loop, sync or async"),
+    }
     let disc = disc_path.as_ref().map(|p| ps2_core::disc::Disc::open(std::path::Path::new(p)).unwrap_or_else(|e| panic!("disc: {e}")));
     let mut disc = disc;
     if let Some(d) = &disc {
@@ -565,7 +578,7 @@ fn main() {
                 );
             }
         }
-        if fbhash_every > 0 && (f + 1) % fbhash_every == 0 {
+        if fbhash_every > 0 && (f + 1) % fbhash_every == 0 && !gs_async {
             println!("fbhash frame {}: {:016x}", f + 1, fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
         }
         if every > 0 && (f + 1) % every == 0 {
@@ -580,6 +593,29 @@ fn main() {
             );
             print_gs(&sys);
             write_png(&out_dir.join(format!("frame_{:05}.png", f + 1)), &sys);
+        }
+    }
+    let wall_emu = t0.elapsed().as_secs_f64();
+    if let Some(st) = sys.bus.gs.remote_stats() {
+        let back = sys.bus.gs.remote_finish().expect("GS back end");
+        let wall = t0.elapsed().as_secs_f64();
+        let ts = ps2_core::gs::stream::thread_last_stats();
+        let n = frames.max(1) as f64;
+        println!(
+            "--- split GS: {} stream bytes ({:.0} KiB/frame), {} downloads ({} host yields), back end {} frames | emulation thread {:.2} ms/frame (waited {:.2}) | GS thread busy {:.2} ms/frame | drain {:.1} ms",
+            st.bytes, st.bytes as f64 / 1024.0 / n, st.downloads, st.yields, back.frames,
+            wall_emu * 1e3 / n, ts.wait_ns as f64 / 1e6 / n, ts.busy_ns as f64 / 1e6 / n, (wall - wall_emu) * 1e3
+        );
+        if gs_async {
+            if let Some(h) = &back.hashes {
+                for (i, x) in h.iter().enumerate() {
+                    if fbhash_every > 0 && (i as u32 + 1) % fbhash_every == 0 {
+                        println!("fbhash frame {}: {:016x}", i + 1, x);
+                    }
+                }
+            }
+            sys.fb = back.fb.clone();
+            (sys.fb_width, sys.fb_height) = back.fb_size;
         }
     }
     let wall = t0.elapsed().as_secs_f64();

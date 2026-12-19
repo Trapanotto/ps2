@@ -9,6 +9,7 @@
 //! - `draw`: vertex queue, primitive setup and rasterization.
 //! - `pixel`: per-pixel pipeline (texturing, fog, tests, blending, framebuffer writes).
 //! - `display`: PCRTC merge circuit.
+//! - `stream`: front / back split (GS work on another thread), stream format and links.
 
 mod display;
 mod draw;
@@ -21,6 +22,7 @@ mod texcache;
 mod regs;
 pub mod replay;
 mod span;
+pub mod stream;
 mod transfer;
 mod tri;
 pub mod vram;
@@ -164,6 +166,9 @@ pub struct Gs {
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
     pub gpu: Option<Box<gpu::GpuRec>>,
+    /// Split GS: this instance is only the front end; drawing happens in a back end fed
+    /// through a byte stream (see the stream module).
+    remote: stream::RemoteSlot,
 }
 
 impl Default for Gs {
@@ -192,6 +197,7 @@ impl Gs {
             tri_bufs: tri::Bufs::default(),
             texcache: texcache::TexCache::default(),
             gpu: None,
+            remote: stream::RemoteSlot::default(),
             busdir: 0,
             siglblid: 0,
             irq_pending: false,
@@ -304,6 +310,9 @@ impl Gs {
             r.extend_from_slice(&val.to_le_bytes());
         }
         self.stats[STAT_PRIV_WRITES] += 1;
+        if let Some(r) = &mut self.remote.0 {
+            r.priv_write(addr, val);
+        }
         match addr & 0x1FF8 {
             0x1000 => self.write_csr(val as u32),
             0x1010 => self.write_imr(val as u32),
@@ -387,6 +396,9 @@ impl Gs {
             r.extend_from_slice(&(data.len() as u32).to_le_bytes());
             r.extend_from_slice(data);
         }
+        if self.remote.0.is_some() {
+            return self.front_gif(path, data);
+        }
         if path != self.gif_path {
             self.gif_saved[self.gif_path] = self.gif;
             self.gif = self.gif_saved[path];
@@ -419,6 +431,9 @@ impl Gs {
     /// Vertical blank start (`true`) / end (`false`).
     pub fn on_vblank(&mut self, start: bool) {
         if start {
+            if let Some(r) = &mut self.remote.0 {
+                r.vblank();
+            }
             self.field = !self.field;
             self.raise(CSR_VSINT);
         }
@@ -434,6 +449,9 @@ impl Gs {
     pub fn render_display(&mut self, out: &mut Vec<u8>) -> (u32, u32) {
         if let Some(r) = &mut self.rec {
             r.push(REC_FRAME);
+        }
+        if self.remote.0.is_some() {
+            return self.front_show(out);
         }
         if self.gpu.is_some() {
             return self.gpu_display();

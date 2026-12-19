@@ -7,7 +7,7 @@ use crate::system::System;
 
 static SYS: Mutex<Option<System>> = Mutex::new(None);
 
-fn with<R>(f: impl FnOnce(&mut System) -> R) -> R {
+pub(crate) fn with<R>(f: impl FnOnce(&mut System) -> R) -> R {
     let mut g = SYS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(System::new))
 }

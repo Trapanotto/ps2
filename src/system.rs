@@ -266,7 +266,10 @@ impl System {
         let fast_boot = self.fast_boot.enabled;
         let fa = self.ee.float_accurate;
         let debug_break = self.fast_boot.debug_break;
-        *self = Self::new();
+        let mut fresh = Self::new();
+        // A split GS keeps its back end, which is reset through the stream.
+        self.bus.gs.move_remote_to(&mut fresh.bus.gs);
+        *self = fresh;
         let n = &mut self.ee.jit;
         (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
         self.bus.vu1.jit.enabled = vu1_jit;
@@ -451,7 +454,9 @@ impl System {
         // WebGPU renderer: a slice may request a VRAM readback; then this returns early and the
         // next call continues the same frame (see gs::gpu).
         // A GS local->host transfer ends the slice; a waiting VIF1 DMA continues after it.
-        if !self.bus.gs.take_resume() {
+        // Split GS (gs::stream): a local->host transfer that waits for the back end does the
+        // same unless the link can block.
+        if !self.bus.gs.take_resume_any() {
             self.frame_done = false;
         }
         loop {
@@ -460,7 +465,7 @@ impl System {
                 break;
             }
             self.run_slice();
-            if self.bus.gs.wants_yield() {
+            if self.bus.gs.must_yield() {
                 return;
             }
         }
