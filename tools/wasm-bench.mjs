@@ -1,7 +1,8 @@
 // WASM timing and JIT verification under Node.
 //
 //   node tools/wasm-bench.mjs <ps2_core.wasm> loops [reps]     throughput workloads (integer, load/store,
-//        FPU, COP2; fixed work with a checksum), VU1 micro program, demo; JIT off/on
+//        FPU, COP2, MMI, 128-bit copy; fixed work with a checksum), VU1 micro program, demo; JIT off/on
+//        (ONLY=mmi,copy128 runs just the named workloads)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> vu1 [reps]       only the VU1 workload (ns per pair)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> bios <bios.bin> [frames] [reps]
 //        BIOS boot, ms per 50-frame segment, JIT off/on interleaved (`reps` runs each)
@@ -104,7 +105,8 @@ const R = (f, rs, rt, rd, sa = 0) => (rs << 21 | rt << 16 | rd << 11 | sa << 6 |
 const I = (op, rs, rt, imm) => (op << 26 | rs << 21 | rt << 16 | (imm & 0xffff)) >>> 0;
 const F = (f, ft, fs, fd) => (0x11 << 26 | 0x10 << 21 | ft << 16 | fs << 11 | fd << 6 | f) >>> 0;
 const V = (f, ft, fs, fd, dest = 0xf) => (0x12 << 26 | 1 << 25 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f) >>> 0;
-const [T0, T1, T2, T3, T4, T5, S0, S1, S2, S4, T9] = [8, 9, 10, 11, 12, 13, 16, 17, 18, 20, 25];
+const M = (f, sub, rs, rt, rd, sa = sub) => (0x1c << 26 | rs << 21 | rt << 16 | rd << 11 | sa << 6 | f) >>> 0;
+const [T0, T1, T2, T3, T4, T5, T6, T7, S0, S1, S2, S3, S4, S5, T8, T9] = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25];
 const BUF = 0x300000;
 // Common prologue: t9 = iterations, s4 = buffer, s1 = s4, seeds in t0..t3.
 const prologue = (n) => [I(0x0f, 0, T9, n >>> 16), I(0x0d, T9, T9, n & 0xffff), I(0x0f, 0, S4, BUF >>> 16), R(0x21, S4, 0, S1),
@@ -139,6 +141,19 @@ const WORKLOADS = [
     (0x12 << 26 | 5 << 21 | T0 << 16 | 7 << 11) >>> 0], [
     I(0x36, S1, 1, 0), V(0x3c, 1, 4, 0x06), V(0x3d, 1, 5, 0x02), V(0x3e, 1, 6, 0x02), V(0x0b, 1, 7, 2),
     V(0x28, 3, 2, 3), I(0x3e, S1, 3, 16), V(0x2c, 2, 1, 8, 0x8), I(0x09, S2, S2, 32), I(0x0c, S2, S2, 0xfe0), R(0x21, S4, S2, S1)])],
+  // MMI, motion-compensation-like: widen bytes to halfwords, add a residual, clamp to
+  // 0..255, pack, saturating byte add, funnel shift; lq / sq on the buffer
+  ['mmi', 2_000_000, (n) => loop([...prologue(n), I(0x09, 0, T4, 0xff), M(0x29, 0x1b, 0, T4, T4), M(0x09, 0x0e, T4, T4, T4)], [
+    I(0x1e, S1, T0, 0), I(0x1e, S1, T1, 16), M(0x08, 0x1a, 0, T0, T2), M(0x28, 0x1a, 0, T0, T3), M(0x08, 0x04, T2, T1, T2),
+    M(0x08, 0x04, T3, T1, T3), M(0x08, 0x07, T2, 0, T2), M(0x08, 0x07, T3, 0, T3), M(0x28, 0x07, T2, T4, T2), M(0x28, 0x07, T3, T4, T3),
+    M(0x08, 0x1b, T3, T2, T5), M(0x28, 0x18, T5, T0, T6), M(0x08, 0x00, T7, T6, T7), M(0x36, 0, 0, T7, T8, 3),
+    I(0x01, S2, 0x18, 5), M(0x28, 0x1b, T8, T6, T8), I(0x1f, S1, T6, 0), I(0x1f, S1, T8, 16),
+    I(0x09, S2, S2, 32), I(0x0c, S2, S2, 0xfe0), R(0x21, S4, S2, S1)])],
+  // 128-bit copy loop (context save / restore, memcpy): four lq, four sq
+  ['copy128', 2_000_000, (n) => loop([...prologue(n), I(0x09, 0, S5, 0x800), R(0x21, S1, S5, S3)], [
+    I(0x1e, S1, T0, 0), I(0x1e, S1, T1, 16), I(0x1e, S1, T2, 32), I(0x1e, S1, T3, 48),
+    I(0x1f, S3, T0, 0), I(0x1f, S3, T1, 16), I(0x1f, S3, T2, 32), I(0x1f, S3, T3, 48),
+    I(0x09, S2, S2, 64), I(0x0c, S2, S2, 0x7c0), R(0x21, S4, S2, S1), R(0x21, S1, S5, S3)])],
 ];
 
 async function workRun(build, n, jitOn) {
@@ -203,7 +218,10 @@ if (cmd === 'vu1') {
   await vu1Bench(Number(rest[0] || 3));
 } else if (cmd === 'loops') {
   const reps = Number(rest[0] || 3);
+  // ONLY=name,...: just these workloads (no VU1 / demo).
+  const only = process.env.ONLY ? process.env.ONLY.split(",") : null;
   for (const [name, n, build] of WORKLOADS) {
+    if (only && !only.includes(name)) continue;
     const off = [], on = [];
     let a, b;
     for (let r = 0; r < reps; r++) {
@@ -215,6 +233,7 @@ if (cmd === 'vu1') {
     const ok = a.sum === b.sum ? `checksum ${a.sum}` : `CHECKSUM MISMATCH off ${a.sum} on ${b.sum}`;
     console.log(`${name.padEnd(10)} ns/instr  off ${fmt(off)}  on ${fmt(on)}  speed-up ${(stats(off).min / stats(on).min).toFixed(2)}x | ${ok}, ${b.frames} frames, loop skips ${b.x.ps2_jit_stat(30)} idle ${b.x.ps2_jit_stat(29)} | ${jitSummary(b.x)}`);
   }
+  if (only) process.exit(0);
   await vu1Bench(reps);
   const off = [], on = [];
   let last;

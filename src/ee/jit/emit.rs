@@ -11,7 +11,10 @@ use super::wasm::{op::*, Func, Label, F64, I32, I64, V128};
 use super::{off, PBlock, Plan};
 
 mod cop2;
+mod mmi;
 pub use cop2::BREAK_COP2;
+pub(crate) use mmi::is_sa_op;
+pub use mmi::{BREAK_MMI, INLINE as MMI_INLINE};
 
 /// Exit kinds written to `Ee::jio.kind`.
 pub const K_PLAIN: u32 = 0;
@@ -144,7 +147,7 @@ fn kind(i: &Ins) -> Kind {
         H::h_generic => {
             if i.flags & F_MEM != 0 && matches!(i.op >> 26, 0x1A | 0x1B | 0x22 | 0x26 | 0x2A | 0x2C | 0x2D | 0x2E) {
                 Kind::Inline
-            } else if is_bc1(i.op) {
+            } else if is_bc1(i.op) || (mmi::enabled() && (mmi::is_sa_op(i.op) || mmi::is_mtc0_plain(i.op))) {
                 Kind::Inline
             } else {
                 Kind::Call
@@ -155,9 +158,11 @@ fn kind(i: &Ins) -> Kind {
             _ if fpu_inline(i.op).is_some() => Kind::Inline,
             _ => Kind::Fpu,
         },
+        H::h_mmi if mmi::enabled() => Kind::Inline,
         H::h_mmi => Kind::Mmi,
         H::h_cop2 if cop2::decode(i.op).is_some() => Kind::Inline,
         H::h_lqc2 | H::h_sqc2 => Kind::Inline,
+        H::h_mfc0 if mmi::enabled() && mmi::is_mfc0_plain(i.op) => Kind::Inline,
         H::h_cop2 | H::h_mfc0 => Kind::Call,
         _ => Kind::Inline,
     }
@@ -189,8 +194,13 @@ fn cost(i: &Ins) -> u64 {
             return cop2::cost(v);
         }
     }
+    if i.h == H::h_mmi {
+        return mmi::cost(i.op);
+    }
     match i.h {
         H::h_nop2 => 2,
+        H::h_mfc0 => 2,
+        H::h_generic if mmi::is_mtc0_plain(i.op) => 2,
         H::h_mult | H::h_multu => 4,
         H::h_div | H::h_divu => 37,
         H::h_lb | H::h_lbu | H::h_lh | H::h_lhu | H::h_lw | H::h_lwu | H::h_ld | H::h_lq | H::h_lwc1 => 2,
@@ -274,6 +284,8 @@ struct Em<'a> {
     lv: [u32; 14],
     lf: u32,
     l_q: u32,
+    /// Scratch for inline MMI code (allocated only when used).
+    ml: mmi::MmiLocals,
 }
 
 const L_EE: u32 = 0;
@@ -295,7 +307,7 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
             used[(r & 31) as usize] = true;
         }
         let k = kind(i);
-        if matches!(i.h, H::h_mult | H::h_multu | H::h_div | H::h_divu | H::h_mfhi | H::h_mflo | H::h_mthi | H::h_mtlo) || k == Kind::Mmi {
+        if matches!(i.h, H::h_mult | H::h_multu | H::h_div | H::h_divu | H::h_mfhi | H::h_mflo | H::h_mthi | H::h_mtlo | H::h_mmi) {
             used[HI] = true;
             used[LO] = true;
         }
@@ -349,6 +361,7 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
     } else {
         ([0; 14], 0, 0)
     };
+    let ml = if p.ins.iter().any(|i| i.h == H::h_mmi) { mmi::MmiLocals::alloc(&mut f) } else { mmi::MmiLocals::default() };
     let mut e = Em {
         f,
         p,
@@ -382,6 +395,7 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
         lv,
         lf,
         l_q,
+        ml,
     };
     e.body();
     e.f.finish()
@@ -408,9 +422,12 @@ fn writes(i: &Ins) -> Vec<usize> {
             _ => vec![],
         },
         H::h_cop2 => cop2::gpr_write(i.op).into_iter().collect(),
+        H::h_mmi => vec![rd, HI, LO],
+        H::h_mfc0 => vec![rt],
         H::h_lqc2 | H::h_sqc2 => vec![],
         H::h_generic => match i.op >> 26 {
             0x1A | 0x1B | 0x22 | 0x26 => vec![rt],
+            0x00 if i.op & 0x3F == 0x28 => vec![rd], // MFSA
             _ => vec![],
         },
         _ => vec![rd],
@@ -1575,11 +1592,19 @@ impl Em<'_> {
             H::h_cop2 => self.cop2(i),
             H::h_lqc2 | H::h_sqc2 => self.lsqc2(i, gk),
             H::h_cop1 => self.cop1_move(i),
+            H::h_mmi => self.mmi(i),
+            H::h_mfc0 => self.mfc0_plain(i),
             H::h_generic => {
                 if is_bc1(i.op) {
                     unreachable!()
                 }
-                self.unaligned(i, gk);
+                if mmi::is_sa_op(i.op) {
+                    self.sa_op(i);
+                } else if mmi::is_mtc0_plain(i.op) {
+                    self.mtc0_plain(i);
+                } else {
+                    self.unaligned(i, gk);
+                }
             }
             _ => unreachable!("handler {:?}", i.h),
         }
