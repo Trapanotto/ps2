@@ -38,7 +38,7 @@ const CSR_HSINT: u32 = 1 << 2;
 const CSR_VSINT: u32 = 1 << 3;
 
 /// Per-context drawing registers (raw 64-bit values, decoded at draw setup).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Context {
     pub xyoffset: u64,
     pub tex0: u64,
@@ -147,6 +147,10 @@ pub struct Gs {
     /// Diagnostics / tests: draw triangles with the per-pixel reference loop, but consult the
     /// texture cache like the row pipeline (	ri) does, so both leave identical state.
     pub tri_reference: bool,
+    /// Last decoded drawing state (see setup_draw).
+    draw_cache: Option<(draw::DrawKey, pixel::DrawCtx)>,
+    /// Row buffers of the triangle pipeline.
+    tri_bufs: tri::Bufs,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -171,6 +175,8 @@ impl Gs {
             rec: None,
             generic_only: false,
             tri_reference: false,
+            draw_cache: None,
+            tri_bufs: tri::Bufs::default(),
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,

@@ -15,18 +15,23 @@
 //!   decoded copy, `TexKind::Lin`) and within one row every pixel has its own frame and Z address
 //!   (the swizzles are bijective over the 2048 pixel wide address space). When the areas are not
 //!   provably disjoint, `tri_rows` declines and the reference loop draws the triangle.
+//!
+//! Addresses: a pixel's unit address is `(base + xs[i]) & mask` with a per-row `base` and a
+//! per-pixel `xs`. Separable layouts (32-bit) take `xs` from a table built once per triangle
+//! (`SepAddr::x_part` over the triangle's x range); the others compute absolute addresses per row
+//! (base 0).
 
 use super::draw::{cl8, ffloor, floor_div, texture_disjoint_rect, TriSetup};
 use super::pixel::*;
 use super::span::{combine_const, combine_var, fb_z_disjoint, write_row};
 use super::vram::*;
 
-/// Pixel flags of a row: passes the destination alpha and depth tests; Z write / frame write
-/// disabled by the alpha test; alpha channel masked by the alpha test (AFAIL = RGB_ONLY).
-const OK: u8 = 1;
-const NOZ: u8 = 2;
-const NOFB: u8 = 4;
-const AMASK: u8 = 8;
+/// Pixel flags of a row. Before the alpha test a pixel has either both write bits (it passes
+/// the destination alpha and depth tests) or none; the alpha test may clear one of them and
+/// request the alpha channel mask (AFAIL = RGB_ONLY).
+const FB: u8 = 1;
+const ZW: u8 = 2;
+const AMASK: u8 = 4;
 
 /// One edge's row bound, stepped exactly: `q = floor(cc / d)`, `r = cc - q * d` (0 <= r < d),
 /// for `d = 16 |dy|`; horizontal edges (`dy == 0`) keep `cc` in `q`.
@@ -49,8 +54,9 @@ impl Edge {
             return Edge { dy, q: cc, r: 0, d: 1, sq: step, sr: 0 };
         }
         let d = 16 * dy.abs();
-        let q = floor_div(cc, d);
-        let sq = floor_div(step, d);
+        let rd = 1.0 / d as f64;
+        let q = floor_div_r(cc, d, rd);
+        let sq = floor_div_r(step, d, rd);
         Edge { dy, q, r: cc - q * d, d, sq, sr: step - sq * d }
     }
 
@@ -65,11 +71,29 @@ impl Edge {
     }
 }
 
-/// Covered pixel range [lo, hi] of the current row (same values as `tri_row_bounds`).
+/// `floor_div(a, d)` (d > 0) with the reciprocal `rd = 1 / d`: the f64 estimate is corrected with
+/// exact integer products, so the result is exact (the estimate is within one of it while
+/// `|a| < 2^50`; larger values take the division).
 #[inline(always)]
-fn bounds(c: &DrawCtx, e: &[Edge; 3]) -> (i64, i64) {
-    let mut lo = c.sc[0] as i64;
-    let mut hi = c.sc[2] as i64;
+fn floor_div_r(a: i64, d: i64, rd: f64) -> i64 {
+    if a.unsigned_abs() >= 1 << 50 {
+        return floor_div(a, d);
+    }
+    let mut q = (a as f64 * rd) as i64;
+    while q * d > a {
+        q -= 1;
+    }
+    while (q + 1) * d <= a {
+        q += 1;
+    }
+    q
+}
+
+/// Covered pixel range [lo, hi] of the current row (same values as the reference's divisions).
+#[inline(always)]
+fn bounds(sc0: i64, sc2: i64, e: &[Edge; 3]) -> (i64, i64) {
+    let mut lo = sc0;
+    let mut hi = sc2;
     for e in e {
         if e.dy == 0 {
             if e.q < 0 {
@@ -101,9 +125,9 @@ fn clz(z: f64, zmax: f64) -> u32 {
     z as u32
 }
 
-/// Row buffers.
-#[derive(Default)]
-struct Bufs {
+/// Row buffers and per-triangle x address tables (kept between triangles).
+#[derive(Default, Clone)]
+pub(super) struct Bufs {
     fl: Vec<u8>,
     fa: Vec<u32>,
     za: Vec<u32>,
@@ -113,26 +137,8 @@ struct Bufs {
     uu: Vec<i32>,
     vv: Vec<i32>,
     tb: Vec<u32>,
-    wf: Vec<bool>,
-}
-
-impl Bufs {
-    fn reserve(&mut self, n: usize) {
-        if self.fl.len() >= n {
-            return;
-        }
-        self.fl.resize(n, 0);
-        for v in [&mut self.fa, &mut self.za, &mut self.zv, &mut self.cols, &mut self.fog, &mut self.tb] {
-            v.resize(n, 0);
-        }
-        self.uu.resize(n, 0);
-        self.vv.resize(n, 0);
-        self.wf.resize(n, false);
-    }
-}
-
-thread_local! {
-    static BUFS: std::cell::RefCell<Bufs> = std::cell::RefCell::new(Bufs::default());
+    xf: Vec<u32>,
+    xz: Vec<u32>,
 }
 
 /// Packed colour of 4 channel values.
@@ -192,8 +198,8 @@ fn wrap_m<const M: u32>(c: i32, mode: u32, size: i32, min: i32, max: i32) -> i32
     wrap(c, if M == 4 { mode } else { M }, size, min, max)
 }
 
-/// Texels of a row from a decoded texture (`TexKind::Lin`), as `sample`; pixels without `OK`
-/// are skipped.
+/// Texels of a row from a decoded texture (`TexKind::Lin`), as `sample`; pixels without any
+/// write bit are skipped.
 #[inline(never)]
 fn lin_row<const LIN: bool, const WS: u32, const WT: u32>(t: &TexCtx, lin: &[u32], uu: &[i32], vv: &[i32], fl: &[u8], tb: &mut [u32]) {
     let n = tb.len();
@@ -202,7 +208,7 @@ fn lin_row<const LIN: bool, const WS: u32, const WT: u32>(t: &TexCtx, lin: &[u32
     let wx = |k: i32| wrap_m::<WS>(k, t.wms, t.w, t.minu, t.maxu);
     let wy = |k: i32| wrap_m::<WT>(k, t.wmt, t.h, t.minv, t.maxv);
     for i in 0..n {
-        if fl[i] & OK == 0 {
+        if fl[i] == 0 {
             continue;
         }
         let (u, v) = (uu[i], vv[i]);
@@ -217,7 +223,7 @@ fn lin_row<const LIN: bool, const WS: u32, const WT: u32>(t: &TexCtx, lin: &[u32
     }
 }
 
-/// Texels of a row (pixels with `OK`).
+/// Texels of a row (pixels with a write bit).
 #[allow(clippy::too_many_arguments)]
 fn texels_row(c: &DrawCtx, pal: &[u32; 256], vram: &Vram, lin: &[u32], uu: &[i32], vv: &[i32], fl: &[u8], tb: &mut [u32]) {
     let t = &c.tex;
@@ -243,7 +249,7 @@ fn texels_row(c: &DrawCtx, pal: &[u32; 256], vram: &Vram, lin: &[u32], uu: &[i32
     }
     let (uu, vv, fl) = (&uu[..n], &vv[..n], &fl[..n]);
     for i in 0..n {
-        if fl[i] & OK != 0 {
+        if fl[i] != 0 {
             tb[i] = sample(t, pal, vram, lin, uu[i], vv[i]);
         }
     }
@@ -264,81 +270,90 @@ fn fog_row(c: &DrawCtx, fog: &[u32], tb: &mut [u32]) {
 /// Alpha test: update the pixel flags as `plot` does with the test result.
 #[inline(never)]
 fn atest_row(c: &DrawCtx, src: &[u32], fl: &mut [u8]) {
-    let fail = match c.afail {
-        0 => OK,
-        1 => NOZ,
-        2 => NOFB,
-        _ => NOZ | AMASK,
-    };
     for (f, &s) in fl.iter_mut().zip(src) {
-        if *f & OK != 0 && !atest(c.atst, (s >> 24) as i32, c.aref) {
-            // AFAIL = KEEP: clear OK; otherwise set the disabling bits.
-            *f = if fail == OK { 0 } else { *f | fail };
+        if *f != 0 && !atest(c.atst, (s >> 24) as i32, c.aref) {
+            *f = match c.afail {
+                0 => 0,
+                1 => *f & !ZW,
+                2 => *f & !FB,
+                _ => (*f & !ZW) | AMASK,
+            };
         }
     }
 }
 
-/// Depth values, depth test (into `OK`) of a row.
+/// Unit mask of an address in format `fmt` (16-bit formats address halfwords).
+const fn umask(fmt: u8) -> u32 {
+    if fmt == FMT16 {
+        (VRAM_WORDS as u32) * 2 - 1
+    } else {
+        VRAM_WORDS as u32 - 1
+    }
+}
+
+/// Depth values of a row and, with `ZT`, the depth test (clearing the flags of failing pixels).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn depth_row<const ZF: u8>(vram: &Vram, za: &[u32], zv: &mut [u32], mut z: f64, zsx: f64, zmax: f64, ztst: u32, fl: &mut [u8]) {
+fn depth_row<const ZF: u8, const ZT: bool>(vram: &Vram, zb: u32, xz: &[u32], zv: &mut [u32], mut z: f64, zsx: f64, zmax: f64, gequal: bool, fl: &mut [u8]) {
     let n = zv.len();
-    let (za, fl) = (&za[..n], &mut fl[..n]);
+    let (xz, fl) = (&xz[..n], &mut fl[..n]);
     for i in 0..n {
         let zi = clz(z, zmax);
         z += zsx;
         zv[i] = zi;
-        if fl[i] & OK == 0 || ztst < 2 {
+        if !ZT || fl[i] == 0 {
             continue;
         }
-        let a = za[i];
+        let a = zb.wrapping_add(xz[i]) & umask(ZF);
         let zd = match ZF {
-            FMT16 => (vram[(a >> 1) as usize & (VRAM_WORDS - 1)] >> ((a & 1) << 4)) & 0xFFFF,
-            FMT24 => vram[a as usize & (VRAM_WORDS - 1)] & 0xFF_FFFF,
-            _ => vram[a as usize & (VRAM_WORDS - 1)],
+            FMT16 => (vram[(a >> 1) as usize] >> ((a & 1) << 4)) & 0xFFFF,
+            FMT24 => vram[a as usize] & 0xFF_FFFF,
+            _ => vram[a as usize],
         };
-        let pass = if ztst == 2 { zi >= zd } else { zi > zd };
+        let pass = if gequal { zi >= zd } else { zi > zd };
         if !pass {
-            fl[i] &= !OK;
+            fl[i] = 0;
         }
     }
 }
 
-/// Depth writes of a row (pixels with `OK` and without `NOZ`).
+/// Depth writes of a row (pixels with `ZW`).
 #[inline(never)]
-fn zwrite_row<const ZF: u8>(vram: &mut Vram, za: &[u32], zv: &[u32], fl: &[u8]) {
+fn zwrite_row<const ZF: u8>(vram: &mut Vram, zb: u32, xz: &[u32], zv: &[u32], fl: &[u8]) {
     let n = zv.len();
-    let (za, fl) = (&za[..n], &fl[..n]);
+    let (xz, fl) = (&xz[..n], &fl[..n]);
     for i in 0..n {
-        if fl[i] & (OK | NOZ) != OK {
+        if fl[i] & ZW == 0 {
             continue;
         }
-        let (a, z) = (za[i], zv[i]);
+        let (a, z) = (zb.wrapping_add(xz[i]) & umask(ZF), zv[i]);
         match ZF {
             FMT16 => {
-                let w = (a >> 1) as usize & (VRAM_WORDS - 1);
+                let w = (a >> 1) as usize;
                 let s = (a & 1) << 4;
                 vram[w] = (vram[w] & !(0xFFFF << s)) | ((z & 0xFFFF) << s);
             }
             FMT24 => {
-                let w = a as usize & (VRAM_WORDS - 1);
+                let w = a as usize;
                 vram[w] = (vram[w] & 0xFF00_0000) | (z & 0xFF_FFFF);
             }
-            _ => vram[a as usize & (VRAM_WORDS - 1)] = z,
+            _ => vram[a as usize] = z,
         }
     }
 }
 
-/// Destination alpha test of a row (into `OK`), as `plot` (not for 24-bit frames).
-fn date_row<const F16: bool>(c: &DrawCtx, vram: &Vram, fa: &[u32], fl: &mut [u8]) {
-    for (f, &a) in fl.iter_mut().zip(fa) {
+/// Destination alpha test of a row (clearing the flags of failing pixels), as `plot` (not for
+/// 24-bit frames).
+fn date_row<const F16: bool>(c: &DrawCtx, vram: &Vram, fb: u32, xf: &[u32], fl: &mut [u8]) {
+    for (f, &x) in fl.iter_mut().zip(xf) {
         let bit = if F16 {
-            (vram[(a >> 1) as usize & (VRAM_WORDS - 1)] >> ((a & 1) << 4)) & 0x8000 != 0
+            let a = fb.wrapping_add(x) & umask(FMT16);
+            (vram[(a >> 1) as usize] >> ((a & 1) << 4)) & 0x8000 != 0
         } else {
-            vram[a as usize & (VRAM_WORDS - 1)] >> 31 != 0
+            vram[(fb.wrapping_add(x) & umask(FMT32)) as usize] >> 31 != 0
         };
         if bit != c.datm {
-            *f &= !OK;
+            *f = 0;
         }
     }
 }
@@ -359,26 +374,26 @@ fn mask16(m: u32) -> u32 {
 }
 
 /// Blend, dither, clamp and masked write of a row in any frame format: the tail of `plot`
-/// (pixels with `OK` and without `NOFB`).
+/// (pixels with `FB`).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn color_row<const FMT: u8>(c: &DrawCtx, vram: &mut Vram, py: i32, lo: i32, fa: &[u32], src: &[u32], fl: &[u8]) {
+fn color_row<const FMT: u8>(c: &DrawCtx, vram: &mut Vram, py: i32, lo: i32, fb: u32, xf: &[u32], src: &[u32], fl: &[u8]) {
     let n = src.len();
-    let (fa, fl) = (&fa[..n], &fl[..n]);
+    let (xf, fl) = (&xf[..n], &fl[..n]);
     let dim = &c.dimx[(py & 3) as usize];
     for i in 0..n {
-        if fl[i] & (OK | NOFB) != OK {
+        if fl[i] & FB == 0 {
             continue;
         }
         let s = src[i];
         let (mut r, mut g, mut b, a) = ((s & 0xFF) as i32, ((s >> 8) & 0xFF) as i32, ((s >> 16) & 0xFF) as i32, (s >> 24) as i32);
         let fbmsk = if fl[i] & AMASK != 0 { c.fbmsk | 0xFF00_0000 } else { c.fbmsk };
-        let a_ = fa[i];
+        let a_ = fb.wrapping_add(xf[i]) & umask(FMT);
         let rd = |vram: &Vram| {
             if FMT == FMT16 {
-                (vram[(a_ >> 1) as usize & (VRAM_WORDS - 1)] >> ((a_ & 1) << 4)) & 0xFFFF
+                (vram[(a_ >> 1) as usize] >> ((a_ & 1) << 4)) & 0xFFFF
             } else {
-                vram[a_ as usize & (VRAM_WORDS - 1)]
+                vram[a_ as usize]
             }
         };
         if c.abe && (!c.pabe || a >= 0x80) {
@@ -422,42 +437,77 @@ fn color_row<const FMT: u8>(c: &DrawCtx, vram: &mut Vram, py: i32, lo: i32, fa: 
             let c16 = ((r as u32) >> 3) | (((g as u32) >> 3) << 5) | (((b as u32) >> 3) << 10) | ((ao >> 7) << 15);
             let m = mask16(fbmsk);
             let out = if m == 0 { c16 } else { (c16 & !m) | (rd(vram) & m) };
-            let w = (a_ >> 1) as usize & (VRAM_WORDS - 1);
+            let w = (a_ >> 1) as usize;
             let sh = (a_ & 1) << 4;
             vram[w] = (vram[w] & !(0xFFFF << sh)) | ((out & 0xFFFF) << sh);
         } else {
             let c32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | (ao << 24);
             let m = if FMT == FMT24 { fbmsk | 0xFF00_0000 } else { fbmsk };
-            let w = a_ as usize & (VRAM_WORDS - 1);
+            let w = a_ as usize;
             vram[w] = if m == 0 { c32 } else { (c32 & !m) | (vram[w] & m) };
         }
     }
 }
 
-/// Unit addresses of pixels `lo..lo + n` of row `py` of a buffer.
-#[inline(always)]
-fn row_addrs(swz: &Swizzle, bp: u32, bw: u32, py: u32, lo: u32, out: &mut [u32]) {
-    let r = swz.row(bp, bw, py);
-    if swz.is32() {
-        for (i, a) in out.iter_mut().enumerate() {
-            *a = r.at32(lo + i as u32);
+/// Addressing of a buffer for the rows of one triangle.
+enum Addr<'a> {
+    /// Separable layout: `xs[x - x0]` = `x_part(x)` for the triangle's x range.
+    Sep(SepAddr<'a>, u32),
+    /// Per-row absolute addresses.
+    Rows(&'a Swizzle),
+}
+
+impl Addr<'_> {
+    fn new<'a>(swz: &'a Swizzle, x0: u32, x1: u32, xs: &mut Vec<u32>) -> Addr<'a> {
+        match swz.sep() {
+            Some(sep) => {
+                xs.clear();
+                xs.extend((x0..=x1).map(|x| sep.x_part(x)));
+                Addr::Sep(sep, x0)
+            }
+            None => Addr::Rows(swz),
         }
-    } else {
-        for (i, a) in out.iter_mut().enumerate() {
-            *a = r.at(lo + i as u32);
+    }
+
+    /// (base, per-pixel parts) of pixels `lo..lo + n` of row `py`.
+    #[inline(always)]
+    fn row<'b>(&self, bp: u32, bw: u32, py: u32, lo: u32, xs: &'b [u32], tmp: &'b mut [u32]) -> (u32, &'b [u32]) {
+        match self {
+            Addr::Sep(sep, x0) => {
+                let k = (lo - x0) as usize;
+                (sep.y_part(bp, bw, py), &xs[k..k + tmp.len()])
+            }
+            Addr::Rows(swz) => {
+                let r = swz.row(bp, bw, py);
+                for (i, a) in tmp.iter_mut().enumerate() {
+                    *a = r.at(lo + i as u32);
+                }
+                (0, tmp)
+            }
         }
     }
 }
 
 /// Draw a triangle row by row (see the module documentation). Returns the number of covered
 /// pixels, or `None` (nothing drawn) if the staged order could be observable.
-pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vram, s: &TriSetup) -> Option<u64> {
+pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vram, s: &TriSetup, b: &mut Bufs) -> Option<u64> {
     let ztest = c.zte && c.ztst >= 2;
     let zw = c.zwrite;
     let zuse = ztest || zw;
     let never = c.zte && c.ztst == 0;
     let tme = c.tme;
-    let (x1, y0, y1) = (c.sc[2].max(0) as u32, s.ys.max(0) as u32, s.ye.max(0) as u32);
+    // Pixel x range: covered pixels lie inside the vertices' bounding box and the scissor.
+    let (xmin, xmax) = s.edges.iter().fold((i64::MAX, i64::MIN), |(a, b), e| (a.min(e.0), b.max(e.0)));
+    let px0 = ((xmin + 15) >> 4).max(c.sc[0] as i64);
+    let px1 = (xmax >> 4).min(c.sc[2] as i64);
+    if px0 > px1 {
+        return Some(0);
+    }
+    // Frame unit size must match the format (frames in a texture layout are left to the reference).
+    if c.fb_swz.page_size() != if c.fmt == FMT16 { (64, 64) } else { (64, 32) } {
+        return None;
+    }
+    let (x0, x1, y0, y1) = (px0 as u32, px1 as u32, s.ys.max(0) as u32, s.ye.max(0) as u32);
     if !never {
         if zuse && !fb_z_disjoint(c, x1, y0, y1) {
             return None;
@@ -470,14 +520,20 @@ pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vr
     let atst = c.ate && c.atst != 1;
     // The 32-bit frame write of the sprite pipeline (`write_row`) covers this state.
     let simple_write = c.fmt == FMT32 && c.fbmsk == 0 && !c.dither && !(atst && c.afail == 3);
-    let const_col = s.sx[..4].iter().all(|&g| g == 0.0);
+    // Flags are needed beyond "all pixels pass" when anything can reject or split pixels.
+    let masked = ztest || date || atst;
+    let varying = c.iip && !s.sx[..4].iter().all(|&g| g == 0.0);
     let zmax = c.zmax as f64;
+    let gequal = c.ztst == 2;
+    let (sc0, sc2) = (c.sc[0] as i64, c.sc[2] as i64);
     let mut edges = [Edge::new(s.edges[0], s.ys), Edge::new(s.edges[1], s.ys), Edge::new(s.edges[2], s.ys)];
     let mut total = 0u64;
-    BUFS.with(|b| {
-        let b = &mut *b.borrow_mut();
+    {
+        let Bufs { fl, fa, za, zv, cols, fog, uu, vv, tb, xf, xz } = b;
+        let fbaddr = Addr::new(c.fb_swz, x0, x1, xf);
+        let zaddr = if zuse { Some(Addr::new(c.z_swz, x0, x1, xz)) } else { None };
         for py in s.ys..=s.ye {
-            let (lo, hi) = bounds(c, &edges);
+            let (lo, hi) = bounds(sc0, sc2, &edges);
             for e in &mut edges {
                 e.step();
             }
@@ -489,37 +545,44 @@ pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vr
             if never {
                 continue;
             }
-            b.reserve(n);
+            if fl.len() < n {
+                for v in [&mut *fa, &mut *za, &mut *zv, &mut *cols, &mut *fog, &mut *tb] {
+                    v.resize(n, 0);
+                }
+                fl.resize(n, 0);
+                uu.resize(n, 0);
+                vv.resize(n, 0);
+            }
             let fx = (lo * 16) as f64 - s.x0;
             let fy = (py * 16) as f64 - s.y0;
             let val = |k: usize| s.at0[k] + s.gx[k] * fx + s.gy[k] * fy;
             let (pyu, lou) = (py as u32, lo as u32);
-            let fl = &mut b.fl[..n];
-            fl.fill(OK);
-            let fa = &mut b.fa[..n];
-            row_addrs(c.fb_swz, c.fbp, c.fbw, pyu, lou, fa);
+            let fl = &mut fl[..n];
+            fl.fill(FB | ZW);
+            let (fbase, xfr) = fbaddr.row(c.fbp, c.fbw, pyu, lou, xf, &mut fa[..n]);
             if date {
                 if c.fmt == FMT16 {
-                    date_row::<true>(c, vram, fa, fl);
+                    date_row::<true>(c, vram, fbase, xfr, fl);
                 } else {
-                    date_row::<false>(c, vram, fa, fl);
+                    date_row::<false>(c, vram, fbase, xfr, fl);
                 }
             }
-            if zuse {
-                let za = &mut b.za[..n];
-                row_addrs(c.z_swz, c.zbp, c.fbw, pyu, lou, za);
+            let mut zrow = (0, &[][..]);
+            if let Some(za_) = &zaddr {
+                zrow = za_.row(c.zbp, c.fbw, pyu, lou, xz, &mut za[..n]);
                 let z = s.z0 + s.zgx * fx + s.zgy * fy;
-                let ztst = if ztest { c.ztst } else { 0 };
-                match c.zfmt {
-                    FMT16 => depth_row::<FMT16>(vram, za, &mut b.zv[..n], z, s.zsx, zmax, ztst, fl),
-                    FMT24 => depth_row::<FMT24>(vram, za, &mut b.zv[..n], z, s.zsx, zmax, ztst, fl),
-                    _ => depth_row::<FMT32>(vram, za, &mut b.zv[..n], z, s.zsx, zmax, ztst, fl),
+                let (zb, xzr) = zrow;
+                let zv = &mut zv[..n];
+                match (c.zfmt, ztest) {
+                    (FMT16, true) => depth_row::<FMT16, true>(vram, zb, xzr, zv, z, s.zsx, zmax, gequal, fl),
+                    (FMT24, true) => depth_row::<FMT24, true>(vram, zb, xzr, zv, z, s.zsx, zmax, gequal, fl),
+                    (_, true) => depth_row::<FMT32, true>(vram, zb, xzr, zv, z, s.zsx, zmax, gequal, fl),
+                    (_, false) => depth_row::<FMT32, false>(vram, zb, xzr, zv, z, s.zsx, zmax, gequal, fl),
                 }
             }
             // Colours.
             let row_col = [val(0), val(1), val(2), val(3)];
-            let varying = c.iip && !const_col;
-            let tb = &mut b.tb[..n];
+            let tb = &mut tb[..n];
             if tme {
                 let mut vals = [0f64; 8];
                 vals[5] = val(5);
@@ -527,11 +590,11 @@ pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vr
                 if !c.fst {
                     vals[7] = val(7);
                 }
-                coords_row(c, &vals, &s.sx, &mut b.uu[..n], &mut b.vv[..n]);
-                texels_row(c, pal, vram, lin, &b.uu[..n], &b.vv[..n], fl, tb);
+                coords_row(c, &vals, &s.sx, &mut uu[..n], &mut vv[..n]);
+                texels_row(c, pal, vram, lin, &uu[..n], &vv[..n], fl, tb);
                 if varying {
-                    colors_row(row_col, [s.sx[0], s.sx[1], s.sx[2], s.sx[3]], &mut b.cols[..n]);
-                    combine_var(c, &b.cols[..n], tb);
+                    colors_row(row_col, [s.sx[0], s.sx[1], s.sx[2], s.sx[3]], &mut cols[..n]);
+                    combine_var(c, &cols[..n], tb);
                 } else {
                     let cv = pack(&row_col);
                     combine_const(c, [0, 8, 16, 24].map(|k| ((cv >> k) & 0xFF) as i32), tb);
@@ -543,37 +606,38 @@ pub(super) fn tri_rows(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut Vr
             }
             if c.fge {
                 let mut f = val(4);
-                for p in &mut b.fog[..n] {
+                for p in &mut fog[..n] {
                     *p = cl8(f) as u32;
                     f += s.sx[4];
                 }
-                fog_row(c, &b.fog[..n], tb);
+                fog_row(c, &fog[..n], tb);
             }
             if atst {
                 atest_row(c, tb, fl);
             }
             if zw {
-                let (za, zv) = (&b.za[..n], &b.zv[..n]);
+                let (zb, xzr) = zrow;
+                let zv = &zv[..n];
                 match c.zfmt {
-                    FMT16 => zwrite_row::<FMT16>(vram, za, zv, fl),
-                    FMT24 => zwrite_row::<FMT24>(vram, za, zv, fl),
-                    _ => zwrite_row::<FMT32>(vram, za, zv, fl),
+                    FMT16 => zwrite_row::<FMT16>(vram, zb, xzr, zv, fl),
+                    FMT24 => zwrite_row::<FMT24>(vram, zb, xzr, zv, fl),
+                    _ => zwrite_row::<FMT32>(vram, zb, xzr, zv, fl),
                 }
             }
             if simple_write {
-                let wf = &mut b.wf[..n];
-                for (w, &f) in wf.iter_mut().zip(fl.iter()) {
-                    *w = f & (OK | NOFB) == OK;
+                if masked {
+                    write_row::<true>(c, vram, c.abe, fbase, xfr, tb, fl);
+                } else {
+                    write_row::<false>(c, vram, c.abe, fbase, xfr, tb, fl);
                 }
-                write_row::<true>(c, vram, c.abe, 0, fa, tb, wf);
             } else {
                 match c.fmt {
-                    FMT16 => color_row::<FMT16>(c, vram, py as i32, lo as i32, fa, tb, fl),
-                    FMT24 => color_row::<FMT24>(c, vram, py as i32, lo as i32, fa, tb, fl),
-                    _ => color_row::<FMT32>(c, vram, py as i32, lo as i32, fa, tb, fl),
+                    FMT16 => color_row::<FMT16>(c, vram, py as i32, lo as i32, fbase, xfr, tb, fl),
+                    FMT24 => color_row::<FMT24>(c, vram, py as i32, lo as i32, fbase, xfr, tb, fl),
+                    _ => color_row::<FMT32>(c, vram, py as i32, lo as i32, fbase, xfr, tb, fl),
                 }
             }
         }
-    });
+    }
     Some(total)
 }

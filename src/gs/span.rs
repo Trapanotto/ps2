@@ -168,7 +168,7 @@ fn sel3(s: u32, cs: i32, cd: i32) -> i32 {
 }
 
 /// Blend `src` (packed, channels 0..=255) with the frame buffer and write; pixels with
-/// `ok[i] == false` are skipped when `ZT`. Same arithmetic as `plot_fast`.
+/// bit 0 of `ok[i]` clear are skipped when `ZT`. Same arithmetic as `plot_fast`.
 #[inline(always)]
 fn blend_write<const SEL: u32, const CLAMP: bool, const ZT: bool>(
     c: &DrawCtx,
@@ -176,7 +176,7 @@ fn blend_write<const SEL: u32, const CLAMP: bool, const ZT: bool>(
     bf: u32,
     xf: &[u32],
     src: &[u32],
-    ok: &[bool],
+    ok: &[u8],
 ) {
     let sel = if SEL == SEL_ANY { c.ba | c.bb << 2 | c.bc << 4 | c.bd << 6 } else { SEL };
     let (ba, bb, bc, bd) = (sel & 3, (sel >> 2) & 3, (sel >> 4) & 3, (sel >> 6) & 3);
@@ -189,7 +189,7 @@ fn blend_write<const SEL: u32, const CLAMP: bool, const ZT: bool>(
     let (xf, ok) = (&xf[..n], &ok[..n]);
     let m = (VRAM_WORDS - 1) as u32;
     for i in 0..n {
-        if ZT && !ok[i] {
+        if ZT && ok[i] & 1 == 0 {
             continue;
         }
         let fa = (bf.wrapping_add(xf[i]) & m) as usize;
@@ -226,14 +226,14 @@ fn blend_write<const SEL: u32, const CLAMP: bool, const ZT: bool>(
     }
 }
 
-pub(super) fn write_row<const ZT: bool>(c: &DrawCtx, vram: &mut Vram, blend: bool, bf: u32, xf: &[u32], src: &[u32], ok: &[bool]) {
+pub(super) fn write_row<const ZT: bool>(c: &DrawCtx, vram: &mut Vram, blend: bool, bf: u32, xf: &[u32], src: &[u32], ok: &[u8]) {
     if !blend {
         let fba = c.fba << 24;
         let m = (VRAM_WORDS - 1) as u32;
         let n = src.len();
         let (xf, ok) = (&xf[..n], &ok[..n]);
         for i in 0..n {
-            if ZT && !ok[i] {
+            if ZT && ok[i] & 1 == 0 {
                 continue;
             }
             vram[(bf.wrapping_add(xf[i]) & m) as usize] = src[i] | fba;
@@ -316,7 +316,7 @@ pub(super) fn sprite_span(c: &DrawCtx, pal: &[u32; 256], vram: &mut Vram, s: &Sp
     let [cr, cg, cb, ca] = s.col;
     let cpack = cr as u32 | (cg as u32) << 8 | (cb as u32) << 16 | (ca as u32) << 24;
     let mut tb = vec![cpack; n];
-    let mut ok = vec![true; n];
+    let mut ok = vec![1u8; n];
     let zv = s.z;
     let z24 = c.zfmt == FMT24;
     // Constant writes without a depth test do not depend on anything the sprite reads (the
@@ -343,12 +343,12 @@ pub(super) fn sprite_span(c: &DrawCtx, pal: &[u32; 256], vram: &mut Vram, s: &Sp
             let bz = zs.y_part(c.zbp, c.fbw, py as u32);
             if zt {
                 for i in 0..n {
-                    ok[i] = ztest_fast(c, vram, bz.wrapping_add(xz[i]) & m, zv);
+                    ok[i] = ztest_fast(c, vram, bz.wrapping_add(xz[i]) & m, zv) as u8;
                 }
             }
             if zw && !z_done {
                 for i in 0..n {
-                    if zt && !ok[i] {
+                    if zt && ok[i] == 0 {
                         continue;
                     }
                     let za = (bz.wrapping_add(xz[i]) & m) as usize;
