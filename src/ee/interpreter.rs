@@ -1067,6 +1067,33 @@ mod tests {
     }
 
     #[test]
+    fn performance_counters_count_cycles() {
+        // PCCR: CTE, counter 0 = processor cycles in kernel mode; counter 1 has event 0.
+        let (ee, _) = run(&[
+            lui(1, 0x8000),
+            ori(1, 1, 0x24),
+            mtc0(0, 25) | 1,  // MTPC PCR0 = 0
+            mtc0(1, 25),      // MTPS PCCR
+            NOP,
+            NOP,
+            NOP,
+            mfc0(2, 25) | 1,  // MFPC r2 = PCR0
+            mfc0(3, 25) | 3,  // MFPC r3 = PCR1
+            mtc0(0, 25),      // counting off
+            mfc0(4, 25) | 1,
+            NOP,
+            NOP,
+            mfc0(5, 25) | 1,
+            mfc0(6, 25),      // MFPS r6 = PCCR
+        ]);
+        assert!(ee.gpr[2] as u32 >= 4, "PCR0 {}", ee.gpr[2]);
+        assert_eq!(ee.gpr[3], 0);
+        assert!(ee.gpr[4] as u32 > ee.gpr[2] as u32);
+        assert_eq!(ee.gpr[5], ee.gpr[4]);
+        assert_eq!(ee.gpr[6], 0);
+    }
+
+    #[test]
     fn count_compare_interrupt_and_eret() {
         // handler at 0x80000200: mfc0 r10, Cause; set Compare far away (ack); eret
         let (mut ee, mut bus) = setup(&[

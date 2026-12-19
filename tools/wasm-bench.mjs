@@ -271,6 +271,8 @@ if (cmd === 'vu1') {
     }
     if (on && process.env.DIAG) x.ps2_jit_diag(1, 0);
     const out = [];
+    const seg = [];
+    let t0 = clk();
     let tty = '';
     for (let f = 0; f < n; f++) {
       x.ps2_set_pad(presses.some((p) => f >= p && f < p + 10) ? 1 << 14 : 0);
@@ -278,6 +280,11 @@ if (cmd === 'vu1') {
       if (process.env.TTY) {
         tty += new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_tty_ptr(), x.ps2_tty_len()));
         x.ps2_tty_clear();
+      }
+      if ((f + 1) % 100 === 0 || f + 1 === n) {
+        const t1 = clk();
+        seg.push(((t1 - t0) / 100).toFixed(1));
+        t0 = t1;
       }
       if ((f + 1) % 100 === 0 || f + 1 === n) out.push(`frame ${f + 1}: state ${stateHash(x)} fb ${fbHash(x)} cycles ${x.ps2_cycles()}`);
     }
@@ -287,6 +294,9 @@ if (cmd === 'vu1') {
       console.log('exits to pcs without a region:' + new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len())));
     }
     console.log(`jit ${on ? 'on' : 'off'}${on ? ' | ' + jitSummary(x) : ''}`);
+    console.log(`  ms/frame per 100 frames: ${seg.join(' ')}`);
+    const v = (i) => x.ps2_vu1_jit_stat(i);
+    console.log(`  vu1 jit: enabled ${v(0)} runs ${v(1)} calls ${v(2)} pairs jit ${v(3)} interp ${v(4)} compiles ${v(5)} fails ${v(6)} invalidated ${v(8)} cap exits ${v(11)} bypass ${v(12)}`);
     if (process.env.TTY) console.log(tty.split('\n').filter((l) => l.includes(process.env.TTY)).join('\n'));
   }
   let same = true;

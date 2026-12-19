@@ -534,6 +534,30 @@ fn gif_paths_keep_separate_packet_state() {
     assert_eq!(g.scanmsk, 0);
 }
 
+#[test]
+fn path1_kick_starts_at_a_giftag() {
+    // An XGKICK whose data ends inside a packet (no EOP within VU1 memory) must not leave
+    // PATH1 mid-packet: the next kick begins with its own GIFtag.
+    let mut g = Gs::new();
+    let mut p = Pk::default();
+    p.tag(8, false, false, 0, 0, 1, 0x1); // 8 RGBAQ qwords announced, only 1 follows
+    p.qw(rgba(1, 2, 3, 4), 0);
+    g.gif_transfer_path(1, &p.0);
+    // Second kick: a complete A+D packet (read as leftover RGBAQ data it would be lost).
+    let mut q = Pk::default();
+    q.tag(1, true, false, 0, 0, 1, 0xE);
+    q.qw(0x33, TEST_1 as u64);
+    g.gif_transfer_path(1, &q.0);
+    assert_eq!(g.ctx[0].test, 0x33);
+    assert_eq!(g.scanmsk, 0);
+    // The packet state of the other paths is unaffected by a kick.
+    let p2 = ad(&[(FRAME_1, 0x44), (XYOFFSET_1, 0x55)]);
+    g.gif_transfer_path(2, &p2[..32]);
+    g.gif_transfer_path(1, &ad(&[(TEST_1, 0x66)]));
+    g.gif_transfer_path(2, &p2[32..]);
+    assert_eq!((g.ctx[0].frame, g.ctx[0].xyoffset, g.ctx[0].test), (0x44, 0x55, 0x66));
+}
+
 /// Draws three distinct framebuffer lines (0, 1 and 255) and shows circuit 2 with a
 /// 512-line DISPLAY2 rectangle. SMODE2 is left to the caller.
 fn display_lines_fixture() -> Gs {

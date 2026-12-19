@@ -8,9 +8,10 @@
 //! Known gaps: interleave mode is treated as normal; MFIFO, stall control, SQWC skipping and the
 //! ring buffer are not implemented; the SIF2 channel only consumes data (SIF0/SIF1 go through
 //! the FIFOs in `sif.rs`, see `sif0_progress`; toIPU / fromIPU are paced by the IPU, see
-//! `to_ipu_pull` / `from_ipu_drain`, fromIPU in normal mode only); VIF chain mode supports TTE; fromSPR chain mode
-//! is approximate (tags read from the scratchpad at TADR, ID 0 and 7 end the chain, destination is
-//! the tag ADDR, data comes sequentially from SADR); END tags leave TADR after the data.
+//! `to_ipu_pull` / `from_ipu_drain`, fromIPU in normal mode only); chain mode TTE sends the upper tag half to
+//! VIF0/VIF1 and the whole tag quadword to toSPR; fromSPR chain mode is the destination chain (tags
+//! in the scratchpad data stream at SADR, cnts / cnt continue, END ends); CHCR.DIR is only used
+//! for VIF1; END tags leave TADR after the data.
 
 use crate::bus::{Bus, RAM_SIZE};
 use crate::scheduler::Event;
@@ -502,11 +503,8 @@ fn run_channel(bus: &mut Bus, c: usize) -> u64 {
             ch.qwc -= n;
             total = n as u64;
         }
-        CH_VIF0 if ch.chcr & CHCR_DIR == 0 => {
-            total = ch.qwc as u64;
-            ch.madr = ch.madr.wrapping_add(ch.qwc * 16);
-            ch.qwc = 0;
-        }
+        // VIF0 (like every channel but VIF1 and SIF2) has a fixed direction: CHCR.DIR is
+        // ignored and the data always goes memory -> VIF0 (games start chains with DIR = 0).
         CH_FROM_SPR => total = run_from_spr(bus, &mut ch, mode, &mut buf),
         _ => {
             if mode == 1 {
@@ -582,6 +580,11 @@ fn run_chain(bus: &mut Bus, c: usize, ch: &mut Chan, buf: &mut Vec<u8>) -> u64 {
         if (c == CH_VIF0 || c == CH_VIF1) && ch.chcr & CHCR_TTE != 0 {
             let t: [u8; 8] = tag_buf[8..16].try_into().unwrap();
             crate::vif::dma_write(bus, c, &t);
+        }
+        // TTE on toSPR: the whole tag quadword is written to the scratchpad ahead of its data.
+        if c == CH_TO_SPR && ch.chcr & CHCR_TTE != 0 {
+            write_spr(&mut bus.scratchpad, ch.sadr, &tag_buf[..16]);
+            ch.sadr = (ch.sadr + 16) & SPR_MASK as u32;
         }
         match id {
             0 => {
@@ -664,19 +667,21 @@ fn run_from_spr(bus: &mut Bus, ch: &mut Chan, mode: u32, buf: &mut Vec<u8>) -> u
     let mut total = 0u64;
     let mut tag_buf = Vec::with_capacity(16);
     for _ in 0..MAX_TAGS_PER_SERVICE {
-        read_mem(&bus.ram, &bus.scratchpad, 0x8000_0000 | ch.tadr, 16, &mut tag_buf);
+        // Destination chain: each tag sits in the scratchpad data stream at SADR (cnts / cnt:
+        // QWC quadwords follow it and go to ADDR; end: the same, then stop).
+        read_mem(&bus.ram, &bus.scratchpad, 0x8000_0000 | ch.sadr, 16, &mut tag_buf);
         let tag = u64::from_le_bytes(tag_buf[..8].try_into().unwrap());
         let qwc = (tag & 0xFFFF) as u32;
         let id = ((tag >> 28) & 7) as u32;
         let irq = tag >> 31 & 1 != 0;
         ch.chcr = (ch.chcr & 0xFFFF) | (tag as u32 & 0xFFFF_0000);
         ch.madr = ((tag >> 32) as u32) & 0xFFFF_FFF0;
-        ch.tadr = (ch.tadr + 16) & SPR_MASK as u32;
+        ch.sadr = (ch.sadr + 16) & SPR_MASK as u32;
         total += 1 + qwc as u64;
         copy(bus, ch, qwc, buf);
         ch.madr = ch.madr.wrapping_add(qwc * 16);
         ch.qwc = 0;
-        if id == 0 || id == 7 || (irq && ch.chcr & CHCR_TIE != 0) {
+        if id == 7 || (irq && ch.chcr & CHCR_TIE != 0) {
             break;
         }
     }
@@ -746,6 +751,42 @@ mod tests {
     }
 
     #[test]
+    fn to_spr_chain_tte_writes_tags() {
+        // TTE on toSPR stores each tag quadword in front of its data (games index the copied
+        // records from the scratchpad base, tag included).
+        let mut b = Bus::new();
+        b.write32(D_CTRL, 1);
+        b.write128(0x1000, tag(1, 3, false, 0x3000)); // ref 1 qw from 0x3000
+        b.write128(0x1010, tag(0, 7, false, 0)); // end
+        b.write128(0x3000, 0xAAAA);
+        b.write32(0x1000_D480, 0x100); // SADR
+        b.write32(0x1000_D430, 0x1000); // TADR
+        b.write32(0x1000_D400, 0x144); // STR | TTE | chain
+        run_events(&mut b, 1000);
+        assert_eq!(b.read32(0x1000_D400) & 0x100, 0);
+        let q = |o: usize| u128::from_le_bytes(b.scratchpad[o..o + 16].try_into().unwrap());
+        assert_eq!(q(0x100), tag(1, 3, false, 0x3000));
+        assert_eq!(q(0x110), 0xAAAA);
+        assert_eq!(q(0x120), tag(0, 7, false, 0));
+    }
+
+    #[test]
+    fn vif0_chain_ignores_dir() {
+        // Games start VIF0 chains with CHCR = 0x144 (DIR = 0): VIF0 has a fixed direction and
+        // must still receive the data (here an MPG into VU0 micro memory).
+        let mut b = Bus::new();
+        b.write32(D_CTRL, 1);
+        b.write128(0x1000, tag(1, 7, false, 0) | ((0x4A01_0000u128) << 96)); // end, TTE word: MPG 1 at 0
+        b.write128(0x1010, 0x3333_3333_4444_4444); // one instruction, then two NOP VIFcodes
+        b.write32(0x1000_8030, 0x1000);
+        b.write32(0x1000_8000, 0x144); // STR | TTE | chain, DIR = 0
+        run_events(&mut b, 1000);
+        assert_eq!(b.read32(0x1000_8000) & 0x100, 0);
+        assert_eq!(u32::from_le_bytes(b.vu0.code[0..4].try_into().unwrap()), 0x4444_4444);
+        assert_eq!(u32::from_le_bytes(b.vu0.code[4..8].try_into().unwrap()), 0x3333_3333);
+    }
+
+    #[test]
     fn gif_chain_all_tags() {
         let mut b = Bus::new();
         b.write32(D_CTRL, 1);
@@ -805,6 +846,29 @@ mod tests {
         b.write32(GIF, 0x105);
         run_events(&mut b, 1 << 20);
         assert_eq!(b.read32(GIF) & 0x100, 0);
+    }
+
+    #[test]
+    fn from_spr_destination_chain() {
+        // fromSPR chain mode: the tags are in the scratchpad at SADR, each followed by its data.
+        let mut b = Bus::new();
+        b.write32(D_CTRL, 1);
+        let mut put = |o: usize, v: u128| b.scratchpad[o..o + 16].copy_from_slice(&v.to_le_bytes());
+        put(0x150, tag(1, 1, false, 0x4000)); // cnt 1 qw -> 0x4000
+        put(0x160, 0x1111);
+        put(0x170, tag(2, 7, false, 0x5000)); // end 2 qw -> 0x5000
+        put(0x180, 0x2222);
+        put(0x190, 0x3333);
+        put(0x0, tag(1, 3, false, 0x6000)); // must not be read (TADR = 0)
+        b.write32(0x1000_D080, 0x150); // SADR
+        b.write32(0x1000_D000, 0x104); // STR | chain
+        run_events(&mut b, 1000);
+        assert_eq!(b.read32(0x1000_D000) & 0x100, 0);
+        assert_eq!(b.read32(0x4000), 0x1111);
+        assert_eq!(b.read32(0x5000), 0x2222);
+        assert_eq!(b.read32(0x5010), 0x3333);
+        assert_eq!(b.read32(0x6000), 0);
+        assert_eq!(b.read32(0x1000_D080), 0x1A0);
     }
 
     #[test]
