@@ -18,6 +18,22 @@ const XFER_DELAY: u64 = 2048;
 
 pub const RECV1_OK: u32 = 0x1100;
 pub const RECV1_NONE: u32 = 0x1D100;
+/// RECV1 bits set when any packet of a transfer got no answer (besides its per-packet bit).
+const RECV1_ERR: u32 = 0xC000;
+
+/// RECV1 after a transfer of `n` packets, `failed` = bit mask of the unanswered packets.
+/// Bit 16 + n flags packet n; bit 13 (a fatal transfer error for PADMAN) is never set.
+/// A single packet to an empty port gives the familiar 0x1D100.
+fn recv1_value(n: usize, failed: u32) -> u32 {
+    if n == 0 {
+        return RECV1_NONE;
+    }
+    if failed == 0 {
+        RECV1_OK
+    } else {
+        RECV1_OK | RECV1_ERR | (failed & 0xFFFF) << 16
+    }
+}
 
 pub struct Sio2 {
     pub send3: [u32; 16],
@@ -87,13 +103,28 @@ impl Sio2 {
 fn process(bus: &mut Bus) {
     let buttons = bus.pad_buttons;
     let s = &mut bus.iop.sio2;
-    let mut recv1 = RECV1_NONE;
+    // Bit 16 + n of RECV1 flags packet n as unanswered (no device); PADMAN checks each
+    // packet of a multi-port transfer by its own bit.
+    let mut failed: u32 = 0;
     // The BIOS DMAs one fixed-size block per packet (e.g. 144 bytes) although a packet
     // only uses its first TX bytes: with block input the packets start at block borders.
     let n_packets = s.send3.iter().take_while(|&&v| v != 0).count();
     let stride = if n_packets > 0 && s.dma_in_len > 0 && s.dma_in_len % n_packets == 0 { s.dma_in_len / n_packets } else { 0 };
     let block_in: Vec<u8> = if stride > 0 { s.fifo_in.drain(..).collect() } else { Vec::new() };
     let mut replies: Vec<Vec<u8>> = Vec::new();
+    if s.trace_on && s.trace.len() < 200_000 {
+        let now = bus.sched.now();
+        let s3: Vec<String> = s.send3[..n_packets].iter().map(|v| format!("{v:08x}")).collect();
+        s.trace.push(format!(
+            "xfer t={now} ctrl {:08x} send3 [{}] send1 {:08x?} send2 {:08x?} fifo {} dma {}",
+            s.ctrl,
+            s3.join(" "),
+            s.send1,
+            s.send2,
+            s.fifo_in.len() + block_in.len(),
+            s.dma_in_len
+        ));
+    }
     s.dma_in_len = 0;
     for i in 0..16 {
         let s3 = s.send3[i];
@@ -138,10 +169,12 @@ fn process(bus: &mut Bus) {
                 if reply.len() > 24 { ".." } else { "" }
             ));
         }
-        recv1 = if present { RECV1_OK } else { RECV1_NONE };
+        if !present {
+            failed |= 1 << i;
+        }
         replies.push(reply);
     }
-    s.recv1 = recv1;
+    s.recv1 = recv1_value(n_packets, failed);
     s.recv2 = 0xF;
     s.recv3 = 0;
     match s.pending_out.take() {
@@ -331,6 +364,48 @@ mod tests {
         assert_eq!(ev, Event::Sio2(EV_DONE));
         on_event(&mut bus, EV_DONE);
         assert_ne!(bus.iop.intc.stat & (1 << INT_SIO2), 0);
+    }
+
+    /// One transfer polling both ports (the early PADMAN does this): RECV1 flags only the
+    /// unanswered packet (bit 16 + index), so the pad on port 0 is not taken as missing.
+    #[test]
+    fn recv1_flags_each_unanswered_packet() {
+        let mut bus = Bus::new();
+        bus.pad_buttons = BTN_TEST;
+        write(&mut bus, 0x1F80_8268, 0xC, 4);
+        write(&mut bus, 0x1F80_8200, 0x0014_0540, 4); // port 0, 5 bytes
+        write(&mut bus, 0x1F80_8204, 0x0014_0541, 4); // port 1, 5 bytes
+        write(&mut bus, 0x1F80_8208, 0, 4);
+        for b in [0x01, 0x42, 0, 0, 0, 0x01, 0x42, 0, 0, 0] {
+            write(&mut bus, 0x1F80_8260, b, 1);
+        }
+        write(&mut bus, 0x1F80_8268, 1, 4);
+        let recv1 = read(&mut bus, 0x1F80_826C, 4);
+        assert_eq!(recv1 & (1 << 16), 0, "port 0 answered");
+        assert_ne!(recv1 & (1 << 17), 0, "port 1 is empty");
+        assert_eq!(recv1 & (1 << 13), 0);
+        let r: Vec<u32> = (0..10).map(|_| read(&mut bus, 0x1F80_8264, 1)).collect();
+        assert_eq!(r[..5], [0xFF, 0x41, 0x5A, 0xFF, 0xBF]);
+        assert_eq!(r[5..], [0xFF; 5]);
+        // both answered / both missing
+        assert_eq!(recv1_value(2, 0), RECV1_OK);
+        assert_eq!(recv1_value(1, 1), RECV1_NONE);
+        assert_eq!(recv1_value(2, 3), RECV1_OK | RECV1_ERR | 0x3_0000);
+    }
+    const BTN_TEST: u16 = 1 << 14; // Cross
+
+    /// 0x41 reports the reply-byte mask only in analog mode; 0x40 answers there too.
+    #[test]
+    fn query_mask_depends_on_mode() {
+        let mut bus = Bus::new();
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x41, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 3, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x41, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A]);
+        let r = run(&mut bus, 0, &[0x01, 0x40, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0x00, 0x00, 0x02, 0x00, 0x00, 0x5A]);
     }
 
     #[test]
