@@ -453,3 +453,37 @@ pub extern "C" fn ps2_cdvd_timing(accurate: u32) {
         s.bus.iop.cdvd.timing = if accurate != 0 { crate::iop::cdvd::Timing::Accurate } else { crate::iop::cdvd::Timing::Fast }
     })
 }
+
+// ---- Audio (SPU2 output, 48 kHz interleaved stereo i16) -------------------------------------
+
+/// 1: collect the SPU2 output in a ring buffer (up to 1 s; older frames are dropped if not
+/// taken), 0: stop collecting and drop what is buffered. Survives nothing: call again after
+/// `ps2_init` / `ps2_load_bios` (they recreate the machine).
+#[no_mangle]
+pub extern "C" fn ps2_audio_enable(on: u32) {
+    with(|s| {
+        let a = &mut s.bus.iop.spu2.mix.audio;
+        a.enabled = on != 0;
+        if on == 0 {
+            a.ring.clear();
+        }
+    });
+}
+
+/// Stereo frames waiting in the ring.
+#[no_mangle]
+pub extern "C" fn ps2_audio_available() -> u32 {
+    with(|s| (s.bus.iop.spu2.mix.audio.ring.len() / 2) as u32)
+}
+
+/// Move up to `max` frames into the staging buffer (`ps2_audio_ptr`, 2 x i16 per frame,
+/// valid until the next call). Returns the number of frames.
+#[no_mangle]
+pub extern "C" fn ps2_audio_take(max: u32) -> u32 {
+    with(|s| s.bus.iop.spu2.mix.audio.take(max as usize) as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_audio_ptr() -> *const i16 {
+    with(|s| s.bus.iop.spu2.mix.audio.staging.as_ptr())
+}

@@ -233,6 +233,10 @@ fn try_start(bus: &mut Bus, c: usize) {
     }
     let words = if c == CH_SIF0 { run_sif0(bus) } else { run_block(bus, c) };
     bus.iop.dma.ch[c].busy = true;
+    // SPU2 ADMA: the data waits in the SPU2 queue; completion comes from `spu2_adma_done`.
+    if (c == CH_SPU2_0 || c == CH_SPU2_1) && bus.iop.spu2.mix.cores[(c == CH_SPU2_1) as usize].adma.queued() > 0 {
+        return;
+    }
     bus.sched.schedule(Event::IopDma(c as u8), (words * CYCLES_PER_WORD).max(MIN_DELAY));
     if c == CH_SIF0 {
         crate::sif::service(bus);
@@ -255,6 +259,16 @@ pub fn cdvd_block(bus: &mut Bus, data: &[u8], bsize: usize) {
     ch.madr = ch.madr.wrapping_add(bsize as u32) & 0x00FF_FFFF;
     let blocks = (ch.bcr >> 16).saturating_sub(1);
     ch.bcr = (ch.bcr & 0xFFFF) | blocks << 16;
+}
+
+/// SPU2 ADMA: the queued data of the channel for `core` has gone into sound RAM (or was
+/// dropped): completion event.
+pub fn spu2_adma_done(bus: &mut Bus, core: usize) {
+    let c = if core == 0 { CH_SPU2_0 } else { CH_SPU2_1 };
+    if bus.iop.dma.ch[c].busy {
+        bus.sched.cancel(Event::IopDma(c as u8));
+        bus.sched.schedule(Event::IopDma(c as u8), MIN_DELAY);
+    }
 }
 
 /// CDVD drive mode: all blocks moved (or the command's data ended): completion event.
