@@ -938,6 +938,7 @@ fn finish(bus: &mut Bus) {
 
 /// `Event::Ipu`: end of a command.
 pub fn on_event(bus: &mut Bus) {
+    let _p = crate::sprof::enter(crate::sprof::IPU);
     let now = bus.sched.now();
     let ipu = &mut bus.ipu;
     match ipu.done_at {

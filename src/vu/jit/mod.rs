@@ -293,6 +293,7 @@ impl Vu {
     }
 
     fn jit_compile(&mut self, key: u32, pc: u32, de: bool, te: bool) -> Option<u32> {
+        let _p = crate::sprof::enter(crate::sprof::VU1_COMPILE);
         let plan = plan::region(&self.code, pc, de, te)?;
         let mut m = crate::ee::jit::wasm::Module::new();
         let im = emit::Imports::declare(&mut m);
@@ -422,6 +423,7 @@ pub(crate) fn execute(bus: &mut Bus, de: bool, te: bool) -> (Stop, bool) {
         bus.vu1.jit.stats.bypass += 1;
         let (vu, other) = (&mut bus.vu1, &mut bus.vu0);
         let mut c = Ctx { other, gs: &mut bus.gs, macro_mode: false, kicked: false };
+        let _p = crate::sprof::enter(crate::sprof::VU1_INTERP);
         let stop = vu.execute(&mut c, max, de, te);
         return (stop, c.kicked);
     }
@@ -448,7 +450,10 @@ pub(crate) fn execute(bus: &mut Bus, de: bool, te: bool) -> (Stop, bool) {
                 c.end_after = 0;
             }
             vu.jit.stats.calls += 1;
-            let code = call_region(fidx, bus, ctx);
+            let code = {
+                let _p = crate::sprof::enter(crate::sprof::VU1_JIT);
+                call_region(fidx, bus, ctx)
+            };
             let vu = &mut bus.vu1;
             let c = unsafe { &*ctx };
             ctx_to_vu(c, vu);
@@ -473,7 +478,9 @@ pub(crate) fn execute(bus: &mut Bus, de: bool, te: bool) -> (Stop, bool) {
         bus.vu1.jit.stats.pairs_interp += 1;
         let (vu, other) = (&mut bus.vu1, &mut bus.vu0);
         let mut c = Ctx { other, gs: &mut bus.gs, macro_mode: false, kicked: false };
+        let _p = crate::sprof::enter(crate::sprof::VU1_INTERP);
         let s = vu.step(&mut c, de, te, &mut end_after);
+        drop(_p);
         kicked |= c.kicked;
         if let Some(s) = s {
             stop = s;

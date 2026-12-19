@@ -483,6 +483,7 @@ fn set_lsa(regs: &mut [u16], c: usize, v: usize, lsa: u32) {
 /// Generate every sample due at EE cycle `now` (see the module docs), then deliver IRQs and
 /// ADMA DMA completions.
 pub fn run_until(bus: &mut Bus, now: u64) {
+    let _p = crate::sprof::enter(crate::sprof::SPU2);
     let target = now / EE_CYCLES_PER_SAMPLE;
     if bus.iop.spu2.mix.samples >= target {
         return;

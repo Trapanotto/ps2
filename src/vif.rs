@@ -249,6 +249,7 @@ pub fn on_event(_bus: &mut Bus, _n: u8) {}
 // ---------------------------------------------------------------------------------------------
 
 fn process(bus: &mut Bus, n: usize, mut d: &[u8]) {
+    let _p = crate::sprof::enter(crate::sprof::VIF);
     loop {
         if bus.vif[n].stalled {
             bus.vif[n].queue.extend_from_slice(d);

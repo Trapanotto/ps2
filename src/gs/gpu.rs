@@ -755,6 +755,7 @@ impl Gs {
     }
 
     pub(super) fn gpu_point(&mut self, v: Vertex) {
+        let _p = crate::sprof::enter(crate::sprof::GS_REC);
         let c = self.setup_draw(v.q);
         let x = (v.x - c.ofx + 8) >> 4;
         let y = (v.y - c.ofy + 8) >> 4;
@@ -767,6 +768,7 @@ impl Gs {
     }
 
     pub(super) fn gpu_line(&mut self, a: Vertex, b: Vertex) {
+        let _p = crate::sprof::enter(crate::sprof::GS_REC);
         let c = self.setup_draw(b.q);
         let ax = (a.x - c.ofx + 8) >> 4;
         let ay = (a.y - c.ofy + 8) >> 4;
@@ -803,6 +805,7 @@ impl Gs {
     }
 
     pub(super) fn gpu_sprite(&mut self, a: Vertex, b: Vertex) {
+        let _p = crate::sprof::enter(crate::sprof::GS_REC);
         let c = self.setup_draw(b.q);
         let mut x0 = (a.x - c.ofx) as i64;
         let mut x1 = (b.x - c.ofx) as i64;
@@ -898,6 +901,7 @@ impl Gs {
     }
 
     pub(super) fn gpu_triangle(&mut self, vs: [Vertex; 3]) {
+        let _p = crate::sprof::enter(crate::sprof::GS_REC);
         let c = self.setup_draw(vs[2].q);
         let mut p = [(0i64, 0i64); 3];
         for i in 0..3 {
@@ -1041,6 +1045,7 @@ impl Gs {
 
     /// Host->local transfer data (whole 64-bit words, never past the end of the transfer).
     pub(super) fn gpu_trx_data(&mut self, data: &[u8]) {
+        let _p = crate::sprof::enter(crate::sprof::GS_REC);
         let g = self.gpu.as_mut().unwrap();
         if !g.up.active {
             return;

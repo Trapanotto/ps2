@@ -680,3 +680,43 @@ pub extern "C" fn ps2_audio_take(max: u32) -> u32 {
 pub extern "C" fn ps2_audio_ptr() -> *const i16 {
     with(|s| s.bus.iop.spu2.mix.audio.staging.as_ptr())
 }
+
+/// Stage profiler (feature `stageprof`): `on` != 0 resets and starts it, 0 stops it.
+#[cfg(feature = "stageprof")]
+#[no_mangle]
+pub extern "C" fn ps2_prof_enable(on: u32) {
+    if on != 0 {
+        with(|s| *PROF_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = s.frame);
+    }
+    crate::sprof::enable(on != 0);
+}
+
+#[cfg(feature = "stageprof")]
+static PROF_FRAME: Mutex<u64> = Mutex::new(0);
+
+/// Stage profiler report (per frame since `ps2_prof_enable(1)`, plus VU1 JIT counters) into
+/// the message buffer (`ps2_jit_msg_ptr`); returns its length.
+#[cfg(feature = "stageprof")]
+#[no_mangle]
+pub extern "C" fn ps2_prof_text() -> usize {
+    let msg = with(|s| {
+        let f = (s.frame - *PROF_FRAME.lock().unwrap_or_else(|e| e.into_inner())).max(1) as f64;
+        let t = &s.bus.vu1.jit.stats;
+        format!(
+            "{}  vu1 jit: runs {} calls {} pairs jit {} interp {} compiles {} revalidated {} invalidated {} bypass {} (totals)\n  gs stats: {:?}\n",
+            crate::sprof::report(f),
+            t.runs,
+            t.calls,
+            t.pairs_jit,
+            t.pairs_interp,
+            t.compiles,
+            t.revalidated,
+            t.invalidated,
+            t.bypass,
+            s.bus.gs.stats
+        )
+    });
+    let mut m = JIT_MSG.lock().unwrap_or_else(|e| e.into_inner());
+    *m = msg;
+    m.len()
+}

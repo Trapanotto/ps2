@@ -34,12 +34,14 @@ pub fn run(bus: &mut Bus, n: usize, start: Option<u32>) {
     let shift = if n == 0 { 0 } else { 8 };
     let de = fbrst & (4 << shift) != 0;
     let te = fbrst & (8 << shift) != 0;
+    let _p = crate::sprof::enter(if n == 0 { crate::sprof::VU0 } else { crate::sprof::VU1_GLUE });
     let (stop, kicked) = if n == 1 && super::jit::active(bus) {
         bus.vu1.start(start);
         super::jit::execute(bus, de, te)
     } else {
         let (vu, other) = if n == 0 { (&mut bus.vu0, &mut bus.vu1) } else { (&mut bus.vu1, &mut bus.vu0) };
         let mut ctx = Ctx { other, gs: &mut bus.gs, macro_mode: false, kicked: false };
+        let _q = crate::sprof::enter(if n == 0 { crate::sprof::VU0 } else { crate::sprof::VU1_INTERP });
         vu.start(start);
         let stop = vu.execute(&mut ctx, MAX_INSTRUCTIONS, de, te);
         (stop, ctx.kicked)
