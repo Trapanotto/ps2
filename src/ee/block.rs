@@ -52,10 +52,12 @@ pub(crate) const FLAG_PAGES: usize = 1 << 20;
 
 /// Default maximum block length (instructions, excluding a trailing delay slot).
 pub const DEFAULT_BLOCK_MAX: usize = 64;
-const MAP_BITS: u32 = 16;
+const MAP_BITS: u32 = 17;
 pub(crate) const MAP_MASK: usize = (1 << MAP_BITS) - 1;
-/// Decoded-instruction arena capacity; when full the whole cache is flushed.
-pub(crate) const ARENA_CAP: usize = 1 << 17;
+/// Decoded-instruction arena capacity; when full the whole cache is flushed. Large enough for the
+/// per-frame working set of big games (GTA III decodes ~130K instructions every frame or two;
+/// a smaller arena flushes the block cache and all JIT code over and over).
+pub(crate) const ARENA_CAP: usize = 1 << 19;
 /// Idle detection compares at most this many registers written by the loop body.
 const MAX_WREGS: usize = 8;
 /// Upper bound for one idle fast-forward (keeps `run`'s u32 cycle result in range).
@@ -377,6 +379,10 @@ pub struct Stats {
     pub exits: [u64; 4],
     /// Stores into pages holding decoded code (each ends the chain).
     pub code_stores: u64,
+    /// Block-map slots taken over by a block at another pc / blocks re-decoded because their
+    /// words changed.
+    pub evictions: u64,
+    pub changed: u64,
 }
 /// Start pc of the block being executed, published for an external sampling profiler
 /// (`examples/bios.rs --sample`) when `Ee::sample` is set.
@@ -1735,6 +1741,13 @@ impl Ee {
                 self.blocks.map[idx] = e;
                 self.stats.revalidated += 1;
                 return Some(e);
+            }
+        }
+        if e.len > 0 {
+            if e.pc == pc {
+                self.stats.changed += 1;
+            } else {
+                self.stats.evictions += 1;
             }
         }
         if arena.len() + self.block_max + 2 > ARENA_CAP {

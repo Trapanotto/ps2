@@ -33,7 +33,7 @@ function insertDisc(x) {
   const name = new TextEncoder().encode(process.env.DISC.split(/[\\/]/).pop());
   x.ps2_disc_insert(put(x, name), name.length);
 }
-const profDump = (x) => (x.ps2_prof_text ? new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_prof_text())) : '');
+const profDump = (x) => { if (!x.ps2_prof_text) return ''; const n = x.ps2_prof_text(); return new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), n)); };
 
 for (let r = 0; r < reps; r++) {
   for (const on of modes) {

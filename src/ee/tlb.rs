@@ -311,6 +311,11 @@ impl Mmu {
             self.set_asid(asid);
         }
         if erl != self.erl {
+            // Decoded code in kuseg stays valid where the page translates to the same
+            // physical page both ways (e.g. the kernel's identity mapping of main RAM, while
+            // it toggles ERL); anything else drops all decoded code.
+            let mut watched = Vec::new();
+            self.watch_range(0, (KUSEG_END as u64) << 12, &mut watched);
             self.erl = erl;
             self.stats.rebuilds += 1;
             if erl {
@@ -318,8 +323,7 @@ impl Mmu {
             } else {
                 self.refill(0, KUSEG_END);
             }
-            // Code decoded in kuseg was translated the other way (rare: reset, BIOS start).
-            self.request_code_flush();
+            self.check_watch(&watched);
         }
         if mode != self.mode {
             self.mode = mode;
@@ -381,10 +385,13 @@ impl Mmu {
         seg >= 6 || (seg < 4 && !self.erl)
     }
 
-    /// A block was decoded at virtual address `va`.
+    /// A block was decoded at virtual address `va`. Remembered for every page whose
+    /// translation can change: TLB-mapped segments, and kuseg whatever ERL is now (an ERL
+    /// change switches kuseg between the TLB and the identity mapping).
     #[inline]
     pub fn note_code(&mut self, va: u32) {
-        if self.tlb_mapped(va) {
+        let seg = va >> 29;
+        if seg >= 6 || seg < 4 {
             let vp = (va >> 12) as usize;
             self.code[vp >> 6] |= 1 << (vp & 63);
             self.code_any = true;
@@ -396,15 +403,20 @@ impl Mmu {
             return;
         }
         let first = base >> 12;
-        let n = (span >> 12) as u32;
-        for vp in first..first.saturating_add(n).min(VPAGES as u32) {
-            let w = self.code[(vp >> 6) as usize];
+        let end = first.saturating_add((span >> 12) as u32).min(VPAGES as u32);
+        let mut vp = first;
+        while vp < end {
+            let w = self.code[(vp >> 6) as usize] >> (vp & 63);
             if w == 0 {
+                // No code in the rest of this 64-page word.
+                vp = (vp | 63) + 1;
                 continue;
             }
-            if w & (1 << (vp & 63)) != 0 {
+            vp += w.trailing_zeros();
+            if vp < end {
                 out.push((vp, self.page_sig(vp)));
             }
+            vp += 1;
         }
     }
     fn check_watch(&mut self, w: &[(u32, Option<u32>)]) {

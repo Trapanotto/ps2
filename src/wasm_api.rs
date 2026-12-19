@@ -681,39 +681,74 @@ pub extern "C" fn ps2_audio_ptr() -> *const i16 {
     with(|s| s.bus.iop.spu2.mix.audio.staging.as_ptr())
 }
 
+/// Stage profiler snapshot taken by `ps2_prof_enable(1)`: frame, GS counters, VU1 JIT counters.
+#[cfg(feature = "stageprof")]
+static PROF_BASE: Mutex<Option<(u64, [u64; crate::gs::STAT_COUNT], crate::vu::jit::VuJitStats, crate::ee::jit::JitStats, u64, crate::ee::block::Stats, u64)>> = Mutex::new(None);
+
 /// Stage profiler (feature `stageprof`): `on` != 0 resets and starts it, 0 stops it.
 #[cfg(feature = "stageprof")]
 #[no_mangle]
 pub extern "C" fn ps2_prof_enable(on: u32) {
     if on != 0 {
-        with(|s| *PROF_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = s.frame);
+        with(|s| *PROF_BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some((s.frame, s.bus.gs.stats, s.bus.vu1.jit.stats, s.ee.jit.stats, s.bus.sched.now(), s.ee.stats, s.bus.mmu.stats.code_flushes)));
     }
     crate::sprof::enable(on != 0);
 }
 
-#[cfg(feature = "stageprof")]
-static PROF_FRAME: Mutex<u64> = Mutex::new(0);
-
-/// Stage profiler report (per frame since `ps2_prof_enable(1)`, plus VU1 JIT counters) into
-/// the message buffer (`ps2_jit_msg_ptr`); returns its length.
+/// Stage profiler report (per frame since `ps2_prof_enable(1)`, plus GS and VU1 JIT counters
+/// per frame) into the message buffer (`ps2_jit_msg_ptr`); returns its length.
 #[cfg(feature = "stageprof")]
 #[no_mangle]
 pub extern "C" fn ps2_prof_text() -> usize {
     let msg = with(|s| {
-        let f = (s.frame - *PROF_FRAME.lock().unwrap_or_else(|e| e.into_inner())).max(1) as f64;
+        let (f0, g0, v0, e0, c0, b0, m0) = PROF_BASE.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
+        let f = (s.frame - f0).max(1) as f64;
         let t = &s.bus.vu1.jit.stats;
+        let g = &s.bus.gs.stats;
+        let pf = |a: u64, b: u64| (a - b) as f64 / f;
+        let e = &s.ee.jit.stats;
+        let cyc = (s.bus.sched.now() - c0).max(1) as f64;
+        let pc = |a: u64, b: u64| 100.0 * (a - b) as f64 / cyc;
+        let mut reasons = String::new();
+        for i in 0..32 {
+            if e.reasons[i] != e0.reasons[i] {
+                reasons += &format!(" {i}:{:.0}", pf(e.reasons[i], e0.reasons[i]));
+            }
+        }
+        let ee = format!(
+            "  ee jit per frame: calls {:.0} cycles in jit {:.1}% interp [none {:.1} idle {:.1} probe {:.1} loop {:.1} tail {:.1}]% resumes {:.0} exits {:?} next same/other/none {:.0}/{:.0}/{:.0} regions {:.1} invalidated {:.1} flushes {:.2} reasons{}\n",
+            pf(e.calls, e0.calls), pc(e.cycles, e0.cycles),
+            pc(e.interp[0], e0.interp[0]), pc(e.interp[1], e0.interp[1]), pc(e.interp[2], e0.interp[2]), pc(e.interp[3], e0.interp[3]), pc(e.interp[4], e0.interp[4]),
+            pf(e.resumes, e0.resumes), core::array::from_fn::<f64, 6, _>(|i| ((e.exits[i] - e0.exits[i]) as f64 / f).round()),
+            pf(e.next[0], e0.next[0]), pf(e.next[1], e0.next[1]), pf(e.next[2], e0.next[2]),
+            pf(e.regions, e0.regions), pf(e.invalidated, e0.invalidated), pf(e.flushes, e0.flushes), reasons
+        );
+        let b = &s.ee.stats;
+        let ee = format!(
+            "{ee}  ee blocks per frame: decoded {:.0} revalidated {:.0} flushes {:.2} (tlb code flushes {:.2}) code stores {:.0} generic {:.0} runs {:.0} blocks {:.0} instrs {:.0} idle skips {:.0} loop skips {:.0} stepped {:.0} evictions {:.0} changed {:.0}\n",
+            pf(b.decoded, b0.decoded), pf(b.revalidated, b0.revalidated), pf(b.flushes, b0.flushes),
+            pf(s.bus.mmu.stats.code_flushes, m0), pf(b.code_stores, b0.code_stores), pf(b.generic, b0.generic), pf(b.runs, b0.runs),
+            pf(b.blocks, b0.blocks), pf(b.instrs, b0.instrs), pf(b.idle_skips, b0.idle_skips), pf(b.loop_skips, b0.loop_skips), pf(b.stepped, b0.stepped), pf(b.evictions, b0.evictions), pf(b.changed, b0.changed)
+        );
         format!(
-            "{}  vu1 jit: runs {} calls {} pairs jit {} interp {} compiles {} revalidated {} invalidated {} bypass {} (totals)\n  gs stats: {:?}\n",
+            "{}{}  per frame: vu1 runs {:.0} (jit runs {:.0} calls {:.0} pairs jit {:.0} interp {:.0} compiles {:.2} revalidated {:.1} invalidated {:.2} bypass {:.1}) xgkicks {:.0} path1/2/3 qw {:.0}/{:.0}/{:.0} prims {:.0} vu0 runs {:.0}\n",
             crate::sprof::report(f),
-            t.runs,
-            t.calls,
-            t.pairs_jit,
-            t.pairs_interp,
-            t.compiles,
-            t.revalidated,
-            t.invalidated,
-            t.bypass,
-            s.bus.gs.stats
+            ee,
+            pf(g[crate::gs::STAT_VU1_RUNS], g0[crate::gs::STAT_VU1_RUNS]),
+            pf(t.runs, v0.runs),
+            pf(t.calls, v0.calls),
+            pf(t.pairs_jit, v0.pairs_jit),
+            pf(t.pairs_interp, v0.pairs_interp),
+            pf(t.compiles, v0.compiles),
+            pf(t.revalidated, v0.revalidated),
+            pf(t.invalidated, v0.invalidated),
+            pf(t.bypass, v0.bypass),
+            pf(g[crate::gs::STAT_XGKICKS], g0[crate::gs::STAT_XGKICKS]),
+            pf(g[crate::gs::STAT_PATH1_QW], g0[crate::gs::STAT_PATH1_QW]),
+            pf(g[crate::gs::STAT_PATH2_QW], g0[crate::gs::STAT_PATH2_QW]),
+            pf(g[crate::gs::STAT_PATH3_QW], g0[crate::gs::STAT_PATH3_QW]),
+            pf(g[crate::gs::STAT_PRIMS], g0[crate::gs::STAT_PRIMS]),
+            pf(g[crate::gs::STAT_VU0_RUNS], g0[crate::gs::STAT_VU0_RUNS]),
         )
     });
     let mut m = JIT_MSG.lock().unwrap_or_else(|e| e.into_inner());

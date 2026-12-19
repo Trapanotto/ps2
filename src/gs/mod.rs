@@ -367,7 +367,7 @@ impl Gs {
     /// FIFO). Each path keeps its own packet state, so packets split across calls on different
     /// paths do not corrupt each other (the real GIF arbitrates at packet boundaries).
     pub fn gif_transfer_path(&mut self, path: usize, data: &[u8]) {
-    let _p = crate::sprof::enter(crate::sprof::GIF);
+        let _p = crate::sprof::enter(crate::sprof::GIF);
         let path = path.clamp(1, 3);
         if path == 1 {
             // Every XGKICK starts a new PATH1 transfer at a GIFtag. A previous kick whose data
