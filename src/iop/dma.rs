@@ -309,7 +309,7 @@ fn run_block(bus: &mut Bus, c: usize) -> u64 {
             crate::iop::sio2::dma_in(bus, &data);
         }
         CH_SIO2_OUT => {
-            let data = crate::iop::sio2::dma_out(bus, len);
+            let data = crate::iop::sio2::dma_out(bus, ch.madr, len);
             ram_write(bus, ch.madr, &data);
         }
         _ => {}
