@@ -24,3 +24,4 @@ pub mod tlbtest;
 pub mod vif;
 pub mod vu;
 pub mod wasm_api;
+pub mod wasm_gs;

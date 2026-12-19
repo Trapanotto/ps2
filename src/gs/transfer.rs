@@ -527,4 +527,38 @@ impl Gs {
     pub fn take_download_event(&mut self) -> bool {
         std::mem::take(&mut self.dl.event)
     }
+
+    // ---- split GS (see the stream module) ----
+
+    /// Front end: TRXDIR = 1 written. Same bookkeeping as `trx_start` with the WebGPU recorder:
+    /// the data is outstanding (`waiting`, the FIFO reads empty) until the back end delivers it.
+    pub(super) fn trx_start_remote(&mut self) {
+        let bb = self.bitbltbuf;
+        let pos = self.trxpos;
+        let w = (self.trxreg & 0xFFF) as u32;
+        let h = ((self.trxreg >> 32) & 0xFFF) as u32;
+        let p = [((bb >> 24) & 0x3F) as u32, (bb & 0x3FFF) as u32, ((bb >> 16) & 0x3F) as u32, (pos & 0x7FF) as u32, ((pos >> 16) & 0x7FF) as u32, w, h];
+        self.dl = Download { event: true, ..Download::default() };
+        if w != 0 && h != 0 {
+            self.dl.waiting = Some(p);
+        }
+    }
+
+    /// Front end: a local->host transfer waits for its data from the back end.
+    pub(super) fn download_waiting(&self) -> bool {
+        self.dl.waiting.is_some()
+    }
+
+    /// Front end: the back end's packed data for the waiting transfer.
+    pub(super) fn download_deliver(&mut self, data: Vec<u64>) {
+        if self.dl.waiting.take().is_some() {
+            self.dl.data = data;
+            self.dl.pos = 0;
+        }
+    }
+
+    /// Back end: the packed data of the last local->host transfer (nothing is read here).
+    pub(super) fn download_snapshot(&self) -> &[u64] {
+        &self.dl.data
+    }
 }
