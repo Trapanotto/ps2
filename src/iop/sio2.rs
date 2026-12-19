@@ -1,7 +1,13 @@
 //! SIO2 (pads / memory cards, 0x1F808200..0x1F80828F) and legacy SIO0 (0x1F801040..).
-//! Port 0 has a digital pad (DualShock protocol); everything else is not connected.
+//!
+//! Device byte 0x01 selects a DualShock (`pad.rs`), 0x81 a memory card (`mcd.rs`). Port 0
+//! has a digital pad by default (the DualShock 2 protocol incl. analog mode is complete on
+//! both ports; port 1 is unconnected until `pads[1].connected` is set); both card slots are
+//! empty until a card is inserted.
 
 use super::intc::INT_SIO2;
+use super::mcd::MemCard;
+use super::pad::Pad;
 use crate::bus::Bus;
 use crate::scheduler::Event;
 use std::collections::VecDeque;
@@ -13,7 +19,6 @@ const XFER_DELAY: u64 = 2048;
 pub const RECV1_OK: u32 = 0x1100;
 pub const RECV1_NONE: u32 = 0x1D100;
 
-#[derive(Default)]
 pub struct Sio2 {
     pub send3: [u32; 16],
     pub send1: [u32; 4],
@@ -25,82 +30,138 @@ pub struct Sio2 {
     pub recv2: u32,
     pub recv3: u32,
     pub istat: u32,
-    /// Pad 0 in config (escape) mode.
-    pub pad_config: bool,
+    /// Controllers on port 0 / 1.
+    pub pads: [Pad; 2],
+    /// Memory cards in slot 0 / 1.
+    pub cards: [Option<Box<MemCard>>; 2],
+    /// Record every card / pad transfer in `trace` (diagnostics).
+    /// Reply DMA armed before the data existed: (IOP RAM address, length).
+    /// Length of the last command DMA (bytes).
+    pub dma_in_len: usize,
+    pub pending_out: Option<(u32, usize)>,
+    pub trace_on: bool,
+    pub trace: Vec<String>,
     /// Legacy SIO0 mode / ctrl / baud.
     pub sio0: [u16; 4],
 }
 
-impl Sio2 {
-    pub fn new() -> Self {
-        Self { recv1: RECV1_NONE, recv2: 0xF, ..Default::default() }
+impl Default for Sio2 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Build the pad reply to `input` (reply has the same length).
-fn pad_reply(s: &mut Sio2, input: &[u8], buttons: u16) -> Vec<u8> {
-    let len = input.len();
-    let cmd = input.get(1).copied().unwrap_or(0);
-    let p = input.get(3).copied().unwrap_or(0);
-    let id: u8 = if s.pad_config { 0xF3 } else { 0x41 };
-    let b = !buttons;
-    let (data, filler): (Vec<u8>, u8) = match cmd {
-        0x42 => (vec![b as u8, (b >> 8) as u8], 0xFF),
-        0x43 => {
-            let d = if s.pad_config { vec![0; 6] } else { vec![b as u8, (b >> 8) as u8] };
-            s.pad_config = p == 1;
-            (d, 0)
-        }
-        0x44 => (vec![0; 6], 0),
-        0x45 => (vec![0x03, 0x02, 0x00, 0x02, 0x01, 0x00], 0),
-        0x46 => {
-            if p == 0 {
-                (vec![0x00, 0x00, 0x01, 0x02, 0x00, 0x0A], 0)
-            } else {
-                (vec![0x00, 0x00, 0x01, 0x01, 0x01, 0x14], 0)
-            }
-        }
-        0x47 => (vec![0x00, 0x00, 0x02, 0x00, 0x01, 0x00], 0),
-        0x4C => (vec![0x00, 0x00, 0x00, if p == 0 { 0x04 } else { 0x07 }, 0x00, 0x00], 0),
-        0x4D => (vec![0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF], 0xFF),
-        0x4F => (vec![0x00, 0x00, 0x00, 0x00, 0x5A, 0x00], 0),
-        _ => (vec![0; 6], 0), // 0x40, 0x41, unknown
-    };
-    let mut out = vec![filler; len];
-    let hdr = [0xFF, id, 0x5A];
-    for (i, v) in hdr.iter().chain(data.iter()).enumerate() {
-        if i < len {
-            out[i] = *v;
+impl Sio2 {
+    pub fn new() -> Self {
+        Self {
+            send3: [0; 16],
+            send1: [0; 4],
+            send2: [0; 4],
+            fifo_in: VecDeque::new(),
+            fifo_out: VecDeque::new(),
+            ctrl: 0,
+            recv1: RECV1_NONE,
+            recv2: 0xF,
+            recv3: 0,
+            istat: 0,
+            pads: [Pad::new(true), Pad::new(false)],
+            cards: [None, None],
+            dma_in_len: 0,
+            pending_out: None,
+            trace_on: false,
+            trace: Vec::new(),
+            sio0: [0; 4],
         }
     }
-    out
+
+    /// Analog stick state of pad 0 (0..255, 128 = centre).
+    pub fn set_analog(&mut self, lx: u8, ly: u8, rx: u8, ry: u8) {
+        let p = &mut self.pads[0];
+        p.lx = lx;
+        p.ly = ly;
+        p.rx = rx;
+        p.ry = ry;
+    }
 }
 
 fn process(bus: &mut Bus) {
     let buttons = bus.pad_buttons;
     let s = &mut bus.iop.sio2;
     let mut recv1 = RECV1_NONE;
+    // The BIOS DMAs one fixed-size block per packet (e.g. 144 bytes) although a packet
+    // only uses its first TX bytes: with block input the packets start at block borders.
+    let n_packets = s.send3.iter().take_while(|&&v| v != 0).count();
+    let stride = if n_packets > 0 && s.dma_in_len > 0 && s.dma_in_len % n_packets == 0 { s.dma_in_len / n_packets } else { 0 };
+    let block_in: Vec<u8> = if stride > 0 { s.fifo_in.drain(..).collect() } else { Vec::new() };
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    s.dma_in_len = 0;
     for i in 0..16 {
         let s3 = s.send3[i];
         if s3 == 0 {
             break;
         }
-        let port = s3 & 3;
-        let mut len = ((s3 >> 8) & 0x1FF) as usize;
-        if len == 0 {
-            len = ((s3 >> 18) & 0x1FF) as usize;
-        }
-        let input: Vec<u8> = (0..len).map(|_| s.fifo_in.pop_front().unwrap_or(0)).collect();
-        let (reply, present) = match input.first() {
-            Some(0x01) if port == 0 => (pad_reply(s, &input, buttons), true),
-            _ => (vec![0xFF; len], false),
+        let port = (s3 & 3) as usize;
+        let tx = ((s3 >> 8) & 0x1FF) as usize;
+        let rx = ((s3 >> 18) & 0x1FF) as usize;
+        let len = if tx == 0 { rx } else { tx };
+        let input: Vec<u8> = if stride > 0 {
+            (0..len).map(|k| block_in.get(i * stride + k).copied().unwrap_or(0)).collect()
+        } else {
+            (0..len).map(|_| s.fifo_in.pop_front().unwrap_or(0)).collect()
         };
+        let mut present = false;
+        let mut reply = vec![0xFF; len];
+        match input.first() {
+            Some(0x01) if port < 2 && s.pads[port].connected => {
+                let b = if port == 0 { buttons } else { 0 };
+                reply = s.pads[port].transfer(&input, b);
+                present = true;
+            }
+            Some(0x81) => {
+                let port = port & 1; // card slots appear as SIO2 ports 2 and 3 (the BIOS)
+                if let Some(card) = s.cards[port].as_mut() {
+                    reply = card.transfer(&input, if rx > 0 { rx.max(len) } else { len });
+                    reply.resize(len, 0xFF);
+                    present = true;
+                }
+            }
+            _ => {}
+        }
+        if s.trace_on && s.trace.len() < 200_000 {
+            let n = input.len().min(24);
+            s.trace.push(format!(
+                "p{port} tx{tx} rx{rx} {} in={:02x?}{} out={:02x?}{}",
+                if present { "ok" } else { "--" },
+                &input[..n],
+                if input.len() > n { ".." } else { "" },
+                &reply[..reply.len().min(24)],
+                if reply.len() > 24 { ".." } else { "" }
+            ));
+        }
         recv1 = if present { RECV1_OK } else { RECV1_NONE };
-        s.fifo_out.extend(reply);
+        replies.push(reply);
     }
     s.recv1 = recv1;
     s.recv2 = 0xF;
     s.recv3 = 0;
+    match s.pending_out.take() {
+        Some((madr, len)) => {
+            // reply DMA was armed before the transfer: store each reply at its block
+            let out_stride = if stride > 0 { stride } else if n_packets > 0 { len / n_packets } else { 0 };
+            for (i, r) in replies.iter().enumerate() {
+                let mut a = (madr as usize + i * out_stride) & 0x1F_FFFF;
+                for b in r {
+                    bus.iop.ram[a] = *b;
+                    a = (a + 1) & 0x1F_FFFF;
+                }
+            }
+        }
+        None => {
+            for r in replies {
+                s.fifo_out.extend(r);
+            }
+        }
+    }
 }
 
 fn reg_read(bus: &mut Bus, off: u32, size: u32) -> u32 {
@@ -218,12 +279,21 @@ pub fn write(bus: &mut Bus, addr: u32, val: u32, size: u32) {
 
 /// IOP DMA channel 11 (RAM -> SIO2 command FIFO).
 pub fn dma_in(bus: &mut Bus, data: &[u8]) {
+    if bus.iop.sio2.trace_on { let n = data.len(); bus.iop.sio2.trace.push(format!("dma_in len {n}")); }
     bus.iop.sio2.fifo_in.extend(data.iter().copied());
+    bus.iop.sio2.dma_in_len = data.len();
 }
 
 /// IOP DMA channel 12 (SIO2 response FIFO -> RAM).
-pub fn dma_out(bus: &mut Bus, len: usize) -> Vec<u8> {
+/// The BIOS arms the reply DMA before it starts the transfer. If the reply is not there yet
+/// the request is remembered and `process` stores the reply at `madr` when it exists.
+pub fn dma_out(bus: &mut Bus, madr: u32, len: usize) -> Vec<u8> {
     let s = &mut bus.iop.sio2;
+    if s.trace_on {
+        let n = s.fifo_out.len();
+        s.trace.push(format!("dma_out len {len} avail {n}"));
+    }
+    s.pending_out = if s.fifo_out.is_empty() { Some((madr, len)) } else { None };
     (0..len).map(|_| s.fifo_out.pop_front().unwrap_or(0xFF)).collect()
 }
 
@@ -245,7 +315,7 @@ mod tests {
         write(bus, 0x1F80_8204, 0, 4);
         dma_in(bus, bytes);
         write(bus, 0x1F80_8268, 1, 4);
-        dma_out(bus, bytes.len())
+        dma_out(bus, 0x1000, bytes.len())
     }
 
     #[test]
@@ -289,5 +359,61 @@ mod tests {
         assert_eq!(bus.iop.sio2.fifo_in.len(), 1);
         assert_eq!(read(&mut bus, 0x1F80_1044, 4) & 5, 5);
         assert_eq!(read(&mut bus, 0x1F80_1040, 1), 0xFF);
+    }
+
+    #[test]
+    fn libpad_init_sequence_enables_analog_and_pressure() {
+        let mut bus = Bus::new();
+        bus.pad_buttons = 1 << 14; // Cross
+        bus.iop.sio2.set_analog(10, 20, 30, 40);
+        // enter config, query model, set analog + lock, vibration map, pressure mask, exit
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x45, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 3, 2, 0, 2, 1, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 3, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x4D, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(r[3..], [0, 1, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let r = run(&mut bus, 0, &[0x01, 0x4F, 0, 0xFF, 0xFF, 3, 0, 0, 0]);
+        assert_eq!(r[1], 0xF3);
+        run(&mut bus, 0, &[0x01, 0x43, 0, 0, 0, 0, 0, 0, 0]);
+        // 0x79 poll: 18 data bytes, sticks rx ry lx ly, pressure from the digital state
+        let mut cmd = vec![0x01, 0x42, 0, 0x01, 0xFF];
+        cmd.resize(21, 0);
+        let r = run(&mut bus, 0, &cmd);
+        assert_eq!(&r[..3], &[0xFF, 0x79, 0x5A]);
+        assert_eq!(&r[3..5], &[0xFF, 0xBF]);
+        assert_eq!(&r[5..9], &[30, 40, 10, 20]);
+        assert_eq!(r[9 + 6], 0xFF); // cross pressure
+        assert_eq!(r[9 + 4], 0x00); // triangle pressure
+        // vibration: small motor on, large motor 0xFF
+        assert_eq!(bus.iop.sio2.pads[0].rumble, [0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn analog_mode_without_pressure_and_port1() {
+        let mut bus = Bus::new();
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x43, 0, 0, 0, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[1], 0x73);
+        assert_eq!(&r[5..9], &[0x80; 4]);
+        // port 1 is unconnected until enabled
+        assert_eq!(run(&mut bus, 1, &[0x01, 0x42, 0, 0, 0]), vec![0xFF; 5]);
+        bus.iop.sio2.pads[1].connected = true;
+        assert_eq!(run(&mut bus, 1, &[0x01, 0x42, 0, 0, 0])[1], 0x41);
+    }
+
+    #[test]
+    fn memory_card_via_sio2_ports() {
+        let mut bus = Bus::new();
+        // no card: not present
+        assert_eq!(run(&mut bus, 2, &[0x81, 0x11, 0, 0]), vec![0xFF; 4]);
+        assert_eq!(read(&mut bus, 0x1F80_826C, 4), RECV1_NONE);
+        bus.iop.sio2.cards[0] = Some(Box::new(MemCard::new_formatted()));
+        // card slots 0/1 appear as SIO2 ports 2/3
+        assert_eq!(run(&mut bus, 2, &[0x81, 0x11, 0, 0]), vec![0xFF, 0, 0x2B, 0x55]);
+        assert_eq!(read(&mut bus, 0x1F80_826C, 4), RECV1_OK);
+        assert_eq!(run(&mut bus, 3, &[0x81, 0x11, 0, 0]), vec![0xFF; 4]);
     }
 }

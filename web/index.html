@@ -77,6 +77,8 @@
     font: inherit;
   }
   .note { margin: -6px 0 0; color: var(--muted); font-size: 12.5px; }
+  .mcrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
+  .mcrow .mcstatus { margin: 0; }
   .panel {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -154,6 +156,8 @@
           <option value="software">Software</option>
         </select>
       </label>
+      <button id="muteBtn" type="button">Ton aus</button>
+      <label>Lautstärke <input id="volume" type="range" min="0" max="100" step="1" value="80" title="Lautstärke"></label>
       <input id="file" type="file" accept=".elf,application/octet-stream" hidden>
       <input id="biosFile" type="file" accept=".bin,.rom,application/octet-stream" hidden>
       <input id="discFile" type="file" accept=".iso,.bin,application/x-iso9660-image,application/octet-stream" hidden>
@@ -181,6 +185,7 @@
     <span>Zyklen: <b id="stCycles">–</b></span>
     <span>Renderer: <b id="stRenderer">–</b></span>
     <span id="stGpuWrap" class="hidden">GPU: <b id="stGpu">–</b></span>
+    <span>Ton: <b id="stAudio">–</b></span>
   </div>
 
   <section class="panel">
@@ -197,6 +202,12 @@
       <span id="bindHint" role="status" aria-live="polite"></span>
     </p>
     <p class="note">Taste der gewünschten Funktion anklicken und dann die neue Taste drücken; Esc bricht ab. Die Belegung wird im Browser gespeichert. Controller (Standard-Layout) werden automatisch erkannt; die Analogsticks wirken vorerst als D-Pad.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="mcTitle">
+    <h2 id="mcTitle">Speicherkarten</h2>
+    <div id="memcards"></div>
+    <p class="note">Die Karten werden im Browser gespeichert (IndexedDB), kurz nachdem nicht mehr geschrieben wird, und beim Schließen der Seite. Abbilder im Format .ps2 (8.650.752 Bytes) lassen sich importieren und exportieren.</p>
   </section>
 
   <section class="panel">

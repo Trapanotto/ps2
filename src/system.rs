@@ -444,6 +444,8 @@ impl System {
     fn handle_event(&mut self, ts: u64, ev: Event) {
         match ev {
             Event::HBlank => {
+                // SPU2 samples due by now (batches of 3-4; see iop/spu2/mixer.rs).
+                iop::spu2::run_until(&mut self.bus, ts);
                 self.scanline += 1;
                 self.bus.gs.on_hblank(self.scanline);
                 self.bus.timers.on_hblank(&mut self.bus.sched, &mut self.bus.intc);

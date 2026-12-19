@@ -13,6 +13,9 @@
 //                                        stays here and is read on demand (never copied whole)
 //   {type:'ejectDisc'}                   open the tray and take the disc out
 //   {type:'fastBoot', on}                skip BIOS menu and logo at the next BIOS start
+//   {type:'audioPort', port}             MessagePort to the AudioWorklet (transferred); sample
+//                                        blocks {type:'pcm', data:ArrayBuffer} go there directly
+//   {type:'audioEnable', on}             collect and send audio (48 kHz stereo Int16)
 // Messages out (worker -> main):
 //   {type:'ready'}
 //   {type:'loaded', kind:'elf'|'bios', ok, size}
@@ -26,6 +29,7 @@
 
 import { createJitHost } from './jit.js';
 import { createGpuRenderer } from './gpu.js';
+import { createMemcardHost } from './memcard.js';
 
 const CYCLES_PER_SECOND = 294912000;
 const FRAME_MS = 1000 / 59.94;
@@ -42,6 +46,7 @@ let iopDecoder = new TextDecoder('utf-8');
 const queue = [];
 
 let ex = null;            // wasm exports (memory, ps2_*)
+const memcards = createMemcardHost({ getEx: () => ex, post }); // memory cards (web/memcard.js)
 let ready = false;
 let initFailed = false;
 let statsTimer = null;
@@ -265,8 +270,10 @@ async function tick() {
     // event loop so the stats timer and incoming messages get a turn.
     slow = performance.now() - t0 > FRAME_MS;
   }
-  // Still behind after the frame budget: drop the backlog instead of spiralling.
-  if (acc >= FRAME_MS) acc %= FRAME_MS;
+  // Still behind after the frame budget: drop the backlog instead of spiralling. After a
+  // single slow frame (yield) the backlog is kept, so emulated time (and the audio stream)
+  // does not fall behind real time; MAX_CATCHUP_MS still bounds it.
+  if (acc >= FRAME_MS && !slow) acc %= FRAME_MS;
 
   timer = setTimeout(tick, slow ? 0 : Math.max(1, Math.ceil(FRAME_MS - acc)));
 }
@@ -284,6 +291,7 @@ async function stepFrame() {
     else sendFramebuffer();
     frames++;
     drainOutput();
+    pumpAudio();
     return true;
   } catch (e) {
     fail(e);
@@ -424,6 +432,29 @@ function drainOutput() {
   }
 }
 
+// ---- audio ------------------------------------------------------------------
+//
+// After every frame the samples the SPU2 produced (~800 frames at 48 kHz) go to the
+// AudioWorklet as one transferred Int16 block. The core only buffers while enabled.
+
+let audioPort = null;
+let audioOn = false;
+
+function applyAudio() {
+  if (ex && ex.ps2_audio_enable) ex.ps2_audio_enable(audioOn && audioPort ? 1 : 0);
+}
+
+function pumpAudio() {
+  if (!audioOn || !audioPort || !ex.ps2_audio_take) return;
+  for (;;) {
+    const n = ex.ps2_audio_take(4096);
+    if (!n) return;
+    const pcm = new Int16Array(ex.memory.buffer, ex.ps2_audio_ptr(), n * 2).slice();
+    audioPort.postMessage({ type: 'pcm', data: pcm.buffer }, [pcm.buffer]);
+    if (n < 4096) return;
+  }
+}
+
 // ---- machine control ------------------------------------------------------
 
 // Copies `bytes` into wasm memory, calls fn(ptr, len), and frees the buffer.
@@ -451,6 +482,7 @@ function boot() {
   stopLoop();
   hasProgram = false;
   errored = false;
+  memcards.beforeBoot();
   ex.ps2_init();
   if (gpuActive) ex.ps2_gpu_enable(1);
   ex.ps2_set_pad(pad);
@@ -473,6 +505,7 @@ function boot() {
 
   if (image === null) {
     post({ type: 'log', text: 'Maschine zurückgesetzt. Kein Programm geladen.\n' });
+    memcards.afterBoot();
     return;
   }
 
@@ -490,6 +523,8 @@ function boot() {
     hasProgram = true;
     post({ type: 'loaded', kind: 'bios', ok: true, size: image.bytes.length });
   }
+  applyAudio(); // ps2_init / ps2_load_bios recreate the machine
+  memcards.afterBoot();
   ensureLoop();
 }
 
@@ -606,6 +641,14 @@ function handle(msg) {
       fastBoot = !!msg.on;
       guard(() => ex.ps2_fast_boot(fastBoot ? 1 : 0));
       break;
+    case 'audioPort':
+      audioPort = msg.port;
+      guard(applyAudio);
+      break;
+    case 'audioEnable':
+      audioOn = !!msg.on;
+      guard(applyAudio);
+      break;
     case 'pad':
       pad = (msg.buttons >>> 0) & 0xffff;
       guard(() => ex.ps2_set_pad(pad));
@@ -615,7 +658,7 @@ function handle(msg) {
       }
       break;
     default:
-      post({ type: 'log', text: `[worker] Unbekannter Befehl: ${msg.type}\n` });
+      if (!memcards.handle(msg)) post({ type: 'log', text: `[worker] Unbekannter Befehl: ${msg.type}\n` });
   }
 }
 
@@ -638,6 +681,9 @@ self.onmessage = (ev) => {
   }
   ready = true;
   post({ type: 'ready' });
-  statsTimer = setInterval(sendStats, STATS_INTERVAL_MS);
+  statsTimer = setInterval(() => {
+    sendStats();
+    memcards.tick();
+  }, STATS_INTERVAL_MS);
   for (const msg of queue.splice(0)) handle(msg);
 })();

@@ -278,8 +278,11 @@ fn try_start(bus: &mut Bus, c: usize) {
     let words = if c == CH_SIF0 { run_sif0(bus) } else { run_block(bus, c) };
     bus.iop.dma.ch[c].adma = adma.then(|| (bus.sched.now(), ch.madr, (words * 4) as u32));
     bus.iop.dma.ch[c].busy = true;
-    let delay = if adma { words * ADMA_CYCLES_PER_WORD } else { words * CYCLES_PER_WORD };
-    bus.sched.schedule(Event::IopDma(c as u8), delay.max(MIN_DELAY));
+    // SPU2 ADMA: the data waits in the SPU2 queue; completion comes from `spu2_adma_done`.
+    if (c == CH_SPU2_0 || c == CH_SPU2_1) && bus.iop.spu2.mix.cores[(c == CH_SPU2_1) as usize].adma.queued() > 0 {
+        return;
+    }
+    bus.sched.schedule(Event::IopDma(c as u8), (words * CYCLES_PER_WORD).max(MIN_DELAY));
     if c == CH_SIF0 {
         crate::sif::service(bus);
     }
@@ -301,6 +304,16 @@ pub fn cdvd_block(bus: &mut Bus, data: &[u8], bsize: usize) {
     ch.madr = ch.madr.wrapping_add(bsize as u32) & 0x00FF_FFFF;
     let blocks = (ch.bcr >> 16).saturating_sub(1);
     ch.bcr = (ch.bcr & 0xFFFF) | blocks << 16;
+}
+
+/// SPU2 ADMA: the queued data of the channel for `core` has gone into sound RAM (or was
+/// dropped): completion event.
+pub fn spu2_adma_done(bus: &mut Bus, core: usize) {
+    let c = if core == 0 { CH_SPU2_0 } else { CH_SPU2_1 };
+    if bus.iop.dma.ch[c].busy {
+        bus.sched.cancel(Event::IopDma(c as u8));
+        bus.sched.schedule(Event::IopDma(c as u8), MIN_DELAY);
+    }
 }
 
 /// CDVD drive mode: all blocks moved (or the command's data ended): completion event.
@@ -341,7 +354,7 @@ fn run_block(bus: &mut Bus, c: usize) -> u64 {
             crate::iop::sio2::dma_in(bus, &data);
         }
         CH_SIO2_OUT => {
-            let data = crate::iop::sio2::dma_out(bus, len);
+            let data = crate::iop::sio2::dma_out(bus, ch.madr, len);
             ram_write(bus, ch.madr, &data);
         }
         _ => {}
@@ -499,7 +512,13 @@ mod tests {
         run_events(&mut b, ADMA_BLOCK_CYCLES);
         assert_eq!(b.iop_read32(0x1F80_10C0), 0x8000 + 2048);
         assert_ne!(b.iop_read32(0x1F80_10C8) & CHCR_START, 0);
-        run_events(&mut b, 12 * ADMA_BLOCK_CYCLES);
+        // The channel completes when the mixer has taken the last block into sound RAM.
+        for _ in 0..14 {
+            run_events(&mut b, ADMA_BLOCK_CYCLES);
+            let now = b.sched.now();
+            crate::iop::spu2::run_until(&mut b, now);
+        }
+        run_events(&mut b, 2 * MIN_DELAY);
         assert_eq!(b.iop_read32(0x1F80_10C8) & CHCR_START, 0, "12 KiB = 3072 samples played");
         assert_eq!(b.iop_read32(0x1F80_10C0), 0x8000 + 12288);
     }

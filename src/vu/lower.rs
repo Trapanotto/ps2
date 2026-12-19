@@ -433,7 +433,7 @@ impl Vu {
 
     /// XGKICK: send the GIF packet at VU1 data address `qaddr * 16` (wrapping at 16 KiB) up to
     /// and including the GIFtag with EOP to the GS (PATH1).
-    fn xgkick(&mut self, ctx: &mut Ctx, qaddr: u16) {
+    pub(crate) fn xgkick(&mut self, ctx: &mut Ctx, qaddr: u16) {
         let mask = self.mem_mask();
         let mut a = (qaddr as usize * 16) & mask;
         self.xgkick_addr = a as u32;
@@ -494,7 +494,7 @@ fn first(d: u8) -> usize {
 }
 
 /// EFU result (raw bits) for lower table index `idx`.
-fn efu(idx: u32, s: [u32; 4], fsf: usize) -> u32 {
+pub(crate) fn efu(idx: u32, s: [u32; 4], fsf: usize) -> u32 {
     let c = |i: usize| cv(s[i]) as f64;
     let sq = || c(0) * c(0) + c(1) * c(1) + c(2) * c(2);
     let x = c(fsf);

@@ -9,6 +9,8 @@ pub mod cdvd;
 pub mod cpu;
 pub mod dma;
 pub mod intc;
+pub mod mcd;
+pub mod pad;
 pub mod sio2;
 pub mod spu2;
 pub mod timers;

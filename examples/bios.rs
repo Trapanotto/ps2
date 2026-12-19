@@ -297,6 +297,13 @@ fn main() {
     let mut dump_ram: Option<String> = None;
     let mut tlb_dump = false;
     let mut ipu_trace = false;
+    let mut wav: Option<String> = None;
+    let mut audio: Vec<i16> = Vec::new();
+    // --mc <file> / --mc1 <file>: memory card image for slot 0 / 1 (created formatted when the
+    // file does not exist, or blank with --mc-blank; written back at the end if modified).
+    let mut mc_files: [Option<String>; 2] = [None, None];
+    let mut mc_blank = false;
+    let mut mc_trace: Option<usize> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -316,6 +323,9 @@ fn main() {
             "--quiet" => quiet = true,
             "--fbhash" => fbhash = true,
             "--tlb" => tlb_dump = true,
+            // --wav <name>: write the SPU2 output to target/audio/<name> (48 kHz stereo) and
+            // print a level / spectrum summary.
+            "--wav" => wav = args.next(),
             "--prof" => prof = true,
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
@@ -360,6 +370,11 @@ fn main() {
             }
             // --sys-trace <ee cycle>: log EE syscalls from that time on.
             "--sys-trace" => ps2_core::ee::cop0::SYSCALL_TRACE.store(args.next().and_then(|s| s.parse().ok()).unwrap_or(1), std::sync::atomic::Ordering::Relaxed),
+            "--mc" => mc_files[0] = args.next(),
+            "--mc1" => mc_files[1] = args.next(),
+            "--mc-blank" => mc_blank = true,
+            // --mc-trace <n>: print the first n SIO2 transfers (pad / card) at the end.
+            "--mc-trace" => mc_trace = args.next().and_then(|s| s.parse().ok()),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
@@ -389,6 +404,17 @@ fn main() {
     }
     sys.boot_bios(&data);
     sys.bus.ipu.trace = ipu_trace;
+    for (slot, f) in mc_files.iter().enumerate() {
+        if let Some(f) = f {
+            let card = match std::fs::read(f) {
+                Ok(img) => ps2_core::iop::mcd::MemCard::from_image(&img).unwrap_or_else(|| panic!("{f}: not a memory card image")),
+                Err(_) if mc_blank => ps2_core::iop::mcd::MemCard::new_blank(),
+                Err(_) => ps2_core::iop::mcd::MemCard::new_formatted(),
+            };
+            sys.bus.iop.sio2.cards[slot] = Some(Box::new(card));
+        }
+    }
+    sys.bus.iop.sio2.trace_on = mc_trace.is_some();
     if let Some(p) = &nvram_in {
         let n = std::fs::read(p).expect("read nvram");
         sys.bus.iop.cdvd.nvram[..n.len().min(1024)].copy_from_slice(&n[..n.len().min(1024)]);
@@ -438,7 +464,15 @@ fn main() {
         if Some(f) == eject_at {
             println!("--- frame {f}: tray opened, disc {}", if sys.eject_disc().is_some() { "removed" } else { "absent" });
         }
+        if wav.is_some() {
+            sys.bus.iop.spu2.mix.audio.enabled = true;
+        }
         sys.run_frame();
+        if wav.is_some() {
+            let a = &mut sys.bus.iop.spu2.mix.audio;
+            let n = a.take(usize::MAX);
+            audio.extend_from_slice(&a.staging[..n * 2]);
+        }
         per_frame.push((tf.elapsed().as_secs_f64() * 1e3, (gfx_ns(&sys) - g0) as f64 / 1e6));
         if live {
             if sys.bus.tty.len() > tty_seen {
@@ -490,6 +524,20 @@ fn main() {
     println!("--- EE mode {:?}: blocks {} instrs {} idle_cycles {} runs {}", sys.ee_mode, sys.ee.stats.blocks, sys.ee.stats.instrs, sys.ee.stats.idle_cycles, sys.ee.stats.runs);
     if fbhash {
         println!("--- fbhash {:016x}", fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
+    }
+    {
+        let m = &sys.bus.iop.spu2.mix;
+        println!("--- audio: {} samples, hash {:016x}, key-ons {}/{}, irqs {}, ADMA blocks {}/{} underruns {}/{}", m.samples, m.hash, m.cores[0].keyons, m.cores[1].keyons, m.irq_count,
+            m.cores[0].adma.blocks, m.cores[1].adma.blocks, m.cores[0].adma.underruns, m.cores[1].adma.underruns);
+    }
+    if let Some(name) = &wav {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("audio");
+        std::fs::create_dir_all(&dir).expect("create target/audio");
+        let file = std::path::Path::new(name).file_name().expect("wav file name");
+        let p = dir.join(file);
+        std::fs::write(&p, wav_bytes(&audio)).expect("write wav");
+        println!("--- wrote {} ({} frames)", p.display(), audio.len() / 2);
+        analyse_audio(&audio);
     }
     if tlb_dump {
         // EE TLB contents and MMU counters (`ee::tlb`).
@@ -624,6 +672,22 @@ fn main() {
         std::fs::write(&p, encode_png(w, h, &sys.bus.gs.dump_rect(fb, w, h))).ok();
         println!("wrote {}", p.display());
     }
+    for (slot, f) in mc_files.iter().enumerate() {
+        if let (Some(f), Some(c)) = (f, sys.bus.iop.sio2.cards[slot].as_ref()) {
+            if c.dirty || !std::path::Path::new(f).exists() {
+                std::fs::write(f, &c.raw).expect("write memory card");
+                println!("--- memory card {slot} written to {f} (dirty pages: {})", c.dirty_bits.iter().map(|b| b.count_ones()).sum::<u32>());
+            }
+            if !c.unknown.is_empty() {
+                println!("--- card {slot} unknown commands: {:02x?}", c.unknown);
+            }
+        }
+    }
+    if let Some(n) = mc_trace {
+        for l in sys.bus.iop.sio2.trace.iter().take(n) {
+            println!("sio2: {l}");
+        }
+    }
     if let Some(p) = png {
         write_png(std::path::Path::new(&p), &sys);
         println!("wrote {p}");
@@ -722,4 +786,94 @@ fn tsc() -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     0
+}
+
+/// 16-bit PCM stereo WAV at 48 kHz.
+fn wav_bytes(pcm: &[i16]) -> Vec<u8> {
+    let data = pcm.len() as u32 * 2;
+    let mut o = Vec::with_capacity(44 + data as usize);
+    o.extend_from_slice(b"RIFF");
+    o.extend_from_slice(&(36 + data).to_le_bytes());
+    o.extend_from_slice(b"WAVEfmt ");
+    o.extend_from_slice(&16u32.to_le_bytes());
+    o.extend_from_slice(&1u16.to_le_bytes());
+    o.extend_from_slice(&2u16.to_le_bytes());
+    o.extend_from_slice(&48_000u32.to_le_bytes());
+    o.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    o.extend_from_slice(&4u16.to_le_bytes());
+    o.extend_from_slice(&16u16.to_le_bytes());
+    o.extend_from_slice(b"data");
+    o.extend_from_slice(&data.to_le_bytes());
+    for s in pcm {
+        o.extend_from_slice(&s.to_le_bytes());
+    }
+    o
+}
+
+/// Level / DC / clipping per channel, RMS per half second, and the spectrum of the loudest
+/// half second (octave bands and the strongest DFT bins).
+fn analyse_audio(pcm: &[i16]) {
+    let frames = pcm.len() / 2;
+    if frames == 0 {
+        println!("--- audio analysis: no samples");
+        return;
+    }
+    for (ch, name) in [(0usize, "L"), (1, "R")] {
+        let x: Vec<f64> = (0..frames).map(|i| pcm[i * 2 + ch] as f64).collect();
+        let mean = x.iter().sum::<f64>() / frames as f64;
+        let rms = (x.iter().map(|v| v * v).sum::<f64>() / frames as f64).sqrt();
+        let peak = x.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let clip = x.iter().filter(|v| v.abs() >= 32767.0).count();
+        let nz = x.iter().filter(|v| **v != 0.0).count();
+        println!("--- audio {name}: peak {peak:.0} ({:.1} dBFS) rms {rms:.1} ({:.1} dBFS) DC {mean:.2} clipped {clip} non-zero {:.1}%",
+            20.0 * (peak.max(1.0) / 32768.0).log10(), 20.0 * (rms.max(1e-3) / 32768.0).log10(), nz as f64 * 100.0 / frames as f64);
+    }
+    let win = 24_000;
+    let mono: Vec<f64> = (0..frames).map(|i| (pcm[i * 2] as f64 + pcm[i * 2 + 1] as f64) * 0.5).collect();
+    let rms_of = |s: &[f64]| (s.iter().map(|v| v * v).sum::<f64>() / s.len().max(1) as f64).sqrt();
+    let per: Vec<f64> = mono.chunks(win).map(rms_of).collect();
+    let line: Vec<String> = per.iter().map(|r| format!("{:.0}", r)).collect();
+    println!("--- audio rms per 0.5 s: {}", line.join(" "));
+    let (best, _) = per.iter().enumerate().fold((0, -1.0), |a, (i, r)| if *r > a.1 { (i, *r) } else { a });
+    let seg = &mono[best * win..(best * win + 8192).min(frames)];
+    if seg.len() < 8192 {
+        return;
+    }
+    // DFT of 8192 samples (Hann window), 5.86 Hz bins.
+    let n = seg.len();
+    let mut mag = vec![0f64; n / 2];
+    for (k, m) in mag.iter_mut().enumerate().skip(1) {
+        let (mut re, mut im) = (0.0, 0.0);
+        let w = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        for (i, v) in seg.iter().enumerate() {
+            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+            re += v * h * (w * i as f64).cos();
+            im -= v * h * (w * i as f64).sin();
+        }
+        *m = re * re + im * im;
+    }
+    let hz = |k: usize| k as f64 * 48_000.0 / n as f64;
+    let total: f64 = mag.iter().sum();
+    let mut bands = Vec::new();
+    let mut lo = 31.25;
+    while lo < 24_000.0 {
+        let e: f64 = mag.iter().enumerate().filter(|(k, _)| hz(*k) >= lo && hz(*k) < lo * 2.0).map(|e| e.1).sum();
+        bands.push(format!("{:.0}Hz:{:.1}%", lo, e * 100.0 / total.max(1e-9)));
+        lo *= 2.0;
+    }
+    println!("--- audio spectrum of loudest 0.5 s (t={:.1} s), energy per octave: {}", best as f64 * 0.5, bands.join(" "));
+    let mut idx: Vec<usize> = (1..n / 2).collect();
+    idx.sort_by(|a, b| mag[*b].partial_cmp(&mag[*a]).unwrap());
+    let mut peaks: Vec<usize> = Vec::new();
+    for k in idx {
+        if peaks.iter().all(|p| p.abs_diff(k) > 3) {
+            peaks.push(k);
+        }
+        if peaks.len() == 8 {
+            break;
+        }
+    }
+    let p: Vec<String> = peaks.iter().map(|k| format!("{:.0}Hz", hz(*k))).collect();
+    let centroid = mag.iter().enumerate().map(|(k, m)| hz(k) * m).sum::<f64>() / total.max(1e-9);
+    println!("--- audio strongest bins: {} | spectral centroid {:.0} Hz", p.join(" "), centroid);
 }

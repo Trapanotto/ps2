@@ -84,6 +84,114 @@ pub extern "C" fn ps2_set_pad(buttons: u32) {
     with(|s| s.bus.pad_buttons = buttons as u16);
 }
 
+/// DualShock analog sticks of pad 0 (each 0..255, 128 = centre). Only used in analog mode.
+#[no_mangle]
+pub extern "C" fn ps2_set_pad_analog(lx: u32, ly: u32, rx: u32, ry: u32) {
+    with(|s| s.bus.iop.sio2.set_analog(lx as u8, ly as u8, rx as u8, ry as u8));
+}
+
+/// Connect (1) or disconnect (0) the controller on port 0 / 1 (port 0 is connected by default).
+#[no_mangle]
+pub extern "C" fn ps2_pad_connect(port: u32, on: u32) {
+    with(|s| {
+        if let Some(p) = s.bus.iop.sio2.pads.get_mut(port as usize) {
+            p.connected = on != 0;
+        }
+    });
+}
+
+/// Motor state requested by the game for the pad on `port`: bit 0..7 small motor (0 / 255),
+/// bit 8..15 large motor (0..255).
+#[no_mangle]
+pub extern "C" fn ps2_pad_rumble(port: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.pads.get(port as usize).map_or(0, |p| p.rumble[0] as u32 | (p.rumble[1] as u32) << 8))
+}
+
+// ---- memory cards (see iop/mcd.rs). Slot 0 / 1. -------------------------------------------
+
+/// Insert a card made from an image (raw `.ps2`, 8,650,752 bytes, or a bare 8 MiB image).
+/// Returns 0, or -1 if the image is not a card image.
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ps2_mc_insert(slot: u32, ptr: *const u8, len: usize) -> i32 {
+    let data = std::slice::from_raw_parts(ptr, len);
+    with(|s| match (s.bus.iop.sio2.cards.get_mut(slot as usize), crate::iop::mcd::MemCard::from_image(data)) {
+        (Some(c), Some(card)) => {
+            *c = Some(Box::new(card));
+            0
+        }
+        _ => -1,
+    })
+}
+
+/// Insert a new card: formatted (1) or blank / unformatted (0).
+#[no_mangle]
+pub extern "C" fn ps2_mc_new(slot: u32, formatted: u32) {
+    with(|s| {
+        if let Some(c) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            *c = Some(Box::new(if formatted != 0 {
+                crate::iop::mcd::MemCard::new_formatted()
+            } else {
+                crate::iop::mcd::MemCard::new_blank()
+            }));
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_eject(slot: u32) {
+    with(|s| {
+        if let Some(c) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            *c = None;
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_present(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).is_some_and(|c| c.is_some()) as u32)
+}
+
+/// Pointer to the raw card image (`ps2_mc_size` bytes); valid until the card is replaced or the
+/// machine is re-created. Null if the slot is empty.
+#[no_mangle]
+pub extern "C" fn ps2_mc_ptr(slot: u32) -> *const u8 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(std::ptr::null(), |c| c.raw.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_size(slot: u32) -> usize {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(0, |c| c.raw.len()))
+}
+
+/// 1 if the card was written since the last `ps2_mc_clear_dirty`.
+#[no_mangle]
+pub extern "C" fn ps2_mc_dirty(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).is_some_and(|c| c.dirty) as u32)
+}
+
+/// Modification counter (wraps); changes with every erase / write.
+#[no_mangle]
+pub extern "C" fn ps2_mc_generation(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(0, |c| c.generation))
+}
+
+/// Bitmap (one bit per 528-byte page, 2048 bytes) of the pages changed since the last clear.
+#[no_mangle]
+pub extern "C" fn ps2_mc_dirty_pages_ptr(slot: u32) -> *const u8 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(std::ptr::null(), |c| c.dirty_bits.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_clear_dirty(slot: u32) {
+    with(|s| {
+        if let Some(Some(c)) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            c.clear_dirty();
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "C" fn ps2_tty_ptr() -> *const u8 {
     with(|s| s.bus.tty.as_ptr())
@@ -216,6 +324,11 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
         if on == 0 {
             s.ee.jit.flush();
         }
+        // The VU1 recompiler follows the global switch (`ps2_jit_config` key 7 alone).
+        s.bus.vu1.jit.enabled = on != 0;
+        if on == 0 {
+            s.bus.vu1.jit.flush();
+        }
     });
 }
 
@@ -223,10 +336,25 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
 /// 1 = regions per compiled module, 2 = plans stop at blocks other regions cover (0/1),
 /// 3 = name region functions after their seed pc (profiling), 4 = count transitions in
 /// generated code (`emit::COUNTERS`, profiling), 5 = record chain-end reasons (stats 32..63),
-/// 6 = KiB of generated code compiled per frame at most (0: unlimited).
+/// 6 = KiB of generated code compiled per frame at most (0: unlimited), 7 = VU1 recompiler
+/// on / off (off drops its code), 8 = VU1 runs of an entry before it is compiled.
 #[no_mangle]
 pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
     with(|s| {
+        match key {
+            7 => {
+                s.bus.vu1.jit.enabled = value != 0;
+                if value == 0 {
+                    s.bus.vu1.jit.flush();
+                }
+                return;
+            }
+            8 => {
+                s.bus.vu1.jit.threshold = value.max(1);
+                return;
+            }
+            _ => {}
+        }
         let j = &mut s.ee.jit;
         match key {
             0 => j.threshold = value.clamp(1, 60000) as u16,
@@ -302,6 +430,71 @@ pub extern "C" fn ps2_jit_fuzz(seed: u32, rounds: u32, cycles: u32, broken: i32)
         r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.tlb_faults, r.first
     );
     r.failures
+}
+
+/// VU1 recompiler counter `i` (`vu::jit::VuJitStats`): 0 enabled, 1 runs, 2 region calls,
+/// 3 pairs in compiled code, 4 pairs interpreted in JIT runs, 5 compiles, 6 compile
+/// failures, 7 wasm bytes, 8 invalidated, 9 re-validated, 10 live regions, 11 cap exits,
+/// 12 runs left to the interpreter.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_stat(i: u32) -> f64 {
+    with(|s| {
+        let j = &s.bus.vu1.jit;
+        let t = &j.stats;
+        (match i {
+            0 => j.enabled as u64,
+            1 => t.runs,
+            2 => t.calls,
+            3 => t.pairs_jit,
+            4 => t.pairs_interp,
+            5 => t.compiles,
+            6 => t.compile_fail,
+            7 => t.wasm_bytes,
+            8 => t.invalidated,
+            9 => t.revalidated,
+            10 => t.live,
+            11 => t.cap_exits,
+            12 => t.bypass,
+            _ => 0,
+        }) as f64
+    })
+}
+
+/// Differential VU1 recompiler fuzz (`vu::jit::fuzz`): `rounds` random micro programs, `runs`
+/// VU1 runs each, interpreter vs JIT. `broken` sets `vu::jit::emit::BREAK` (deliberate
+/// mistranslations the fuzzer must notice). Returns the number of failing programs;
+/// `ps2_jit_msg_*` describes the first one and the JIT activity.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_fuzz(seed: u32, rounds: u32, runs: u32, broken: u32) -> u32 {
+    use core::sync::atomic::Ordering;
+    crate::vu::jit::emit::BREAK.store(broken, Ordering::Relaxed);
+    let r = crate::vu::jit::fuzz::run_opts(seed as u64 | (seed as u64) << 32, rounds, runs, true);
+    crate::vu::jit::emit::BREAK.store(0, Ordering::Relaxed);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+        "{} rounds, {} failing | VU1 runs {} region calls {} pairs jit {} interp {} | compiles {} revalidated {} cap exits {} xgkicks {} | {}",
+        r.rounds, r.failures, r.runs, r.calls, r.pairs_jit, r.pairs_interp, r.compiles, r.revalidated, r.caps, r.xgkicks, r.first
+    );
+    r.failures
+}
+
+/// Hand-written VU1 programs (transform / clip / perspective / XGKICK loop, lighting),
+/// `runs` runs each, interpreter vs JIT. Returns the number of differing runs; the message
+/// holds both state hashes.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_jit_selftest(runs: u32) -> u32 {
+    let (a, b, f, m) = crate::vu::jit::fuzz::selftest(runs);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!("interp {a:016x} jit {b:016x} failing {f} |{m}");
+    f
+}
+
+/// VU1 benchmark: `runs` runs of a transform loop over `verts` vertices with the recompiler
+/// on (`jit` 1) or off. Returns the number of instruction pairs executed; the message holds
+/// the resulting state hash.
+#[no_mangle]
+pub extern "C" fn ps2_vu1_bench(verts: u32, runs: u32, jit: i32) -> f64 {
+    let (pairs, h) = crate::vu::jit::fuzz::bench(verts, runs, jit != 0);
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!("{h:016x}");
+    pairs as f64
 }
 
 /// Diagnostics: `on` != 0 starts recording exits to pcs without a region; 0 writes the
@@ -452,4 +645,38 @@ pub extern "C" fn ps2_cdvd_timing(accurate: u32) {
     with(|s| {
         s.bus.iop.cdvd.timing = if accurate != 0 { crate::iop::cdvd::Timing::Accurate } else { crate::iop::cdvd::Timing::Fast }
     })
+}
+
+// ---- Audio (SPU2 output, 48 kHz interleaved stereo i16) -------------------------------------
+
+/// 1: collect the SPU2 output in a ring buffer (up to 1 s; older frames are dropped if not
+/// taken), 0: stop collecting and drop what is buffered. Survives nothing: call again after
+/// `ps2_init` / `ps2_load_bios` (they recreate the machine).
+#[no_mangle]
+pub extern "C" fn ps2_audio_enable(on: u32) {
+    with(|s| {
+        let a = &mut s.bus.iop.spu2.mix.audio;
+        a.enabled = on != 0;
+        if on == 0 {
+            a.ring.clear();
+        }
+    });
+}
+
+/// Stereo frames waiting in the ring.
+#[no_mangle]
+pub extern "C" fn ps2_audio_available() -> u32 {
+    with(|s| (s.bus.iop.spu2.mix.audio.ring.len() / 2) as u32)
+}
+
+/// Move up to `max` frames into the staging buffer (`ps2_audio_ptr`, 2 x i16 per frame,
+/// valid until the next call). Returns the number of frames.
+#[no_mangle]
+pub extern "C" fn ps2_audio_take(max: u32) -> u32 {
+    with(|s| s.bus.iop.spu2.mix.audio.take(max as usize) as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_audio_ptr() -> *const i16 {
+    with(|s| s.bus.iop.spu2.mix.audio.staging.as_ptr())
 }

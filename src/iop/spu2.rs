@@ -1,5 +1,16 @@
-//! SPU2 sound processor (0x1F900000..0x1F9007FF, 16-bit registers). Register-level only,
-//! no audio output. Two cores of 0x400 bytes; 2 MiB sound RAM.
+//! SPU2 sound processor (0x1F900000..0x1F9007FF, 16-bit registers). Two cores of 0x400
+//! bytes; 2 MiB sound RAM. Sample generation (voices, reverb, ADMA, output) lives in
+//! `spu2/mixer.rs` and its helpers; this file holds the register file and transfers.
+
+pub mod adpcm;
+pub mod envelope;
+pub mod gauss;
+pub mod mixer;
+pub mod reverb;
+#[cfg(test)]
+mod tests_audio;
+
+pub use mixer::run_until;
 
 use super::intc::INT_SPU2;
 use crate::bus::Bus;
@@ -29,11 +40,13 @@ pub struct Spu2 {
     pub irq_flag: [bool; 2],
     /// Diagnostics: reads/writes per register (index offset >> 1), and the last value written.
     pub acc: Vec<[u32; 3]>,
+    /// Voices, mixer, reverb, ADMA and audio output state.
+    pub mix: Box<mixer::Mixer>,
 }
 
 impl Default for Spu2 {
     fn default() -> Self {
-        Self { regs: vec![0; 0x400], sram: vec![0; SRAM_SIZE], irq_flag: [false; 2], acc: vec![[0; 3]; 0x400] }
+        Self { regs: vec![0; 0x400], sram: vec![0; SRAM_SIZE], irq_flag: [false; 2], acc: vec![[0; 3]; 0x400], mix: Default::default() }
     }
 }
 
@@ -76,8 +89,16 @@ fn locate(addr: u32) -> Option<(usize, usize)> {
     Some(((off >> 10) & 1, off & 0x3FF))
 }
 
-fn irq(bus: &mut Bus, core: usize) {
-    bus.iop.spu2.irq_flag[core] = true;
+/// IRQ-address hit on `core`. The flag latches until ATTR bit 6 is cleared; while it is set
+/// further hits raise no new interrupt.
+pub(crate) fn irq(bus: &mut Bus, core: usize) {
+    let s = &mut bus.iop.spu2;
+    if s.irq_flag[core] {
+        return;
+    }
+    s.irq_flag[core] = true;
+    s.mix.irqinfo |= 4 << core;
+    s.mix.irq_count += 1;
     bus.iop.intc.raise(INT_SPU2);
 }
 
@@ -91,6 +112,9 @@ pub fn read16(bus: &mut Bus, addr: u32) -> u16 {
         R_STATX => return STATX_READY | if s.irq_flag[core] { STATX_IRQ } else { 0 },
         R_XFER => return 0,
         _ => {}
+    }
+    if let Some(v) = mixer::read_reg(s, off) {
+        return v;
     }
     s.regs[off >> 1]
 }
@@ -116,9 +140,15 @@ pub fn write16(bus: &mut Bus, addr: u32, val: u16) {
             if val & ATTR_IRQ_EN == 0 {
                 s.irq_flag[core] = false;
             }
+            mixer::write_reg(s, off, val);
         }
-        R_STATX | 0x340 | 0x342 => {}
-        _ => bus.iop.spu2.regs[off >> 1] = val,
+        R_STATX => {}
+        0x340 | 0x342 => mixer::write_reg(&mut bus.iop.spu2, off, val),
+        _ => {
+            let s = &mut bus.iop.spu2;
+            s.regs[off >> 1] = val;
+            mixer::write_reg(s, off, val);
+        }
     }
 }
 
@@ -127,13 +157,14 @@ pub fn adma_active(bus: &Bus, core: usize) -> bool {
     bus.iop.spu2.reg(core, R_ADMAS) & (1 << core) != 0
 }
 
-/// IOP DMA channel 4 (core 0) / 7 (core 1), RAM -> SPU2.
-pub fn dma_write(bus: &mut Bus, core: usize, data: &[u8]) {
+/// IOP DMA channel 4 (core 0) / 7 (core 1), RAM -> SPU2. Returns true when the data went
+/// into the ADMA queue and the channel completes later (`dma::spu2_adma_done`).
+pub fn dma_write(bus: &mut Bus, core: usize, data: &[u8]) -> bool {
     let core = core & 1;
     let s = &mut bus.iop.spu2;
-    if s.reg(core, R_ADMAS) & 3 != 0 {
-        // ADMA streaming: accept the data and complete (no audio output yet).
-        return;
+    if s.reg(core, R_ADMAS) & (1 << core) != 0 {
+        // ADMA streaming into the sound data input area, paced by playback.
+        return mixer::adma_push(s, core, data);
     }
     let mut hit = false;
     for ch in data.chunks(2) {
@@ -143,6 +174,7 @@ pub fn dma_write(bus: &mut Bus, core: usize, data: &[u8]) {
     if hit {
         irq(bus, core);
     }
+    false
 }
 
 /// IOP DMA channel 4 / 7, SPU2 -> RAM.
@@ -151,6 +183,8 @@ pub fn dma_read(bus: &mut Bus, core: usize, len: usize) -> Vec<u8> {
     let s = &mut bus.iop.spu2;
     let mut out = Vec::with_capacity(len);
     let mut t = s.tsa(core);
+    let words = (len as u32).div_ceil(2);
+    let hit = s.reg(core, R_ATTR) & ATTR_IRQ_EN != 0 && s.irqa(core).wrapping_sub(t) & (SRAM_WORDS - 1) < words;
     while out.len() < len {
         out.push(s.sram[(t as usize) * 2]);
         if out.len() < len {
@@ -159,6 +193,9 @@ pub fn dma_read(bus: &mut Bus, core: usize, len: usize) -> Vec<u8> {
         t = (t + 1) & (SRAM_WORDS - 1);
     }
     s.set_tsa(core, t);
+    if hit {
+        irq(bus, core);
+    }
     out
 }
 
