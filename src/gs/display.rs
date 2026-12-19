@@ -195,14 +195,33 @@ impl Gs {
             }
         }
         if g.weave {
-            // Output row 2y + p shows line y of this field, row 2y + (p ^ 1) line y of the
-            // previous field (or this field again while there is none: line doubling).
-            let other = if valid { &self.weave_buf[(p ^ 1) as usize] } else { &field };
+            // Output row 2y + p shows line y of this field. Row 2y + (p ^ 1) shows line y of
+            // the previous field, limited per channel to the range of this field's lines
+            // above and below it (median of the three). Still pictures keep the full vertical
+            // resolution of plain weaving; where the fields differ (motion, fades) the
+            // combing is replaced by an interpolation of this field. Without a previous field
+            // the lines are doubled.
+            let prev = &self.weave_buf[(p ^ 1) as usize];
             for y in 0..h {
-                let src = if y & 1 == p { &field } else { other };
-                let s = (y / 2) as usize * row_bytes;
                 let d = y as usize * row_bytes;
-                out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                let line = |r: u32| (r >> 1) as usize * row_bytes;
+                if y & 1 == p {
+                    out[d..d + row_bytes].copy_from_slice(&field[line(y)..line(y) + row_bytes]);
+                    continue;
+                }
+                // Neighbouring rows of this field's parity.
+                let up = if y > 0 { y - 1 } else { y + 1 };
+                let dn = if y + 1 < h && (y + 1) >> 1 < g.src_h { y + 1 } else { up };
+                let (a, b) = (line(up), line(dn));
+                if !valid {
+                    out[d..d + row_bytes].copy_from_slice(&field[a..a + row_bytes]);
+                    continue;
+                }
+                let s = (y >> 1) as usize * row_bytes;
+                for i in 0..row_bytes {
+                    let (x, u, v) = (prev[s + i], field[a + i], field[b + i]);
+                    out[d + i] = x.clamp(u.min(v), u.max(v));
+                }
             }
         }
         self.weave_buf[p as usize] = field;

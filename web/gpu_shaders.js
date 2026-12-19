@@ -708,18 +708,35 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   var c = 0u;
   if ((pmode & 3u) != 0u) {
     if ((flags & 1u) != 0u) {
-      // Weave: rows of this field's parity come from VRAM and are kept for the next field,
-      // the other rows show the previous field (or this one again while there is none).
+      // Weave (as compose_display): rows of this field's parity come from VRAM and are kept
+      // for the next field; the other rows show the previous field clamped per channel to
+      // this field's lines above and below (or the line above while there is no previous
+      // field).
       let p = (flags >> 1u) & 1u;
       let sy = y >> 1u;
       let i = sy * pw(1u) + x;
       if ((y & 1u) == p) {
         c = merge(x, sy);
         fields[p * FIELD_HALF + i] = c;
-      } else if ((flags & 4u) != 0u) {
-        c = fields[(p ^ 1u) * FIELD_HALF + i];
       } else {
-        c = merge(x, sy);
+        let h = pw(2u);
+        let src_h = (h + 1u) >> 1u;
+        var up = y + 1u;
+        if (y > 0u) { up = y - 1u; }
+        var dn = up;
+        if (y + 1u < h && ((y + 1u) >> 1u) < src_h) { dn = y + 1u; }
+        let u = merge(x, up >> 1u);
+        if ((flags & 4u) == 0u) {
+          c = u;
+        } else {
+          let v = merge(x, dn >> 1u);
+          let q = fields[(p ^ 1u) * FIELD_HALF + i];
+          for (var sh = 0u; sh < 24u; sh += 8u) {
+            let a = (u >> sh) & 0xFFu;
+            let b = (v >> sh) & 0xFFu;
+            c = c | (clamp((q >> sh) & 0xFFu, min(a, b), max(a, b)) << sh);
+          }
+        }
       }
     } else {
       c = merge(x, y);

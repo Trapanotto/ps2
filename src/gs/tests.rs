@@ -580,8 +580,9 @@ fn out_px(out: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn interlaced_frame_mode_doubles_lines() {
     let mut gs = display_lines_fixture();
     gs.write_priv(0x1200_0020, 3); // SMODE2: INT | FFMD
-    let mut out = Vec::new();
-    let (w, h) = gs.render_display(&mut out);
+    // A first field (no previous one to weave with) is line-doubled at its own position:
+    // even field (FIELD 0 scanned out, toggled at this vblank) on rows 2y, 2y + 1.
+    let (w, h, out) = show_field(&mut gs);
     assert_eq!((w, h), (640, 512));
     let a = [0x10, 0x20, 0x30, 0xFF];
     let b = [0x40, 0x50, 0x60, 0xFF];
@@ -596,6 +597,15 @@ fn interlaced_frame_mode_doubles_lines() {
         assert_eq!(out_px(&out, w, x, 510), c);
         assert_eq!(out_px(&out, w, x, 511), c);
     }
+    // Odd first field: line y on rows 2y + 1 and 2y + 2 (row 0 repeats line 0).
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 0); // progressive first (even field), so no field is stored
+    show_field(&mut gs);
+    gs.write_priv(0x1200_0020, 3);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..6).map(|y| out_px(&out, w, 0, y)).collect();
+    assert_eq!(col, [a, a, a, b, b, black]);
+    assert_eq!([out_px(&out, w, 0, 510), out_px(&out, w, 0, 511)], [black, c]);
 }
 
 #[test]
@@ -642,20 +652,21 @@ fn interlaced_frame_mode_weaves_fields() {
     let (w, h, out) = show_field(&mut gs);
     assert_eq!((w, h), (640, 512));
     assert_eq!([out_px(&out, w, 5, 0), out_px(&out, w, 5, 1), out_px(&out, w, 5, 2)], [a, a, b]);
-    // Second field (odd): new content in lines 0 / 1; it fills the odd output rows, the even
-    // rows keep the first field.
+    // Second field (odd): new content in lines 0 / 1; it fills the odd output rows. The even
+    // rows show the first field where it lies between this field's neighbouring lines (row 2:
+    // b between d and e), else the nearest bound (row 0, above the picture: only d).
     sprite(&mut gs, 6, rgba(0x11, 0x22, 0x33, 0x80), 0, 0, 640, 1, 0);
     sprite(&mut gs, 6, rgba(0x44, 0x55, 0x66, 0x80), 0, 1, 640, 2, 0);
     let (w, _, out) = show_field(&mut gs);
     let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
-    assert_eq!(col, [a, d, b, e]);
+    assert_eq!(col, [d, d, b, e]);
     assert_eq!([out_px(&out, w, 5, 510), out_px(&out, w, 5, 511)], [c, c]);
-    // Third field (even again): even rows now show the current lines, odd rows the second
-    // field.
+    // Third field (even again): even rows show the current lines. Row 1: the second field's
+    // d is outside [e, c] (motion), clamped per channel to e; row 3: e lies in [black, e].
     sprite(&mut gs, 6, rgba(0x70, 0x80, 0x90, 0x80), 0, 0, 640, 1, 0);
     let (w, _, out) = show_field(&mut gs);
     let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
-    assert_eq!(col, [c, d, e, e]);
+    assert_eq!(col, [c, e, e, e]);
     // A geometry change (here: progressive) drops the stored field.
     gs.write_priv(0x1200_0020, 0);
     show_field(&mut gs);
