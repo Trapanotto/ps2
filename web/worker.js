@@ -32,10 +32,7 @@ import { createGpuRenderer } from './gpu.js';
 import { createMemcardHost } from './memcard.js';
 
 const CYCLES_PER_SECOND = 294912000;
-const FRAME_MS = 1000 / 59.94;
-const MAX_FRAMES_PER_TICK = 2;
 const STATS_INTERVAL_MS = 250;
-const MAX_CATCHUP_MS = 250;
 const BIOS_SIZE = 4 * 1024 * 1024;
 const DISC_PROBE_BYTES = 64 * 1024;
 const DISC_CHUNK_BLOCKS = 32;       // cache granularity: 32 blocks (64 KiB for ISO images)
@@ -60,9 +57,7 @@ let disc = null;          // inserted image {file:File, block, name, cache:Map};
 let fastBoot = false;
 let discReader = null;    // FileReaderSync (workers only)
 
-let timer = null;         // run-loop timeout id; non-null == loop running
-let lastTick = 0;
-let acc = 0;
+let timer = null;         // non-null == run loop active (see loopGen)
 
 // ---- renderer ----
 let gpuCanvas = null;     // OffscreenCanvas from the main thread (WebGPU output)
@@ -227,62 +222,131 @@ function guard(fn) {
 
 // ---- run loop -------------------------------------------------------------
 
+// Pacing. Two clocks drive the emulation, one frame per wake-up:
+//  - audio master: while the AudioWorklet reports its buffer fill (and sound is on), a frame is
+//    produced whenever the estimated buffered audio falls below AUDIO_TARGET_FRAMES. The audio
+//    hardware clock then sets the long-run speed (exactly 100 % when the machine is fast enough).
+//  - wall clock: otherwise emulated time (taken from the cycle counter, so PAL/NTSC and any
+//    frame length are exact) is matched to performance.now() with a deadline that advances by the
+//    emulated duration of each frame (no rounding drift, no timer granularity in the average).
+// Waiting uses setTimeout only for the coarse part and MessageChannel yields for the rest
+// (worker timers are clamped and coarse); every frame yields to the event loop.
+const AUDIO_TARGET_FRAMES = 0.070 * 48000;   // buffered audio the loop aims at when frames are steady (70 ms)
+const AUDIO_TARGET_MAX_FRAMES = 0.200 * 48000; // ... and at most this when frames stall (adaptive jitter cushion)
+const AUDIO_REPORT_STALE_MS = 150;           // no fill report for this long: fall back to the wall clock
+const MAX_BEHIND_MS = 100;                   // wall clock: longer backlog is dropped, not caught up
+const SPIN_BELOW_MS = 2.5;                   // waits shorter than this yield via MessageChannel only
+
+let loopGen = 0;          // invalidates pending wake-ups
+let nextDue = 0;          // wall clock: when the next frame is due (performance.now ms)
+let paceMode = 'zeit';    // 'audio' | 'zeit' (reported in stats)
+let audioFill = null;     // last worklet report {fill, playing, t, sent}
+let stallPeak = 0;         // recent worst frame time (ms), decays; sizes the audio cushion
+let sentFrames = 0;       // sample frames handed to the worklet so far
+const pace = { frameMs: 0, frameMax: 0, lateMs: 0, lateMax: 0, n: 0, dropped: 0, gapMax: 0, lastStart: 0, runMax: 0, gpuMax: 0, audioMax: 0 };
+const yieldChannel = new MessageChannel();
+let yieldCb = null;
+yieldChannel.port1.onmessage = () => { const f = yieldCb; yieldCb = null; if (f) f(); };
+
+function wake(ms, fn) {
+  const gen = loopGen;
+  const run = () => { if (gen === loopGen) fn(); };
+  if (ms >= SPIN_BELOW_MS) {
+    setTimeout(run, ms - 1.5);
+  } else {
+    yieldCb = run;
+    yieldChannel.port2.postMessage(0);
+  }
+}
+
 function stopLoop() {
-  if (timer !== null) clearTimeout(timer);
+  loopGen++;
   timer = null;
+  resetAudioBuffer();
 }
 
 function ensureLoop() {
   if (timer !== null || !hasProgram || paused || errored) return;
-  lastTick = performance.now();
-  acc = 0;
-  timer = setTimeout(tick, 0);
+  timer = true;
+  nextDue = performance.now();
+  audioFill = null;
+  pace.lastStart = 0;
+  wake(0, tick);
 }
 
-async function tick() {
-  timer = null;
-  if (!hasProgram || paused || errored) return;
+// Estimated buffered audio (sample frames) right now, or null when the worklet is not reporting.
+function estimateFill(now) {
+  if (!audioOn || !audioPort || !audioFill || now - audioFill.t > AUDIO_REPORT_STALE_MS) return null;
+  const consumed = audioFill.playing ? (now - audioFill.t) * 48 : 0;
+  return audioFill.fill + (sentFrames - audioFill.sent) - consumed;
+}
+
+function tick() {
+  if (!hasProgram || paused || errored) { timer = null; return; }
   if (inFrame || switching || (gpuActive && gpu && gpu.busy())) {
-    // A frame is still awaiting the GPU (readback), the GPU is busy with earlier frames, or a
-    // renderer switch is running: try again shortly.
-    timer = setTimeout(tick, 2);
+    // A frame is awaiting the GPU readback, the GPU is busy, or a renderer switch is running.
+    wake(1, tick);
     return;
   }
-
   const now = performance.now();
-  acc += now - lastTick;
-  lastTick = now;
-  if (acc > MAX_CATCHUP_MS) acc = MAX_CATCHUP_MS;
-
-  let n = 0;
-  let slow = false;
-  while (acc >= FRAME_MS && n < MAX_FRAMES_PER_TICK && !slow) {
-    const t0 = performance.now();
-    inFrame = stepFrame();
-    const ok = await inFrame;
-    inFrame = null;
-    if (!ok) return; // trap: errored is set, loop stays stopped
-    if (!hasProgram || paused || errored) return;
-    acc -= FRAME_MS;
-    n++;
-    if (switching || (gpuActive && gpu && gpu.busy())) break;
-    // A frame slower than real time (typical while a BIOS boots): yield to the
-    // event loop so the stats timer and incoming messages get a turn.
-    slow = performance.now() - t0 > FRAME_MS;
+  const fill = estimateFill(now);
+  const mode = fill === null ? 'zeit' : 'audio';
+  if (mode !== paceMode) {
+    paceMode = mode;
+    if (audioPort) audioPort.postMessage({ type: 'paced', on: mode === 'audio' });
+    nextDue = now;          // no burst or stall when the master clock changes
   }
-  // Still behind after the frame budget: drop the backlog instead of spiralling. After a
-  // single slow frame (yield) the backlog is kept, so emulated time (and the audio stream)
-  // does not fall behind real time; MAX_CATCHUP_MS still bounds it.
-  if (acc >= FRAME_MS && !slow) acc %= FRAME_MS;
+  let late;
+  if (mode === 'audio') {
+    // After repeated underruns the worklet wants a bigger cushion before it restarts; the target
+    // must stay above that or the buffer would never reach it.
+    const cushion = Math.min(AUDIO_TARGET_MAX_FRAMES, (stallPeak * 1.1 + 10) * 48);
+    const target = Math.max(AUDIO_TARGET_FRAMES, cushion, audioFill.start + 960);
+    if (fill >= target) {
+      wake(Math.min(4, (fill - target) / 48), tick);
+      return;
+    }
+    late = 0;
+    nextDue = now;
+  } else {
+    const wait = nextDue - now;
+    if (wait > 0) { wake(wait, tick); return; }
+    late = -wait;
+    if (late > MAX_BEHIND_MS) { pace.dropped += late; nextDue = now; late = 0; }
+  }
+  runOne(now, late);
+}
 
-  timer = setTimeout(tick, slow ? 0 : Math.max(1, Math.ceil(FRAME_MS - acc)));
+async function runOne(t0, late) {
+  const c0 = ex.ps2_cycles();
+  inFrame = stepFrame();
+  const ok = await inFrame;
+  inFrame = null;
+  if (!ok) { timer = null; return; } // trap: errored is set, loop stays stopped
+  const dt = performance.now() - t0;
+  if (pace.lastStart && t0 - pace.lastStart > pace.gapMax) pace.gapMax = t0 - pace.lastStart;
+  pace.lastStart = t0;
+  if (dt > stallPeak) stallPeak = dt;
+  pace.frameMs += dt; pace.lateMs += late; pace.n++;
+  if (dt > pace.frameMax) pace.frameMax = dt;
+  if (late > pace.lateMax) pace.lateMax = late;
+  // Emulated time of this frame from the core's own cycle counter.
+  const emuMs = ((ex.ps2_cycles() - c0) / CYCLES_PER_SECOND) * 1000;
+  nextDue += emuMs > 0 && emuMs < 100 ? emuMs : 1000 / 59.94;
+  if (!hasProgram || paused || errored) { timer = null; return; }
+  tick();
 }
 
 async function stepFrame() {
   try {
+    const ta = performance.now();
     ex.ps2_run_frame();
+    const tb = performance.now();
+    if (tb - ta > pace.runMax) pace.runMax = tb - ta;
     if (gpuActive) {
       await submitGpu();
+      const tc = performance.now() - tb;
+      if (tc > pace.gpuMax) pace.gpuMax = tc;
       if (gpuDebug === 'lose' && ++gpuFrames === 300) {
         gpu.destroy();
         onGpuLost('simuliert (?gpudebug=lose)');
@@ -440,6 +504,11 @@ function drainOutput() {
 let audioPort = null;
 let audioOn = false;
 
+function resetAudioBuffer() {
+  audioFill = null;
+  if (audioPort) audioPort.postMessage({ type: 'reset' });
+}
+
 function applyAudio() {
   if (ex && ex.ps2_audio_enable) ex.ps2_audio_enable(audioOn && audioPort ? 1 : 0);
 }
@@ -451,6 +520,7 @@ function pumpAudio() {
     if (!n) return;
     const pcm = new Int16Array(ex.memory.buffer, ex.ps2_audio_ptr(), n * 2).slice();
     audioPort.postMessage({ type: 'pcm', data: pcm.buffer }, [pcm.buffer]);
+    sentFrames += n;
     if (n < 4096) return;
   }
 }
@@ -548,6 +618,16 @@ function cmdLoad(kind, data) {
   boot();
 }
 
+// Pacing metrics since the last stats message (frame production time, lateness, mode).
+function paceStats() {
+  const n = pace.n || 1;
+  stallPeak *= 0.985; // half-life ~ 11 s of stats ticks (250 ms)
+  const r = { mode: paceMode, frameMs: pace.frameMs / n, frameMax: pace.frameMax, lateMs: pace.lateMs / n, lateMax: pace.lateMax, gapMax: pace.gapMax, runMax: pace.runMax, gpuMax: pace.gpuMax, droppedMs: pace.dropped, sentFrames };
+  pace.frameMs = pace.lateMs = pace.frameMax = pace.lateMax = pace.gapMax = pace.runMax = pace.gpuMax = 0;
+  pace.n = 0;
+  return r;
+}
+
 function sendStats() {
   if (!ex) return;
   try {
@@ -577,6 +657,7 @@ function sendStats() {
       running: timer !== null,
       hasProgram,
       errored,
+      pace: paceStats(),
       renderer: gpuActive ? 'webgpu' : 'software',
       gpuMs: gpuActive && gpu ? gpu.stats.gpuMsAvg : null,
       submitMs: gpuActive && gpu ? gpu.stats.cpuMsAvg : null,
@@ -643,10 +724,16 @@ function handle(msg) {
       break;
     case 'audioPort':
       audioPort = msg.port;
+      // Fill reports from the worklet drive the audio-master pacing (see tick()).
+      audioPort.onmessage = (ev) => {
+        const m = ev.data;
+        if (m && m.type === 'fill') audioFill = { fill: m.fill, playing: m.playing, start: m.start || 0, t: performance.now(), sent: sentFrames };
+      };
       guard(applyAudio);
       break;
     case 'audioEnable':
       audioOn = !!msg.on;
+      if (!audioOn) audioFill = null;
       guard(applyAudio);
       break;
     case 'pad':
