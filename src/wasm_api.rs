@@ -716,17 +716,17 @@ pub extern "C" fn ps2_prof_text() -> usize {
             }
         }
         let ee = format!(
-            "  ee jit per frame: calls {:.0} cycles in jit {:.1}% interp [none {:.1} idle {:.1} probe {:.1} loop {:.1} tail {:.1}]% resumes {:.0} exits {:?} next same/other/none {:.0}/{:.0}/{:.0} regions {:.1} invalidated {:.1} flushes {:.2} reasons{}\n",
+            "  ee jit per frame: calls {:.0} cycles in jit {:.1}% interp [none {:.1} idle {:.1} probe {:.1} loop {:.1} tail {:.1}]% resumes {:.0} exits {:?} next same/other/none {:.0}/{:.0}/{:.0} regions {:.1} freed {:.1} live {} queue {} invalidated {:.1} flushes {:.2} reasons{}\n",
             pf(e.calls, e0.calls), pc(e.cycles, e0.cycles),
             pc(e.interp[0], e0.interp[0]), pc(e.interp[1], e0.interp[1]), pc(e.interp[2], e0.interp[2]), pc(e.interp[3], e0.interp[3]), pc(e.interp[4], e0.interp[4]),
             pf(e.resumes, e0.resumes), core::array::from_fn::<f64, 6, _>(|i| ((e.exits[i] - e0.exits[i]) as f64 / f).round()),
             pf(e.next[0], e0.next[0]), pf(e.next[1], e0.next[1]), pf(e.next[2], e0.next[2]),
-            pf(e.regions, e0.regions), pf(e.invalidated, e0.invalidated), pf(e.flushes, e0.flushes), reasons
+            pf(e.regions, e0.regions), pf(e.freed, e0.freed), e.live_regions, s.ee.jit.queue_len(), pf(e.invalidated, e0.invalidated), pf(e.flushes, e0.flushes), reasons
         );
         let b = &s.ee.stats;
         let ee = format!(
-            "{ee}  ee blocks per frame: decoded {:.0} revalidated {:.0} flushes {:.2} (tlb code flushes {:.2}) code stores {:.0} generic {:.0} runs {:.0} blocks {:.0} instrs {:.0} idle skips {:.0} loop skips {:.0} stepped {:.0} evictions {:.0} changed {:.0}\n",
-            pf(b.decoded, b0.decoded), pf(b.revalidated, b0.revalidated), pf(b.flushes, b0.flushes),
+            "{ee}  ee blocks per frame: decoded {:.0} revalidated {:.0} flushes {:.2} compactions {:.2} (tlb code flushes {:.2}) code stores {:.0} generic {:.0} runs {:.0} blocks {:.0} instrs {:.0} idle skips {:.0} loop skips {:.0} stepped {:.0} evictions {:.0} changed {:.0}\n",
+            pf(b.decoded, b0.decoded), pf(b.revalidated, b0.revalidated), pf(b.flushes, b0.flushes), pf(b.compactions, b0.compactions),
             pf(s.bus.mmu.stats.code_flushes, m0), pf(b.code_stores, b0.code_stores), pf(b.generic, b0.generic), pf(b.runs, b0.runs),
             pf(b.blocks, b0.blocks), pf(b.instrs, b0.instrs), pf(b.idle_skips, b0.idle_skips), pf(b.loop_skips, b0.loop_skips), pf(b.stepped, b0.stepped), pf(b.evictions, b0.evictions), pf(b.changed, b0.changed)
         );

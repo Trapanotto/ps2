@@ -42,6 +42,7 @@ let t0 = 0;
 for (let f = 0; f < to; f++) {
   if (f === from) {
     await session.post('Profiler.start');
+    if (process.env.DIAG) x.ps2_jit_diag(1, 0);
     t0 = performance.now();
   }
   x.ps2_set_pad(presses.some((q) => f >= q && f < q + 10) ? 1 << 14 : 0);
@@ -50,6 +51,10 @@ for (let f = 0; f < to; f++) {
   x.ps2_gpu_consumed();
 }
 const ms = (performance.now() - t0) / (to - from);
+if (process.env.DIAG) {
+  x.ps2_jit_diag(0, Number(process.env.DIAG));
+  console.log(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len())));
+}
 const { profile } = await session.post('Profiler.stop');
 if (process.env.OUT) writeFileSync(process.env.OUT, JSON.stringify(profile));
 const self = new Map();

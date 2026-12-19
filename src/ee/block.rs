@@ -52,9 +52,12 @@ pub(crate) const FLAG_PAGES: usize = 1 << 20;
 
 /// Default maximum block length (instructions, excluding a trailing delay slot).
 pub const DEFAULT_BLOCK_MAX: usize = 64;
-const MAP_BITS: u32 = 17;
+/// Block map slots (direct-mapped by pc): 512K, so that hot blocks of a big game (several MiB of
+/// code) rarely share a slot - a shared slot also makes the JIT entry table (same index) thrash.
+const MAP_BITS: u32 = 19;
 pub(crate) const MAP_MASK: usize = (1 << MAP_BITS) - 1;
-/// Decoded-instruction arena capacity; when full the whole cache is flushed. Large enough for the
+/// Decoded-instruction arena capacity; when full it is compacted (`compact_blocks`), or the whole
+/// cache is flushed if the live blocks still fill most of it. Large enough for the
 /// per-frame working set of big games (GTA III decodes ~130K instructions every frame or two;
 /// a smaller arena flushes the block cache and all JIT code over and over).
 pub(crate) const ARENA_CAP: usize = 1 << 19;
@@ -364,6 +367,8 @@ pub struct Stats {
     pub decoded: u64,
     pub revalidated: u64,
     pub flushes: u64,
+    /// Arena compactions (instead of flushes, see `compact_blocks`).
+    pub compactions: u64,
     pub idle_skips: u64,
     pub idle_cycles: u64,
     /// Multi-block polling loops skipped by the probe (also counted in `idle_skips`).
@@ -1750,12 +1755,33 @@ impl Ee {
                 self.stats.evictions += 1;
             }
         }
-        if arena.len() + self.block_max + 2 > ARENA_CAP {
+        if arena.len() + self.block_max + 2 > ARENA_CAP && !self.compact_blocks(arena) {
             self.flush_blocks(bus, arena);
         }
         let e = self.build(bus, pc, p, ram, arena);
         self.blocks.map[idx] = e;
         (e.len > 0).then_some(e)
+    }
+
+    /// The arena is full: keep only the blocks the map still holds (re-decoded and evicted
+    /// blocks leave dead copies behind). Only arena offsets (`Entry::start`) change; the JIT
+    /// notices that through its per-block offset check and re-compares those blocks
+    /// (`jit_run`), so its code survives. Returns false (caller flushes) if the live blocks
+    /// would still fill most of the arena.
+    fn compact_blocks(&mut self, arena: &mut Vec<Ins>) -> bool {
+        let live: usize = self.blocks.map.iter().map(|e| e.len as usize).sum();
+        if live > ARENA_CAP * 3 / 4 {
+            return false;
+        }
+        let mut fresh = Vec::with_capacity(ARENA_CAP);
+        for e in self.blocks.map.iter_mut().filter(|e| e.len > 0) {
+            let s = e.start as usize;
+            e.start = fresh.len() as u32;
+            fresh.extend_from_slice(&arena[s..s + e.len as usize]);
+        }
+        *arena = fresh;
+        self.stats.compactions += 1;
+        true
     }
 
     /// Drop every decoded block (the JIT follows: it watches `stats.flushes`).

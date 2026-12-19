@@ -311,10 +311,16 @@ fn process(bus: &mut Bus, n: usize, mut d: &[u8]) {
                     return;
                 }
                 let mut p = pos as usize;
-                for w in d[..take].chunks_exact(4) {
-                    let a = p & cmask;
-                    code[a..a + 4].copy_from_slice(w);
-                    p += 4;
+                if p + take <= code.len() {
+                    // No wrap-around: one copy.
+                    code[p..p + take].copy_from_slice(&d[..take]);
+                    p += take;
+                } else {
+                    for w in d[..take].chunks_exact(4) {
+                        let a = p & cmask;
+                        code[a..a + 4].copy_from_slice(w);
+                        p += 4;
+                    }
                 }
                 if n == 1 {
                     bus.vu1.note_code_write(); // VU1 recompiler: re-validate compiled code
@@ -593,6 +599,16 @@ fn unpack_step(bus: &mut Bus, n: usize, d: &mut &[u8]) -> bool {
         };
         let j = p.min(3) as usize;
         let qa = ((up.addr + up.pos) & qmask) as usize * 16;
+        if !up.m && (mode == 0 || mode == 3) {
+            // Common case (no write mask, no row arithmetic): the quadword as decoded.
+            let q = &mut mem[qa..qa + 16];
+            for (c, x) in vals.iter().enumerate() {
+                q[c * 4..c * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            up.pos += 1;
+            up.left -= 1;
+            continue;
+        }
         for (c, &x) in vals.iter().enumerate() {
             let sel = if up.m { (mask >> (j * 8 + c * 2)) & 3 } else { 0 };
             let out = match sel {

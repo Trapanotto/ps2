@@ -449,15 +449,11 @@ impl Vu {
         let mut a = (qaddr as usize * 16) & mask;
         self.xgkick_addr = a as u32;
         let max_qw = self.data.len() / 16;
-        let mut buf: Vec<u8> = Vec::with_capacity(256);
+        let start = a;
+        // Walk the GIFtags to find the packet's length in quadwords (at most all of memory).
         let mut total = 0usize;
-        let push = |a: &mut usize, buf: &mut Vec<u8>| {
-            buf.extend_from_slice(&self.data[*a..*a + 16]);
-            *a = (*a + 16) & mask;
-        };
         loop {
             let lo = u64::from_le_bytes(self.data[a..a + 8].try_into().unwrap());
-            push(&mut a, &mut buf);
             total += 1;
             let nloop = (lo & 0x7FFF) as usize;
             let eop = lo & 0x8000 != 0;
@@ -471,20 +467,25 @@ impl Vu {
                 1 => (nloop * nreg + 1) / 2,
                 _ => nloop,
             };
-            for _ in 0..qws {
-                if total >= max_qw {
-                    break;
-                }
-                push(&mut a, &mut buf);
-                total += 1;
-            }
+            let qws = qws.min(max_qw - total);
+            total += qws;
+            a = (a + 16 * (qws + 1)) & mask;
             if eop || total >= max_qw {
                 break;
             }
         }
         ctx.gs.stats[crate::gs::STAT_XGKICKS] += 1;
-        ctx.gs.stats[crate::gs::STAT_PATH1_QW] += (buf.len() / 16) as u64;
-        ctx.gs.gif_transfer_path(1, &buf);
+        ctx.gs.stats[crate::gs::STAT_PATH1_QW] += total as u64;
+        let len = total * 16;
+        if start + len <= self.data.len() {
+            ctx.gs.gif_transfer_path(1, &self.data[start..start + len]);
+        } else {
+            // Wraps around the end of data memory.
+            let mut buf = Vec::with_capacity(len);
+            buf.extend_from_slice(&self.data[start..]);
+            buf.extend_from_slice(&self.data[..len - (self.data.len() - start)]);
+            ctx.gs.gif_transfer_path(1, &buf);
+        }
         ctx.kicked = true;
     }
 }
