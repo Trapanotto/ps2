@@ -6,11 +6,12 @@
 //   node tools/wasm-bench.mjs <ps2_core.wasm> bios <bios.bin> [frames] [reps]
 //        BIOS boot, ms per 50-frame segment, JIT off/on interleaved (`reps` runs each)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> verify <bios.bin|demo> [frames] [press frames, comma-separated]
-//        state / frame-buffer hashes every 100 frames (and at the end), JIT off and on
+//        state / frame-buffer hashes every 100 frames (and at the end), JIT off and on; a press
+//        is <frame>[:<buttons hex>] (default Cross), held for 10 frames
 //
 // Environment: CPU=1 measures process CPU time instead of wall time. DISC=<image> inserts a
 // disc image (read on demand through env.disc_read, like web/worker.js), FASTBOOT=1 skips the
-// BIOS intro.
+// BIOS intro. MC=formatted|blank inserts a new memory card in slot 1 (verify).
 import { readFileSync, openSync, readSync, fstatSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
@@ -258,7 +259,7 @@ if (cmd === 'vu1') {
 } else if (cmd === 'verify') {
   const [what, framesArg, pressArg] = rest;
   const n = Number(framesArg || 800);
-  const presses = pressArg ? pressArg.split(',').map(Number) : [];
+  const presses = pressArg ? pressArg.split(',').map((p) => { const [f, b] = p.split(':'); return [Number(f), b ? parseInt(b, 16) : 1 << 14]; }) : [];
   const lines = {};
   for (const on of [false, true]) {
     const x = await fresh(on);
@@ -269,11 +270,12 @@ if (cmd === 'vu1') {
       const d = readFileSync(what);
       x.ps2_load_bios(put(x, d), d.length);
     }
+    if (process.env.MC) x.ps2_mc_new(0, process.env.MC === 'blank' ? 0 : 1);
     if (on && process.env.DIAG) x.ps2_jit_diag(1, 0);
     const out = [];
     let tty = '';
     for (let f = 0; f < n; f++) {
-      x.ps2_set_pad(presses.some((p) => f >= p && f < p + 10) ? 1 << 14 : 0);
+      x.ps2_set_pad(presses.reduce((a, [p, b]) => (f >= p && f < p + 10 ? a | b : a), 0));
       x.ps2_run_frame();
       if (process.env.TTY) {
         tty += new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_tty_ptr(), x.ps2_tty_len()));
