@@ -71,7 +71,7 @@ let inFrame = null;       // promise of the frame being run (renderer switches w
 let rendererQueue = Promise.resolve(); // serialises renderer switches
 let gpuDebug = '';        // test hook from ?gpudebug=: 'nogpu' (WebGPU unavailable), 'lose' (device loss after 300 frames)
 let gpuFrames = 0;
-const GPU_INIT_TIMEOUT_MS = 10000;
+const GPU_INIT_TIMEOUT_MS = 60000;
 
 let frames = 0;           // frames since last stats message
 let statsT = 0;
