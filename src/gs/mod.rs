@@ -22,6 +22,7 @@ mod regs;
 pub mod replay;
 mod span;
 mod transfer;
+mod tri;
 pub mod vram;
 #[cfg(test)]
 mod tests;
@@ -143,6 +144,9 @@ pub struct Gs {
     pub rec: Option<Vec<u8>>,
     /// Diagnostics / tests: always use the generic per-pixel pipeline.
     pub generic_only: bool,
+    /// Diagnostics / tests: draw triangles with the per-pixel reference loop, but consult the
+    /// texture cache like the row pipeline (	ri) does, so both leave identical state.
+    pub tri_reference: bool,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -166,6 +170,7 @@ impl Gs {
             prof: prof::Prof::default(),
             rec: None,
             generic_only: false,
+            tri_reference: false,
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,

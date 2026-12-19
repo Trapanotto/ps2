@@ -6,7 +6,8 @@
 
 use super::pixel::*;
 use super::prof::*;
-use super::span::{sprite_span, tri_span};
+use super::span::sprite_span;
+use super::tri::tri_rows;
 use super::texcache::{block_span, texel_bounds};
 use super::vram::*;
 use super::Gs;
@@ -503,25 +504,30 @@ impl Gs {
             edges[i] = (p[ia].0, p[ia].1, dx, dy, if top_left { 0 } else { 1 });
         }
         let (x0, y0) = (p[0].0 as f64, p[0].1 as f64);
-        let pal = &self.pal;
-        let vram = &mut self.vram[..];
-        if let Some(f) = c.fast_flags().filter(|_| !self.generic_only) {
-            let s = TriSetup { at0: at[0], gx, gy, sx, z0: zz[0], zgx, zgy, zsx, x0, y0, ys, ye, edges };
-            let mut c = c;
+        if !self.generic_only {
+            // The texture cache is consulted the same way with `tri_reference`, so that both
+            // leave identical cache state.
+            let mut cl = c.clone();
             let mut lin: &[u32] = &[];
-            if c.tme {
-                if let Some(i) = self.cached_texture(&c) {
-                    c.tex.kind = TexKind::Lin;
+            if cl.tme {
+                if let Some(i) = self.cached_texture(&cl) {
+                    cl.tex.kind = TexKind::Lin;
                     lin = &self.texcache.entries[i].data;
                 }
             }
-            let f = if c.tex.kind == TexKind::Lin { f & !F_T32 } else { f };
-            let pal = &self.pal;
-            let vram = &mut self.vram[..];
-            let n = dispatch_flags!(f, tri_fast(&c, pal, lin, vram, &s));
-            self.prof.pixels[P_TRI] += n;
-            return;
+            if !self.tri_reference {
+                let s = TriSetup { at0: at[0], gx, gy, sx, z0: zz[0], zgx, zgy, zsx, x0, y0, ys, ye, edges };
+                let vram: &mut Vram = (&mut self.vram[..]).try_into().unwrap();
+                if let Some(n) = tri_rows(&cl, &self.pal, lin, vram, &s) {
+                    count_path(2);
+                    self.prof.pixels[P_TRI] += n;
+                    return;
+                }
+                count_path(3);
+            }
         }
+        let pal = &self.pal;
+        let vram = &mut self.vram[..];
         let mut vals = [0f64; 8];
         for py in ys..=ye {
             if !c.row_ok(py as i32) {
@@ -784,98 +790,3 @@ pub(super) struct TriSetup {
     pub(super) edges: [(i64, i64, i64, i64, i64); 3],
 }
 
-/// Covered pixel range [lo, hi] of row `py` (empty if lo > hi).
-#[inline(always)]
-pub(super) fn tri_row_bounds(c: &DrawCtx, edges: &[(i64, i64, i64, i64, i64); 3], py: i64) -> (i64, i64) {
-    let py16 = py * 16;
-    let mut lo = c.sc[0] as i64;
-    let mut hi = c.sc[2] as i64;
-    for &(xa, ya, dx, dy, bias) in edges {
-        let cc = dx * (py16 - ya) + dy * xa - bias;
-        if dy == 0 {
-            if cc < 0 {
-                hi = lo - 1;
-                break;
-            }
-        } else if dy > 0 {
-            hi = hi.min(floor_div(cc, 16 * dy));
-        } else {
-            lo = lo.max(ceil_div(-cc, -16 * dy));
-        }
-    }
-    (lo, hi)
-}
-
-/// Fill a triangle with `plot_fast::<F>`; returns the number of pixels covered.
-///
-/// Attribute stepping is the same f64 sequence as the generic loop: each attribute is stepped
-/// independently, so skipping the ones `F` does not use leaves the others bit-identical.
-fn tri_fast<const F: u32>(c: &DrawCtx, pal: &[u32; 256], lin: &[u32], vram: &mut [u32], s: &TriSetup) -> u64 {
-    let vram: &mut Vram = vram.try_into().unwrap();
-    let zuse = F & (F_ZTEST | F_ZWRITE) != 0;
-    if let Some(n) = tri_span(c, pal, lin, vram, s, F) {
-        count_path(2);
-        return n;
-    }
-    count_path(3);
-    let tme = F & F_TME != 0;
-    let mut n = 0u64;
-    for py in s.ys..=s.ye {
-        if !c.row_ok(py as i32) {
-            continue;
-        }
-        let (lo, hi) = tri_row_bounds(c, &s.edges, py);
-        if lo > hi {
-            continue;
-        }
-        n += (hi - lo + 1) as u64;
-        let fx = (lo * 16) as f64 - s.x0;
-        let fy = (py * 16) as f64 - s.y0;
-        let mut vals = [0f64; 8];
-        for k in 0..8 {
-            vals[k] = s.at0[k] + s.gx[k] * fx + s.gy[k] * fy;
-        }
-        let mut z = s.z0 + s.zgx * fx + s.zgy * fy;
-        // Flat shading: the colour gradients are (signed) zeros, the values never change.
-        let flat = [cl8(vals[0]), cl8(vals[1]), cl8(vals[2]), cl8(vals[3])];
-        let fr = c.fb_swz.row(c.fbp, c.fbw, py as u32);
-        let zr = c.z_swz.row(c.zbp, c.fbw, py as u32);
-        for px in lo..=hi {
-            // Values at this pixel; step to the next one right away (the pixel may be skipped).
-            let cur = vals;
-            let zi = (z as u32).min(c.zmax);
-            if c.iip {
-                for k in 0..4 {
-                    vals[k] += s.sx[k];
-                }
-            }
-            if tme {
-                vals[5] += s.sx[5];
-                vals[6] += s.sx[6];
-                if !c.fst {
-                    vals[7] += s.sx[7];
-                }
-            }
-            z += s.zsx;
-            let za = if zuse { zr.at32(px as u32) } else { 0 };
-            if F & F_ZTEST != 0 && !ztest_fast(c, vram, za, zi) {
-                continue;
-            }
-            let col = if c.iip { [cl8(cur[0]), cl8(cur[1]), cl8(cur[2]), cl8(cur[3])] } else { flat };
-            let t = if !tme {
-                0
-            } else {
-                let (u, v) = if c.fst {
-                    (ffloor(cur[5]), ffloor(cur[6]))
-                } else {
-                    let iq = 1.0 / cur[7];
-                    (ffloor(cur[5] * iq * c.tw16), ffloor(cur[6] * iq * c.th16))
-                };
-                sample(&c.tex, pal, vram, lin, u, v)
-            };
-            let fa = fr.at32(px as u32);
-            plot_fast::<F>(c, vram, fa, za, zi, col, t);
-        }
-    }
-    n
-}
