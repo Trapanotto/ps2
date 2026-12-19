@@ -1,5 +1,7 @@
 // UI logic on the main thread. The emulator core runs in worker.js.
 
+import { setupAudio } from './audio.js';
+
 const LOG_MAX_LINES = 2000;
 
 const ELF_EXT = /\.elf$/i;
@@ -62,6 +64,9 @@ rendererSel.value = initialRenderer;
   }
   worker.postMessage({ type: 'init', canvas: offscreen, renderer: initialRenderer, gpuDebug }, offscreen ? [offscreen] : []);
 }
+// Sound (web/audio.js): starts with the first click or key press.
+window.ps2Audio = setupAudio({ worker, muteBtn: $('muteBtn'), volume: $('volume'), statusEl: $('stAudio') });
+
 rendererSel.addEventListener('change', () => {
   worker.postMessage({ type: 'setRenderer', mode: rendererSel.value });
 });

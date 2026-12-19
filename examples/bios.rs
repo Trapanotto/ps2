@@ -296,6 +296,8 @@ fn main() {
     let mut iop_dis: Vec<(u32, u32)> = Vec::new();
     let mut dump_ram: Option<String> = None;
     let mut tlb_dump = false;
+    let mut wav: Option<String> = None;
+    let mut audio: Vec<i16> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -315,6 +317,9 @@ fn main() {
             "--quiet" => quiet = true,
             "--fbhash" => fbhash = true,
             "--tlb" => tlb_dump = true,
+            // --wav <name>: write the SPU2 output to target/audio/<name> (48 kHz stereo) and
+            // print a level / spectrum summary.
+            "--wav" => wav = args.next(),
             "--prof" => prof = true,
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
@@ -425,7 +430,15 @@ fn main() {
         if Some(f) == eject_at {
             println!("--- frame {f}: tray opened, disc {}", if sys.eject_disc().is_some() { "removed" } else { "absent" });
         }
+        if wav.is_some() {
+            sys.bus.iop.spu2.mix.audio.enabled = true;
+        }
         sys.run_frame();
+        if wav.is_some() {
+            let a = &mut sys.bus.iop.spu2.mix.audio;
+            let n = a.take(usize::MAX);
+            audio.extend_from_slice(&a.staging[..n * 2]);
+        }
         per_frame.push((tf.elapsed().as_secs_f64() * 1e3, (gfx_ns(&sys) - g0) as f64 / 1e6));
         if live {
             if sys.bus.tty.len() > tty_seen {
@@ -477,6 +490,20 @@ fn main() {
     println!("--- EE mode {:?}: blocks {} instrs {} idle_cycles {} runs {}", sys.ee_mode, sys.ee.stats.blocks, sys.ee.stats.instrs, sys.ee.stats.idle_cycles, sys.ee.stats.runs);
     if fbhash {
         println!("--- fbhash {:016x}", fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
+    }
+    {
+        let m = &sys.bus.iop.spu2.mix;
+        println!("--- audio: {} samples, hash {:016x}, key-ons {}/{}, irqs {}, ADMA blocks {}/{} underruns {}/{}", m.samples, m.hash, m.cores[0].keyons, m.cores[1].keyons, m.irq_count,
+            m.cores[0].adma.blocks, m.cores[1].adma.blocks, m.cores[0].adma.underruns, m.cores[1].adma.underruns);
+    }
+    if let Some(name) = &wav {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("audio");
+        std::fs::create_dir_all(&dir).expect("create target/audio");
+        let file = std::path::Path::new(name).file_name().expect("wav file name");
+        let p = dir.join(file);
+        std::fs::write(&p, wav_bytes(&audio)).expect("write wav");
+        println!("--- wrote {} ({} frames)", p.display(), audio.len() / 2);
+        analyse_audio(&audio);
     }
     if tlb_dump {
         // EE TLB contents and MMU counters (`ee::tlb`).
@@ -687,4 +714,94 @@ fn tsc() -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     0
+}
+
+/// 16-bit PCM stereo WAV at 48 kHz.
+fn wav_bytes(pcm: &[i16]) -> Vec<u8> {
+    let data = pcm.len() as u32 * 2;
+    let mut o = Vec::with_capacity(44 + data as usize);
+    o.extend_from_slice(b"RIFF");
+    o.extend_from_slice(&(36 + data).to_le_bytes());
+    o.extend_from_slice(b"WAVEfmt ");
+    o.extend_from_slice(&16u32.to_le_bytes());
+    o.extend_from_slice(&1u16.to_le_bytes());
+    o.extend_from_slice(&2u16.to_le_bytes());
+    o.extend_from_slice(&48_000u32.to_le_bytes());
+    o.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    o.extend_from_slice(&4u16.to_le_bytes());
+    o.extend_from_slice(&16u16.to_le_bytes());
+    o.extend_from_slice(b"data");
+    o.extend_from_slice(&data.to_le_bytes());
+    for s in pcm {
+        o.extend_from_slice(&s.to_le_bytes());
+    }
+    o
+}
+
+/// Level / DC / clipping per channel, RMS per half second, and the spectrum of the loudest
+/// half second (octave bands and the strongest DFT bins).
+fn analyse_audio(pcm: &[i16]) {
+    let frames = pcm.len() / 2;
+    if frames == 0 {
+        println!("--- audio analysis: no samples");
+        return;
+    }
+    for (ch, name) in [(0usize, "L"), (1, "R")] {
+        let x: Vec<f64> = (0..frames).map(|i| pcm[i * 2 + ch] as f64).collect();
+        let mean = x.iter().sum::<f64>() / frames as f64;
+        let rms = (x.iter().map(|v| v * v).sum::<f64>() / frames as f64).sqrt();
+        let peak = x.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let clip = x.iter().filter(|v| v.abs() >= 32767.0).count();
+        let nz = x.iter().filter(|v| **v != 0.0).count();
+        println!("--- audio {name}: peak {peak:.0} ({:.1} dBFS) rms {rms:.1} ({:.1} dBFS) DC {mean:.2} clipped {clip} non-zero {:.1}%",
+            20.0 * (peak.max(1.0) / 32768.0).log10(), 20.0 * (rms.max(1e-3) / 32768.0).log10(), nz as f64 * 100.0 / frames as f64);
+    }
+    let win = 24_000;
+    let mono: Vec<f64> = (0..frames).map(|i| (pcm[i * 2] as f64 + pcm[i * 2 + 1] as f64) * 0.5).collect();
+    let rms_of = |s: &[f64]| (s.iter().map(|v| v * v).sum::<f64>() / s.len().max(1) as f64).sqrt();
+    let per: Vec<f64> = mono.chunks(win).map(rms_of).collect();
+    let line: Vec<String> = per.iter().map(|r| format!("{:.0}", r)).collect();
+    println!("--- audio rms per 0.5 s: {}", line.join(" "));
+    let (best, _) = per.iter().enumerate().fold((0, -1.0), |a, (i, r)| if *r > a.1 { (i, *r) } else { a });
+    let seg = &mono[best * win..(best * win + 8192).min(frames)];
+    if seg.len() < 8192 {
+        return;
+    }
+    // DFT of 8192 samples (Hann window), 5.86 Hz bins.
+    let n = seg.len();
+    let mut mag = vec![0f64; n / 2];
+    for (k, m) in mag.iter_mut().enumerate().skip(1) {
+        let (mut re, mut im) = (0.0, 0.0);
+        let w = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        for (i, v) in seg.iter().enumerate() {
+            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+            re += v * h * (w * i as f64).cos();
+            im -= v * h * (w * i as f64).sin();
+        }
+        *m = re * re + im * im;
+    }
+    let hz = |k: usize| k as f64 * 48_000.0 / n as f64;
+    let total: f64 = mag.iter().sum();
+    let mut bands = Vec::new();
+    let mut lo = 31.25;
+    while lo < 24_000.0 {
+        let e: f64 = mag.iter().enumerate().filter(|(k, _)| hz(*k) >= lo && hz(*k) < lo * 2.0).map(|e| e.1).sum();
+        bands.push(format!("{:.0}Hz:{:.1}%", lo, e * 100.0 / total.max(1e-9)));
+        lo *= 2.0;
+    }
+    println!("--- audio spectrum of loudest 0.5 s (t={:.1} s), energy per octave: {}", best as f64 * 0.5, bands.join(" "));
+    let mut idx: Vec<usize> = (1..n / 2).collect();
+    idx.sort_by(|a, b| mag[*b].partial_cmp(&mag[*a]).unwrap());
+    let mut peaks: Vec<usize> = Vec::new();
+    for k in idx {
+        if peaks.iter().all(|p| p.abs_diff(k) > 3) {
+            peaks.push(k);
+        }
+        if peaks.len() == 8 {
+            break;
+        }
+    }
+    let p: Vec<String> = peaks.iter().map(|k| format!("{:.0}Hz", hz(*k))).collect();
+    let centroid = mag.iter().enumerate().map(|(k, m)| hz(k) * m).sum::<f64>() / total.max(1e-9);
+    println!("--- audio strongest bins: {} | spectral centroid {:.0} Hz", p.join(" "), centroid);
 }
