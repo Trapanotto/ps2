@@ -353,15 +353,25 @@ fn special_float(r: u64) -> u32 {
         4 => 250 + (r >> 40) as u32 % 6,
         5 => 190 + (r >> 40) as u32 % 8,
         6 => return (r >> 32) as u32,
+        // exponent differences around the 24-25 guard-bit limit of the adders
+        7 => 100 + (r >> 40) as u32 % 32,
         _ => 120 + (r >> 40) as u32 % 16,
     };
-    let mant = if (r >> 5) % 5 == 0 { 0 } else { mant };
+    let mant = match (r >> 5) % 6 {
+        0 => 0,
+        1 => 0x7F_FFFF,
+        _ => mant,
+    };
     sign | e << 23 | mant
 }
 
 fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
     let mut ee = Box::new(Ee::new());
     let mut bus = Box::new(Bus::new());
+    let fa = crate::vu::jit::fuzz::FLOAT_ACCURATE.load(core::sync::atomic::Ordering::Relaxed);
+    ee.float_accurate = fa;
+    bus.vu0.float_accurate = fa;
+    bus.vu1.float_accurate = fa;
     let handler = [
         (0x10 << 26) | (26 << 16) | (14 << 11),             // mfc0 k0, EPC
         addiu(26, 26, 4),                                   // skip the faulting instruction

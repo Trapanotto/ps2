@@ -5,10 +5,14 @@
 //! generated code works on whole VF registers with WebAssembly SIMD:
 //!
 //! * operands go through `float::cv` (exponent 255 -> +-MAX, denormals -> signed zero);
-//! * FMAC arithmetic is computed in f64 (two `f64x2` halves) exactly like `Vu::arith`, then
-//!   `float::clamp64` (underflow judged on the f64 value) gives the result bits and the
-//!   Z / S / U / O lane flags, packed into the MAC flags with one narrow + shuffle + bitmask;
-//! * MADD / MSUB clamp the product first (`fix64`);
+//! * FMAC arithmetic is computed in f64 (two `f64x2` halves; in the accurate float mode ADD /
+//!   SUB use the guard-bit alignment of `float::align`, see `vfloat::vadd`) like
+//!   `Vu::arith`, then `float::fmac` (accurate: truncation; fast: round to nearest; underflow
+//!   judged on the f64 value) gives the result bits and the Z / S / U / O lane flags, packed
+//!   into the MAC flags with one narrow + shuffle + bitmask;
+//! * MADD / MSUB round and clamp the product first (`float::fix`);
+//! * the float mode is fixed when the code is generated (`Addrs::float_accurate`);
+//! * MAX / MINI compare raw words as sign-magnitude integers (`float::smkey`);
 //! * results are blended into the destination by the dest mask; VF00 is never written.
 //!
 //! Flags are always computed (the status register's sticky bits accumulate every result,
@@ -217,7 +221,7 @@ impl Em<'_> {
             mac: self.l_u,
             zsuo: self.l_w,
         };
-        vfloat::vclamp(&mut self.f, lo, hi, dm, c);
+        vfloat::vclamp(&mut self.f, lo, hi, dm, c, self.a.float_accurate);
     }
 
     /// MAC <- `l_u`; status Z/S/U/O <- `l_w` (and their sticky copies), as `apply_flags`.
@@ -300,48 +304,53 @@ impl Em<'_> {
         match v {
             V::Arith(k, src, to_acc) => {
                 let dst = if to_acc { 32 } else { fd };
+                // MAX / MINI work on the raw words, everything else on `cv` values.
+                let raw = matches!(k, Ar::Max | Ar::Min);
                 self.vload(fs);
-                self.cvv();
+                if !raw {
+                    self.cvv();
+                }
                 self.f.set(a);
                 match src {
                     Src::Vec => {
                         self.vload(ft);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                     }
                     Src::Bc(l) => {
                         self.vload(ft);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                         self.f.tee(b).get(b).shuffle(bcast(l));
                     }
                     Src::Q | Src::I => {
                         self.vb();
                         let o = if src == Src::Q { off::VU_Q } else { off::VU_I };
                         self.f.mem(I32_LOAD, o as u32).v(I32X4_SPLAT);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                     }
                 }
                 self.f.set(b);
                 let k = if k == Ar::Madd && BREAK_COP2.load(core::sync::atomic::Ordering::Relaxed) { Ar::Msub } else { k };
+                let tmp = [self.lv[0], self.lv[1], self.lv[2], self.lv[9]];
                 match k {
                     Ar::Max | Ar::Min => {
-                        self.f.get(a).get(b).get(a).get(b);
-                        self.f.v(if k == Ar::Max { F32X4_GE } else { F32X4_LT });
-                        self.f.v(V128_BITSELECT);
+                        vfloat::vminmax(&mut self.f, a, b, k == Ar::Max);
                         self.vwrite(dst, d);
                         return;
                     }
-                    Ar::Add | Ar::Sub | Ar::Mul => {
-                        let o = match k {
-                            Ar::Add => F64X2_ADD,
-                            Ar::Sub => F64X2_SUB,
-                            _ => F64X2_MUL,
-                        };
+                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp, self.a.float_accurate),
+                    Ar::Mul => {
                         self.lo(a);
                         self.lo(b);
-                        self.f.v(o).set(lo);
+                        self.f.v(F64X2_MUL).set(lo);
                         self.hi(a);
                         self.hi(b);
-                        self.f.v(o).set(hi);
+                        self.f.v(F64X2_MUL).set(hi);
                     }
                     Ar::Madd | Ar::Msub => {
                         self.lo(a);
@@ -356,13 +365,7 @@ impl Em<'_> {
                         self.f.vmem(V128_LOAD, off::VU_ACC as u32);
                         self.cvv();
                         self.f.set(a);
-                        let o = if k == Ar::Madd { F64X2_ADD } else { F64X2_SUB };
-                        self.lo(a);
-                        self.lo(c);
-                        self.f.v(o).set(lo);
-                        self.hi(a);
-                        self.hi(c);
-                        self.f.v(o).set(hi);
+                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp, self.a.float_accurate);
                     }
                 }
                 self.vclamp(lo, hi, Some(d));
@@ -380,7 +383,7 @@ impl Em<'_> {
             }
             V::Itof(s) => {
                 self.vload(fs);
-                self.f.v(F32X4_CONVERT_I32X4_S);
+                vfloat::itof(&mut self.f, self.lv[0], self.a.float_accurate);
                 if s != 0 {
                     self.f.vconst([(127 - s) << 23; 4]).v(F32X4_MUL);
                 }

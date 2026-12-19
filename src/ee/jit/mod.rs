@@ -525,6 +525,8 @@ impl Ee {
             emap: self.jit.emap.as_ptr() as usize as u32,
             ins: 0,
             jgen: 0,
+            // A mode change also changes the addresses: compiled code is dropped.
+            float_accurate: self.float_accurate,
         }
     }
 

@@ -8,6 +8,11 @@
 use super::super::{run, Vu};
 use crate::bus::Bus;
 
+/// Float mode of the machines the fuzzers (EE and VU1) and the VU1 benchmark build
+/// (`System::set_float_accurate`; set with `ps2_jit_config` key 9 together with the main
+/// machine).
+pub static FLOAT_ACCURATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub(crate) struct Rng(pub u64);
 impl Rng {
     pub fn next(&mut self) -> u64 {
@@ -76,9 +81,15 @@ pub(crate) fn special_float(r: u64) -> u32 {
         4 => 250 + (r >> 40) as u32 % 6,
         5 => 190 + (r >> 40) as u32 % 8,
         6 => return (r >> 32) as u32,
+        // exponent differences around the 24-25 guard-bit limit of the adders
+        7 => 100 + (r >> 40) as u32 % 32,
         _ => 120 + (r >> 40) as u32 % 16,
     };
-    let mant = if (r >> 5) % 5 == 0 { 0 } else { mant };
+    let mant = match (r >> 5) % 6 {
+        0 => 0,
+        1 => 0x7F_FFFF,
+        _ => mant,
+    };
     sign | e << 23 | mant
 }
 
@@ -384,6 +395,7 @@ fn kick_packet(vu: &mut Vu, x: u64, y: u64) {
 
 fn setup(prog: &[(u32, u32)], round: u64, jit: bool) -> Box<Bus> {
     let mut bus = Box::new(Bus::new());
+    bus.vu1.float_accurate = FLOAT_ACCURATE.load(core::sync::atomic::Ordering::Relaxed);
     bus.vu1.jit.enabled = jit;
     bus.vu1.jit.threshold = 1 + (round % 2) as u32;
     let vu = &mut bus.vu1;
@@ -750,6 +762,7 @@ pub fn selftest(runs: u32) -> (u64, u64, u32, String) {
     for prog_k in 0..2 {
         let mk = |jit: bool| {
             let mut bus = Box::new(Bus::new());
+            bus.vu1.float_accurate = FLOAT_ACCURATE.load(core::sync::atomic::Ordering::Relaxed);
             bus.vu1.jit.enabled = jit;
             bus.vu1.jit.threshold = 1;
             gs_setup(&mut bus);
@@ -791,6 +804,7 @@ pub fn bench(verts: u32, runs: u32, jit: bool) -> (u64, u64) {
     let prog = transform_program(verts, 0x300, false);
     let mk = || {
         let mut bus = Box::new(Bus::new());
+        bus.vu1.float_accurate = FLOAT_ACCURATE.load(core::sync::atomic::Ordering::Relaxed);
         load(&mut bus.vu1, 0, &prog);
         transform_data(&mut bus.vu1, verts, 0x300, 99);
         bus

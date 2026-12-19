@@ -8,7 +8,7 @@
 //! [`UpperOut`] that the caller writes back after the lower instruction of the pair has read
 //! its operands.
 
-use super::float::{clamp64, cv, fix64, mac_bits};
+use super::float::{add, cv, fix, fmac, mac_bits, smkey, to_f32};
 use super::Vu;
 
 /// Destination index used for the accumulator.
@@ -158,33 +158,42 @@ impl Vu {
         let ft = self.vf[((op >> 16) & 31) as usize];
         let mut out = if dst == ACC { self.acc } else { self.vf[dst] };
         let mut mac = 0u16;
+        let fa = self.float_accurate;
         for i in 0..4 {
             if !has(d, i) {
                 continue;
             }
-            let a = cv(fs[i]);
-            let b = match src {
-                Src::Bc(k) => cv(ft[k]),
-                Src::Q => cv(self.q),
-                Src::I => cv(self.i),
-                Src::Vec => cv(ft[i]),
+            let rb = match src {
+                Src::Bc(k) => ft[k],
+                Src::Q => self.q,
+                Src::I => self.i,
+                Src::Vec => ft[i],
             };
-            let r = match kind {
+            // MAX / MINI compare the raw words as sign-magnitude integers and return one of
+            // them unchanged (no cv, no flags).
+            match kind {
                 Kind::Max => {
-                    out[i] = if a >= b { a } else { b }.to_bits();
+                    out[i] = if smkey(fs[i]) >= smkey(rb) { fs[i] } else { rb };
                     continue;
                 }
                 Kind::Min => {
-                    out[i] = if a < b { a } else { b }.to_bits();
+                    out[i] = if smkey(fs[i]) < smkey(rb) { fs[i] } else { rb };
                     continue;
                 }
-                Kind::Add => a as f64 + b as f64,
-                Kind::Sub => a as f64 - b as f64,
+                _ => {}
+            }
+            let a = cv(fs[i]);
+            let b = cv(rb);
+            // Exact results, rounded by `fmac` in the float mode (`fa`). MADD / MSUB round and
+            // clamp the product first, then add it to ACC like ADD / SUB.
+            let r = match kind {
+                Kind::Add => add(a, b, false, fa),
+                Kind::Sub => add(a, b, true, fa),
                 Kind::Mul => a as f64 * b as f64,
-                Kind::Madd => cv(self.acc[i]) as f64 + fix64(a as f64 * b as f64),
-                Kind::Msub => cv(self.acc[i]) as f64 - fix64(a as f64 * b as f64),
+                Kind::Madd => add(cv(self.acc[i]), fix(a as f64 * b as f64, fa), false, fa),
+                _ => add(cv(self.acc[i]), fix(a as f64 * b as f64, fa), true, fa),
             };
-            let (bits, f) = clamp64(r);
+            let (bits, f) = fmac(r, fa);
             out[i] = bits;
             mac |= mac_bits(f, i);
         }
@@ -199,6 +208,7 @@ impl Vu {
         let ft = self.vf[((op >> 16) & 31) as usize];
         let mut out = if dst == ACC { self.acc } else { self.vf[dst] };
         let mut mac = 0u16;
+        let fa = self.float_accurate;
         // x = fs.y*ft.z, y = fs.z*ft.x, z = fs.x*ft.y
         const SEL: [(usize, usize); 3] = [(1, 2), (2, 0), (0, 1)];
         for (i, &(a, b)) in SEL.iter().enumerate() {
@@ -206,8 +216,8 @@ impl Vu {
                 continue;
             }
             let p = cv(fs[a]) as f64 * cv(ft[b]) as f64;
-            let r = if sub { cv(self.acc[i]) as f64 - fix64(p) } else { p };
-            let (bits, f) = clamp64(r);
+            let r = if sub { add(cv(self.acc[i]), fix(p, fa), true, fa) } else { p };
+            let (bits, f) = fmac(r, fa);
             out[i] = bits;
             mac |= mac_bits(f, i);
         }
@@ -237,7 +247,8 @@ impl Vu {
         let scale = (1u32 << shift) as f64;
         for i in 0..4 {
             if has(d, i) {
-                out[i] = ((fs[i] as i32 as f64 / scale) as f32).to_bits();
+                // Exact in f64, then rounded like the FMAC results (truncated when accurate).
+                out[i] = to_f32(fs[i] as i32 as f64 / scale, self.float_accurate).to_bits();
             }
         }
         UpperOut { write: Some((ft, d, out)), ..Default::default() }

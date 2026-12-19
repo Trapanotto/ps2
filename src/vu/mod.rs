@@ -25,7 +25,7 @@
 //! results immediately.
 
 mod cop2;
-mod float;
+pub(crate) mod float;
 pub mod jit;
 mod lower;
 mod micro;
@@ -114,6 +114,8 @@ pub struct Vu {
 
     /// Writes to `code` (`note_code_write`; VIF MPG, EE stores): validation of compiled code.
     pub code_gen: u64,
+    /// Float mode, as `Ee::float_accurate` (set together by `System::set_float_accurate`).
+    pub float_accurate: bool,
     /// Micro program recompiler (VU1).
     pub jit: jit::VuJit,
 }
@@ -156,6 +158,7 @@ impl Vu {
             vi_backup_prev: None,
             vi_backup_cur: None,
             code_gen: 0,
+            float_accurate: false,
             jit: jit::VuJit::default(),
         }
     }

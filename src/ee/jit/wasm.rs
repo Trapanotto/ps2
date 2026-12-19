@@ -79,6 +79,9 @@ pub mod op {
     pub const F64_DIV: u8 = 0xA3;
     pub const F32_DEMOTE_F64: u8 = 0xB6;
     pub const F64_PROMOTE_F32: u8 = 0xBB;
+    pub const F64_CONVERT_I32_S: u8 = 0xB7;
+    pub const I64_REINTERPRET_F64: u8 = 0xBD;
+    pub const F64_REINTERPRET_I64: u8 = 0xBF;
     pub const F32_ADD: u8 = 0x92;
     pub const F32_SUB: u8 = 0x93;
     pub const F32_MUL: u8 = 0x94;
@@ -174,6 +177,11 @@ pub mod simd {
     pub const I32X4_EQ: u32 = 0x37;
     pub const I32X4_NE: u32 = 0x38;
     pub const I32X4_LT_S: u32 = 0x39;
+    pub const I32X4_GE_S: u32 = 0x3F;
+    pub const F64X2_TRUNC: u32 = 0x7A;
+    pub const I64X2_SUB: u32 = 0xD1;
+    pub const F64X2_PMAX: u32 = 0xF7;
+    pub const F64X2_CONVERT_LOW_I32X4_S: u32 = 0xFE;
     pub const F32X4_EQ: u32 = 0x41;
     pub const F32X4_LT: u32 = 0x43;
     pub const F32X4_GT: u32 = 0x44;
