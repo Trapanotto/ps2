@@ -2,24 +2,6 @@
 
 const LOG_MAX_LINES = 2000;
 
-// DualShock bit per physical key (KeyboardEvent.code, layout independent).
-const KEY_BITS = {
-  ArrowUp: 4,     // D-Pad Up
-  ArrowRight: 5,  // D-Pad Right
-  ArrowDown: 6,   // D-Pad Down
-  ArrowLeft: 7,   // D-Pad Left
-  KeyX: 14,       // Cross
-  KeyC: 13,       // Circle
-  KeyS: 15,       // Square
-  KeyD: 12,       // Triangle
-  KeyQ: 10,       // L1
-  KeyW: 11,       // R1
-  Enter: 3,       // Start
-  NumpadEnter: 3, // Start
-  ShiftLeft: 0,   // Select
-  ShiftRight: 0,  // Select
-};
-const ARROW_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const ELF_EXT = /\.elf$/i;
 const BIOS_EXT = /\.(bin|rom)$/i;
 const DISC_EXT = /\.(iso|bin)$/i;
@@ -367,24 +349,234 @@ window.addEventListener('drop', (e) => {
 
 // ---- keyboard -------------------------------------------------------------
 
-function setButtons(next) {
-  if (next === buttons) return;
+// DualShock button mask: bit0 Select, 1 L3, 2 R3, 3 Start, 4 Up, 5 Right, 6 Down, 7 Left,
+// 8 L2, 9 R2, 10 L1, 11 R1, 12 Triangle, 13 Circle, 14 Cross, 15 Square.
+// keys = default KeyboardEvent.code values (layout independent); pad = standard-mapping gamepad button.
+const ACTIONS = [
+  { id: 'up', label: 'D-Pad hoch', bit: 4, keys: ['ArrowUp'], pad: 12 },
+  { id: 'down', label: 'D-Pad runter', bit: 6, keys: ['ArrowDown'], pad: 13 },
+  { id: 'left', label: 'D-Pad links', bit: 7, keys: ['ArrowLeft'], pad: 14 },
+  { id: 'right', label: 'D-Pad rechts', bit: 5, keys: ['ArrowRight'], pad: 15 },
+  { id: 'cross', label: 'Kreuz', bit: 14, keys: ['KeyX'], pad: 0 },
+  { id: 'circle', label: 'Kreis', bit: 13, keys: ['KeyC'], pad: 1 },
+  { id: 'square', label: 'Viereck', bit: 15, keys: ['KeyS'], pad: 2 },
+  { id: 'triangle', label: 'Dreieck', bit: 12, keys: ['KeyD'], pad: 3 },
+  { id: 'l1', label: 'L1', bit: 10, keys: ['KeyQ'], pad: 4 },
+  { id: 'r1', label: 'R1', bit: 11, keys: ['KeyW'], pad: 5 },
+  { id: 'l2', label: 'L2', bit: 8, keys: [], pad: 6 },
+  { id: 'r2', label: 'R2', bit: 9, keys: [], pad: 7 },
+  { id: 'l3', label: 'L3', bit: 1, keys: [], pad: 10 },
+  { id: 'r3', label: 'R3', bit: 2, keys: [], pad: 11 },
+  { id: 'start', label: 'Start', bit: 3, keys: ['Enter', 'NumpadEnter'], pad: 9 },
+  { id: 'select', label: 'Select', bit: 0, keys: ['ShiftLeft', 'ShiftRight'], pad: 8 },
+];
+const BINDINGS_KEY = 'ps2.keybindings.v1';
+const STICK_DEADZONE = 0.3;      // radial deadzone for sticks
+const STICK_DPAD_THRESHOLD = 0.4; // deadzone-rescaled left stick -> D-Pad (until the core takes analog values)
+const TRIGGER_THRESHOLD = 0.4;   // analog triggers on pads that report them as values
+
+let bindings = loadBindings();
+let codeToBit = new Map();
+const pressedKeys = new Set();
+let kbMask = 0;
+let padMask = 0;
+let analogNow = { lx: 128, ly: 128, rx: 128, ry: 128 };
+let sentAnalog = '';
+let listening = null; // { action, btn } while waiting for a key press
+
+function defaultBindings() {
+  const b = {};
+  for (const a of ACTIONS) b[a.id] = [...a.keys];
+  return b;
+}
+
+function loadBindings() {
+  const b = defaultBindings();
+  try {
+    const saved = JSON.parse(localStorage.getItem(BINDINGS_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+      for (const a of ACTIONS) {
+        if (Array.isArray(saved[a.id]) && saved[a.id].every((c) => typeof c === 'string')) b[a.id] = saved[a.id];
+      }
+    }
+  } catch { /* storage unavailable or corrupt: defaults */ }
+  return b;
+}
+
+function saveBindings() {
+  try {
+    localStorage.setItem(BINDINGS_KEY, JSON.stringify(bindings));
+  } catch { /* ignore */ }
+}
+
+function rebuildKeyMap() {
+  codeToBit = new Map();
+  for (const a of ACTIONS) for (const c of bindings[a.id]) codeToBit.set(c, a.bit);
+}
+
+function keyLabel(code) {
+  const names = {
+    ArrowUp: 'Pfeil ↑', ArrowDown: 'Pfeil ↓', ArrowLeft: 'Pfeil ←', ArrowRight: 'Pfeil →',
+    Enter: 'Enter', NumpadEnter: 'Num-Enter', Space: 'Leertaste', Escape: 'Esc',
+    ShiftLeft: 'Shift links', ShiftRight: 'Shift rechts', ControlLeft: 'Strg links', ControlRight: 'Strg rechts',
+    AltLeft: 'Alt links', AltRight: 'Alt rechts', Backspace: 'Rücktaste', Tab: 'Tab',
+  };
+  if (names[code]) return names[code];
+  return code.replace(/^Key/, '').replace(/^Digit/, '').replace(/^Numpad/, 'Num-');
+}
+
+function computeKbMask() {
+  let m = 0;
+  for (const c of pressedKeys) {
+    const bit = codeToBit.get(c);
+    if (bit !== undefined) m |= 1 << bit;
+  }
+  return m;
+}
+
+// Sends the merged (keyboard OR gamepad) state to the worker when it changed.
+function pushPad() {
+  const next = (kbMask | padMask) & 0xffff;
+  const a = analogNow;
+  const aKey = `${a.lx},${a.ly},${a.rx},${a.ry}`;
+  if (next === buttons && aKey === sentAnalog) return;
   buttons = next;
-  worker.postMessage({ type: 'pad', buttons });
+  sentAnalog = aKey;
+  // 'analog' is optional: the worker only forwards it if the core exports ps2_set_pad_analog.
+  worker.postMessage({ type: 'pad', buttons, analog: { ...a } });
+}
+
+function setButtons(next) { // kept for the blur handlers: releases everything
+  if (next === 0) {
+    pressedKeys.clear();
+    kbMask = 0;
+    padMask = 0;
+    analogNow = { lx: 128, ly: 128, rx: 128, ry: 128 };
+  }
+  pushPad();
+}
+
+// ---- key binding UI ---------------------------------------------------------
+
+const legendEl = $('legend');
+const bindGrid = $('bindGrid');
+const bindHint = $('bindHint');
+const bindBtns = new Map();
+
+function keysText(id) {
+  const k = bindings[id];
+  return k.length ? k.map(keyLabel).join(' / ') : 'nicht belegt';
+}
+
+function renderBindings() {
+  rebuildKeyMap();
+  for (const a of ACTIONS) {
+    const btn = bindBtns.get(a.id);
+    if (btn && listening?.action !== a) {
+      btn.textContent = keysText(a.id);
+      btn.setAttribute('aria-label', `${a.label}: ${keysText(a.id)}. Zum Ändern aktivieren, dann Taste drücken.`);
+    }
+  }
+  // Table of current keys in the legend.
+  legendEl.textContent = '';
+  for (const a of ACTIONS) {
+    if (!bindings[a.id].length) continue;
+    const row = document.createElement('div');
+    const dt = document.createElement('dt');
+    for (const [i, c] of bindings[a.id].entries()) {
+      if (i) dt.append(' / ');
+      const kbd = document.createElement('kbd');
+      kbd.textContent = keyLabel(c);
+      dt.append(kbd);
+    }
+    const dd = document.createElement('dd');
+    dd.textContent = a.label;
+    row.append(dt, dd);
+    legendEl.append(row);
+  }
+}
+
+function stopListening() {
+  const l = listening;
+  listening = null;
+  bindHint.textContent = '';
+  if (l) {
+    l.btn.classList.remove('listening');
+    renderBindings();
+  }
+}
+
+function startListening(action, btn) {
+  if (listening) stopListening();
+  pressedKeys.clear();
+  kbMask = 0;
+  pushPad();
+  listening = { action, btn };
+  btn.classList.add('listening');
+  btn.textContent = 'Taste drücken …';
+  bindHint.textContent = `${action.label}: Taste drücken, Esc bricht ab.`;
+}
+
+for (const a of ACTIONS) {
+  const row = document.createElement('div');
+  row.className = 'bindrow';
+  const span = document.createElement('span');
+  span.textContent = a.label;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.addEventListener('click', () => startListening(a, btn));
+  btn.addEventListener('blur', () => { if (listening?.btn === btn) stopListening(); });
+  bindBtns.set(a.id, btn);
+  row.append(span, btn);
+  bindGrid.append(row);
+}
+$('bindReset').addEventListener('click', () => {
+  stopListening();
+  bindings = defaultBindings();
+  saveBindings();
+  renderBindings();
+  bindHint.textContent = 'Standardbelegung wiederhergestellt.';
+});
+renderBindings();
+
+// ---- keyboard -------------------------------------------------------------
+
+// Keys must not be swallowed while the user types into / operates form controls.
+function isEditable(t) {
+  return !!t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName));
 }
 
 window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const bit = KEY_BITS[e.code];
-  if (bit === undefined) return;
-  if (ARROW_KEYS.has(e.code)) e.preventDefault(); // no page scrolling
-  setButtons(buttons | (1 << bit));
-});
+  if (listening) { // capture the next key as the new binding
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.repeat) return;
+    if (e.code === 'Escape') { stopListening(); return; }
+    const { action } = listening;
+    for (const a of ACTIONS) {
+      if (a !== action) bindings[a.id] = bindings[a.id].filter((c) => c !== e.code);
+    }
+    bindings[action.id] = [e.code];
+    saveBindings();
+    stopListening();
+    bindHint.textContent = `${action.label} = ${keyLabel(e.code)}`;
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || isEditable(e.target)) return;
+  if (!codeToBit.has(e.code)) return;
+  // A focused button keeps its Enter/Space activation.
+  if (e.target?.tagName === 'BUTTON' && (e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Space')) return;
+  e.preventDefault(); // no page scrolling, no browser shortcuts for bound keys
+  pressedKeys.add(e.code);
+  kbMask = computeKbMask();
+  pushPad();
+}, true);
 
 window.addEventListener('keyup', (e) => {
-  const bit = KEY_BITS[e.code];
-  if (bit === undefined) return;
-  setButtons(buttons & ~(1 << bit));
+  if (listening) { e.preventDefault(); return; }
+  if (!pressedKeys.delete(e.code)) return;
+  kbMask = computeKbMask();
+  pushPad();
 });
 
 // Never leave buttons stuck when focus leaves the window.
@@ -392,5 +584,81 @@ window.addEventListener('blur', () => setButtons(0));
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) setButtons(0);
 });
+
+// ---- gamepad ----------------------------------------------------------------
+
+const padNameEl = $('padName');
+let padLabel = '';
+
+function applyDeadzone(x, y) {
+  const m = Math.hypot(x, y);
+  if (m < STICK_DEADZONE) return [0, 0];
+  const s = (Math.min(m, 1) - STICK_DEADZONE) / (1 - STICK_DEADZONE) / m; // rescale so output starts at 0
+  return [x * s, y * s];
+}
+const toByte = (v) => Math.max(0, Math.min(255, Math.round(128 + v * 127.5)));
+
+// Reads one standard-mapping pad: returns { mask, analog, active }.
+function readPad(gp) {
+  let mask = 0;
+  const b = gp.buttons;
+  const down = (i) => !!b[i] && (b[i].pressed || b[i].value > TRIGGER_THRESHOLD);
+  for (const a of ACTIONS) if (down(a.pad)) mask |= 1 << a.bit;
+  const ax = (i) => gp.axes[i] || 0;
+  const [lx, ly] = applyDeadzone(ax(0), ax(1));
+  const [rx, ry] = applyDeadzone(ax(2), ax(3));
+  // Sticks drive the D-Pad until the core supports analog input.
+  if (ly < -STICK_DPAD_THRESHOLD) mask |= 1 << 4;
+  if (ly > STICK_DPAD_THRESHOLD) mask |= 1 << 6;
+  if (lx < -STICK_DPAD_THRESHOLD) mask |= 1 << 7;
+  if (lx > STICK_DPAD_THRESHOLD) mask |= 1 << 5;
+  const analog = { lx: toByte(lx), ly: toByte(ly), rx: toByte(rx), ry: toByte(ry) };
+  const active = mask !== 0 || analog.lx !== 128 || analog.ly !== 128 || analog.rx !== 128 || analog.ry !== 128;
+  return { mask, analog, active };
+}
+
+function setPadLabel(text) {
+  if (text === padLabel) return;
+  padLabel = text;
+  padNameEl.textContent = text;
+}
+
+// Called once per animation frame. Uses the first connected pad that currently has input
+// (falls back to the first connected one for the displayed name).
+function pollGamepads() {
+  const pads = (navigator.getGamepads ? Array.from(navigator.getGamepads()) : []).filter((g) => g && g.connected);
+  let mask = 0;
+  let analog = { lx: 128, ly: 128, rx: 128, ry: 128 };
+  let shown = null;
+  for (const gp of pads) {
+    if (gp.mapping && gp.mapping !== 'standard') { shown = shown || gp; continue; }
+    const r = readPad(gp);
+    shown = shown || gp;
+    if (r.active) { mask = r.mask; analog = r.analog; shown = gp; break; }
+  }
+  if (!pads.length) setPadLabel('kein Controller erkannt (Taste am Controller drücken, falls angeschlossen)');
+  else if (shown.mapping && shown.mapping !== 'standard') setPadLabel(`${shown.id} (Layout nicht „standard“, nicht unterstützt)`);
+  else setPadLabel(shown.id);
+  padMask = mask;
+  analogNow = analog;
+  pushPad();
+}
+
+window.addEventListener('gamepadconnected', (e) => {
+  appendLog(`[eingabe] Controller verbunden: ${e.gamepad.id}\n`);
+});
+window.addEventListener('gamepaddisconnected', (e) => {
+  appendLog(`[eingabe] Controller getrennt: ${e.gamepad.id}\n`);
+  pollGamepads();
+});
+
+function frameLoop() {
+  if (!document.hidden && !listening) pollGamepads();
+  requestAnimationFrame(frameLoop);
+}
+if (navigator.getGamepads) requestAnimationFrame(frameLoop);
+else setPadLabel('Gamepad-API nicht verfügbar');
+
+Object.assign(window.ps2Debug, { pollGamepads, padMask: () => buttons });
 
 appendLog('Bereit. ELF laden, BIOS laden, Disc laden, Demo starten oder Datei auf die Seite ziehen.\n');

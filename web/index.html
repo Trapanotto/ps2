@@ -97,6 +97,13 @@
     padding: 0 6px;
     font-size: 12px;
   }
+  .bindgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px 16px; }
+  .bindrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .bindrow button { min-width: 120px; padding: 4px 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .bindrow button.listening { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+  .padline { margin: 10px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .padline b { color: var(--text); font-weight: 600; }
+  select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   pre#tty {
     margin: 0;
     height: 260px;
@@ -177,18 +184,19 @@
   </div>
 
   <section class="panel">
-    <h2>Tastenbelegung (DualShock)</h2>
-    <dl class="legend">
-      <div><dt>Pfeiltasten</dt><dd>D-Pad</dd></div>
-      <div><dt><kbd>X</kbd></dt><dd>Kreuz</dd></div>
-      <div><dt><kbd>C</kbd></dt><dd>Kreis</dd></div>
-      <div><dt><kbd>S</kbd></dt><dd>Viereck</dd></div>
-      <div><dt><kbd>D</kbd></dt><dd>Dreieck</dd></div>
-      <div><dt><kbd>Q</kbd></dt><dd>L1</dd></div>
-      <div><dt><kbd>W</kbd></dt><dd>R1</dd></div>
-      <div><dt><kbd>Enter</kbd></dt><dd>Start</dd></div>
-      <div><dt><kbd>Shift</kbd></dt><dd>Select</dd></div>
-    </dl>
+    <h2>Steuerung (DualShock)</h2>
+    <dl class="legend" id="legend"></dl>
+    <p class="note padline">Controller: <b id="padName">kein Controller erkannt</b></p>
+  </section>
+
+  <section class="panel" aria-labelledby="bindTitle">
+    <h2 id="bindTitle">Tastenbelegung</h2>
+    <div class="bindgrid" id="bindGrid"></div>
+    <p class="note padline">
+      <button id="bindReset" type="button">Standard wiederherstellen</button>
+      <span id="bindHint" role="status" aria-live="polite"></span>
+    </p>
+    <p class="note">Taste der gewünschten Funktion anklicken und dann die neue Taste drücken; Esc bricht ab. Die Belegung wird im Browser gespeichert. Controller (Standard-Layout) werden automatisch erkannt; die Analogsticks wirken vorerst als D-Pad.</p>
   </section>
 
   <section class="panel">

@@ -438,6 +438,14 @@ function withWasmBuffer(bytes, fn) {
   }
 }
 
+// Optional analog sticks (lx, ly, rx, ry; 0..255, 128 = centre); ignored if the core lacks the export.
+let analog = null;
+function applyAnalog() {
+  if (analog && typeof ex.ps2_set_pad_analog === 'function') {
+    guard(() => ex.ps2_set_pad_analog(analog.lx & 255, analog.ly & 255, analog.rx & 255, analog.ry & 255));
+  }
+}
+
 // (Re)create the machine, apply pad state, re-run the last loaded image if any.
 function boot() {
   stopLoop();
@@ -446,6 +454,7 @@ function boot() {
   ex.ps2_init();
   if (gpuActive) ex.ps2_gpu_enable(1);
   ex.ps2_set_pad(pad);
+  applyAnalog();
   ex.ps2_fast_boot(fastBoot ? 1 : 0);
   // The disc stays in the drive across resets (it is there at power-on).
   if (disc) {
@@ -600,6 +609,10 @@ function handle(msg) {
     case 'pad':
       pad = (msg.buttons >>> 0) & 0xffff;
       guard(() => ex.ps2_set_pad(pad));
+      if (msg.analog) {
+        analog = msg.analog;
+        applyAnalog();
+      }
       break;
     default:
       post({ type: 'log', text: `[worker] Unbekannter Befehl: ${msg.type}\n` });
