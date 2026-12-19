@@ -260,9 +260,9 @@ mod tests {
         let mut b = Gs::new();
         let mut pos = 0;
         let mut out = Vec::new();
-        let mut dump = rec.clone();
-        dump.push(super::super::REC_FRAME);
-        replay_frame(&mut b, &dump, &mut pos, &mut out).unwrap();
+        // The recording ends after the snapshot: replay restores it and reports no frame.
+        assert!(replay_frame(&mut b, &rec, &mut pos, &mut out).is_none());
+        assert_eq!(pos, rec.len());
         assert_eq!(b.vram, a.vram);
         assert_eq!(b.clut, a.clut);
         assert_eq!(b.ctx[1].tex0, a.ctx[1].tex0);
