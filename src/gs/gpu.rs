@@ -50,8 +50,18 @@ const PAGES: usize = 512;
 pub const KIND_POINT: u32 = 0;
 pub const KIND_SPRITE: u32 = 1;
 pub const KIND_TRI: u32 = 2;
-/// Triangle record length (words).
-pub const TRI_WORDS: usize = 75;
+/// Triangle record: [kind | state << 2, xs | ys << 16, xe | ye << 16, x0, y0 (vertex 0 in 1/16
+/// pixels), RGBA (flat colour), attribute mask], then per attribute in the mask (RGBA: 4, ST: 2)
+/// three binary64 values (2 words each, low first): value at vertex 0, gradients per 1/16 pixel
+/// in x and y (as `draw_triangle`), then one word per row ys..=ye: first | last covered pixel << 16
+/// (`ROW_EMPTY`: none). The shader reproduces the software rasteriser's f64 arithmetic exactly.
+pub const TRI_HEAD: usize = 7;
+pub const TRI_RGBA: u32 = 1;
+pub const TRI_FOG: u32 = 2;
+pub const TRI_ST: u32 = 4;
+pub const TRI_Q: u32 = 8;
+pub const TRI_Z: u32 = 16;
+pub const ROW_EMPTY: u32 = 0xFFFF;
 
 /// Package header flags (`GpuRec::header`).
 pub const PKG_SYNC: u32 = 1;
@@ -117,7 +127,10 @@ struct BPrim {
     off: u32,
     t0: (u16, u16),
     t1: (u16, u16),
+    /// First entry in `GpuRec::bands` (tile x range per tile row t0.1..=t1.1), or `NO_BANDS`.
+    band: u32,
 }
+const NO_BANDS: u32 = u32::MAX;
 
 /// Pages a primitive accesses: (mapping key, page range) for frame/Z, texture range.
 #[derive(Clone, Copy)]
@@ -157,10 +170,18 @@ pub struct GpuRec {
     pub stats: [u64; GST_COUNT],
     /// Current CLUT slot (the GPU keeps `CLUT_SLOTS` versions of the 512-entry CLUT buffer).
     pub clut_cur: u32,
+    /// CLUT slot current when the package started (the ops recorded since refer to it first).
+    clut_start: u32,
     clut_in_batch: u32,
-    /// The JS side must upload `Gs::vram` and `Gs::clut` (into slot `clut_cur`) before running
-    /// the recorded ops (set when recording starts).
+    /// The JS side must upload VRAM and CLUT (the CLUT into the package's start slot, header
+    /// word 15) before running the recorded ops (set when recording starts).
     pub need_sync: bool,
+    /// VRAM and CLUT as of the sync request (header words 16 / 17; empty: the caller's current
+    /// `Gs::vram` / `Gs::clut` are uploaded). The CPU-side copies keep changing while the
+    /// package is recorded (uploads and CLUT loads are mirrored there), so a sync requested
+    /// before recording must not see those later writes.
+    sync_vram: Vec<u32>,
+    sync_clut: Vec<u16>,
     /// Pages the CPU wants to read (local->host transfer): the core yields until they were
     /// copied into `Gs::vram`.
     pub readback: Option<(u32, u32)>,
@@ -171,6 +192,10 @@ pub struct GpuRec {
     last_state_idx: Option<u32>,
     // ---- open batch ----
     bprims: Vec<BPrim>,
+    bands: Vec<(u16, u16)>,
+    /// Scratch: row spans and tile bands of the triangle being recorded.
+    rows: Vec<u32>,
+    tband: Vec<(u16, u16)>,
     written: Pages,
     read: Pages,
     mapped: Pages,
@@ -200,14 +225,20 @@ impl GpuRec {
             header: [0; 24],
             stats: [0; GST_COUNT],
             clut_cur: 0,
+            clut_start: 0,
             clut_in_batch: 0,
             need_sync: true,
+            sync_vram: Vec::new(),
+            sync_clut: Vec::new(),
             readback: None,
             resume: false,
             display: false,
             last_state: [0; STATE_WORDS],
             last_state_idx: None,
             bprims: Vec::new(),
+            bands: Vec::new(),
+            rows: Vec::new(),
+            tband: Vec::new(),
             written: [0; PAGES / 32],
             read: [0; PAGES / 32],
             mapped: [0; PAGES / 32],
@@ -238,7 +269,8 @@ impl GpuRec {
         for b in &self.bprims {
             for ty in b.t0.1..=b.t1.1 {
                 let row = ty as usize * TILES_X;
-                for tx in b.t0.0..=b.t1.0 {
+                let (x0, x1) = if b.band == NO_BANDS { (b.t0.0, b.t1.0) } else { self.bands[(b.band + (ty - b.t0.1) as u32) as usize] };
+                for tx in x0..=x1 {
                     let t = row + tx as usize;
                     if self.cnt[t] == 0 {
                         self.touched.push(t as u32);
@@ -260,7 +292,8 @@ impl GpuRec {
         for b in &self.bprims {
             for ty in b.t0.1..=b.t1.1 {
                 let row = ty as usize * TILES_X;
-                for tx in b.t0.0..=b.t1.0 {
+                let (x0, x1) = if b.band == NO_BANDS { (b.t0.0, b.t1.0) } else { self.bands[(b.band + (ty - b.t0.1) as u32) as usize] };
+                for tx in x0..=x1 {
                     let t = row + tx as usize;
                     let p = self.pos[t];
                     self.index[p as usize] = b.off;
@@ -280,6 +313,7 @@ impl GpuRec {
 
     fn clear_batch(&mut self) {
         self.bprims.clear();
+        self.bands.clear();
         self.written = [0; PAGES / 32];
         self.read = [0; PAGES / 32];
         self.mapped = [0; PAGES / 32];
@@ -374,6 +408,17 @@ impl GpuRec {
 
     /// Append a primitive record (`rec[0]` must hold the kind; the state index is merged in).
     fn push_prim(&mut self, state: u32, rec: &[u32], bbox: (i32, i32, i32, i32)) {
+        self.push_prim_at(state, rec, bbox, NO_BANDS);
+    }
+
+    /// `push_prim` with the per tile row x ranges in `tband`.
+    fn push_prim_banded(&mut self, state: u32, rec: &[u32], bbox: (i32, i32, i32, i32)) {
+        let band = self.bands.len() as u32;
+        self.bands.extend_from_slice(&self.tband);
+        self.push_prim_at(state, rec, bbox, band);
+    }
+
+    fn push_prim_at(&mut self, state: u32, rec: &[u32], bbox: (i32, i32, i32, i32), band: u32) {
         let off = self.prims.len() as u32;
         self.prims.extend_from_slice(rec);
         self.prims[off as usize] |= state << 2;
@@ -381,6 +426,7 @@ impl GpuRec {
             off,
             t0: ((bbox.0 >> TILE_SHIFT) as u16, (bbox.1 >> TILE_SHIFT) as u16),
             t1: ((bbox.2 >> TILE_SHIFT) as u16, (bbox.3 >> TILE_SHIFT) as u16),
+            band,
         });
         self.stats[GST_PRIMS] += 1;
     }
@@ -458,9 +504,11 @@ impl GpuRec {
             flags,
             rb0,
             rb1,
-            self.clut_cur,
-            0,
-            0,
+            // A sync uploads the CLUT as of the package start: into the slot the first ops use
+            // (CLUT loads recorded in this package advance `clut_cur` past it).
+            self.clut_start,
+            if self.need_sync { self.sync_vram.as_ptr() as u32 * !self.sync_vram.is_empty() as u32 } else { 0 },
+            if self.need_sync { self.sync_clut.as_ptr() as u32 * !self.sync_clut.is_empty() as u32 } else { 0 },
             0,
             0,
             0,
@@ -483,19 +531,15 @@ impl GpuRec {
         self.last_state_idx = None;
         self.display = false;
         self.need_sync = false;
+        self.sync_vram = Vec::new();
+        self.sync_clut = Vec::new();
+        self.clut_start = self.clut_cur;
         let keep = if self.up.active { self.up.byte as usize } else { self.upload.len() };
         self.upload.drain(..keep);
         self.up.byte = 0;
     }
 }
 
-/// f64 -> 32.32 fixed point (two's complement mod 2^64): (integer word, fraction word).
-#[inline]
-fn fix(v: f64) -> (u32, u32) {
-    let s = (v * 4294967296.0).round();
-    let i = if s.is_finite() { s as i128 } else { 0 } as u64;
-    ((i >> 32) as u32, i as u32)
-}
 
 #[inline]
 fn pack_rgba(c: [i32; 4]) -> u32 {
@@ -522,9 +566,8 @@ impl Gs {
     pub fn set_gpu(&mut self, on: bool) {
         if on {
             if self.gpu.is_none() {
-                let mut g = GpuRec::new();
-                g.clut_cur = 0;
-                self.gpu = Some(Box::new(g));
+                self.gpu = Some(Box::new(GpuRec::new()));
+                self.gpu_request_sync();
             }
         } else if self.gpu.take().is_some() {
             // A local->host transfer still waiting for GPU pages takes them from `vram`.
@@ -532,6 +575,17 @@ impl Gs {
             // VRAM / CLUT were read back by the caller: every cached decode is stale.
             self.texcache = super::texcache::TexCache::default();
             self.pal_valid = false;
+        }
+    }
+
+    /// The next package starts with an upload of the current VRAM and CLUT (copied now).
+    pub fn gpu_request_sync(&mut self) {
+        if let Some(g) = &mut self.gpu {
+            g.need_sync = true;
+            g.sync_vram.clear();
+            g.sync_vram.extend_from_slice(&self.vram);
+            g.sync_clut.clear();
+            g.sync_clut.extend_from_slice(&self.clut);
         }
     }
 
@@ -903,7 +957,7 @@ impl Gs {
         for i in 0..3 {
             p[i] = ((vs[i].x - c.ofx) as i64, (vs[i].y - c.ofy) as i64);
         }
-        let mut area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
+        let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
         if area == 0 {
             return;
         }
@@ -911,7 +965,55 @@ impl Gs {
         if area < 0 {
             p.swap(1, 2);
             vv.swap(1, 2);
-            area = -area;
+        }
+        let miny = p[0].1.min(p[1].1).min(p[2].1);
+        let maxy = p[0].1.max(p[1].1).max(p[2].1);
+        let ys = ceil_div(miny, 16).max(c.sc[1] as i64);
+        let ye = floor_div(maxy, 16).min(c.sc[3] as i64);
+        if ys > ye {
+            return;
+        }
+        // Row spans exactly as in `draw_triangle` (edges a->b, top-left fill rule, scissor).
+        let mut edges = [(0i64, 0i64, 0i64, 0i64, 0i64); 3];
+        for (i, &(ia, ib)) in [(0usize, 1usize), (1, 2), (2, 0)].iter().enumerate() {
+            let dx = p[ib].0 - p[ia].0;
+            let dy = p[ib].1 - p[ia].1;
+            let top_left = dy < 0 || (dy == 0 && dx > 0);
+            edges[i] = (p[ia].0, p[ia].1, dx, dy, if top_left { 0 } else { 1 });
+        }
+        let g = self.gpu.as_mut().unwrap();
+        g.rows.clear();
+        let (mut r0, mut r1) = (i64::MAX, i64::MIN);
+        let (mut xs, mut xe) = (i64::MAX, i64::MIN);
+        for py in ys..=ye {
+            let py16 = py * 16;
+            let mut lo = c.sc[0] as i64;
+            let mut hi = c.sc[2] as i64;
+            for &(xa, ya, dx, dy, bias) in &edges {
+                let cc = dx * (py16 - ya) + dy * xa - bias;
+                if dy == 0 {
+                    if cc < 0 {
+                        hi = lo - 1;
+                        break;
+                    }
+                } else if dy > 0 {
+                    hi = hi.min(floor_div(cc, 16 * dy));
+                } else {
+                    lo = lo.max(ceil_div(-cc, -16 * dy));
+                }
+            }
+            if lo > hi || !c.row_ok(py as i32) {
+                g.rows.push(ROW_EMPTY);
+                continue;
+            }
+            r0 = r0.min(py);
+            r1 = py;
+            xs = xs.min(lo);
+            xe = xe.max(hi);
+            g.rows.push(lo as u32 | (hi as u32) << 16);
+        }
+        if r0 > r1 {
+            return;
         }
         let mut at = [[0f64; 8]; 3];
         let mut zz = [0f64; 3];
@@ -924,104 +1026,108 @@ impl Gs {
                 }
             }
         }
-        let miny = p[0].1.min(p[1].1).min(p[2].1);
-        let maxy = p[0].1.max(p[1].1).max(p[2].1);
-        let minx = p[0].0.min(p[1].0).min(p[2].0);
-        let maxx = p[0].0.max(p[1].0).max(p[2].0);
-        let ys = ceil_div(miny, 16).max(c.sc[1] as i64);
-        let ye = floor_div(maxy, 16).min(c.sc[3] as i64);
-        let xs = ceil_div(minx, 16).max(c.sc[0] as i64);
-        let xe = floor_div(maxx, 16).min(c.sc[2] as i64);
-        if ys > ye || xs > xe {
-            return;
-        }
         let e1x = (p[1].0 - p[0].0) as f64;
         let e1y = (p[1].1 - p[0].1) as f64;
         let e2x = (p[2].0 - p[0].0) as f64;
         let e2y = (p[2].1 - p[0].1) as f64;
-        let inv = 1.0 / area as f64;
-        let (x0, y0) = (p[0].0 as f64, p[0].1 as f64);
-        let fx = (xs * 16) as f64 - x0;
-        let fy = (ys * 16) as f64 - y0;
-        let mut rec = [0u32; TRI_WORDS];
-        rec[0] = KIND_TRI;
-        rec[1] = (xs as u32) | ((ys as u32) << 16);
-        rec[2] = (xe as u32) | ((ye as u32) << 16);
-        for (i, &(ia, ib)) in [(0usize, 1usize), (1, 2), (2, 0)].iter().enumerate() {
-            let dx = p[ib].0 - p[ia].0;
-            let dy = p[ib].1 - p[ia].1;
-            let top_left = dy < 0 || (dy == 0 && dx > 0);
-            let bias = if top_left { 0 } else { 1 };
-            let e0 = dx * (ys * 16 - p[ia].1) - dy * (xs * 16 - p[ia].0) - bias;
-            rec[3 + i * 4] = e0 as u32;
-            rec[4 + i * 4] = (e0 as f32).to_bits();
-            rec[5 + i * 4] = dx as i32 as u32;
-            rec[6 + i * 4] = dy as i32 as u32;
-        }
-        rec[15] = pack_rgba([cl8(at[0][0]), cl8(at[0][1]), cl8(at[0][2]), cl8(at[0][3])]);
-        // Planes: value at (xs, ys) and per-pixel gradients.
-        let plane = |vals: [f64; 3]| -> (f64, f64, f64) {
+        let inv = 1.0 / area.abs() as f64;
+        // Plane (value at vertex 0, gradients per 1/16 pixel) as in `draw_triangle`.
+        let plane = |vals: [f64; 3]| -> [f64; 3] {
             let d1 = vals[1] - vals[0];
             let d2 = vals[2] - vals[0];
-            let gx = (d1 * e2y - d2 * e1y) * inv;
-            let gy = (d2 * e1x - d1 * e2x) * inv;
-            (vals[0] + gx * fx + gy * fy, gx * 16.0, gy * 16.0)
+            [vals[0], (d1 * e2y - d2 * e1y) * inv, (d2 * e1x - d1 * e2x) * inv]
         };
-        let put_fix = |rec: &mut [u32; TRI_WORDS], at_w: usize, (a, gx, gy): (f64, f64, f64)| {
-            let (ai, af) = fix(a);
-            let (xi, xf) = fix(gx);
-            let (yi, yf) = fix(gy);
-            rec[at_w..at_w + 6].copy_from_slice(&[ai, af, xi, xf, yi, yf]);
-        };
-        let mut uvr = None;
-        for k in 0..5 {
-            if k < 4 && !c.iip {
-                continue;
+        let zuse = c.zte && (c.ztst >= 2 || c.zwrite);
+        let mut mask = 0u32;
+        let mut ks: [usize; 9] = [0; 9];
+        let mut n = 0;
+        let mut add = |k: &[usize], bit: u32, mask: &mut u32| {
+            *mask |= bit;
+            for &x in k {
+                ks[n] = x;
+                n += 1;
             }
-            put_fix(&mut rec, 16 + k * 6, plane([at[0][k], at[1][k], at[2][k]]));
+        };
+        if c.iip {
+            add(&[0, 1, 2, 3], TRI_RGBA, &mut mask);
+        }
+        if c.fge {
+            add(&[4], TRI_FOG, &mut mask);
         }
         if c.tme {
+            add(&[5, 6], TRI_ST, &mut mask);
+            if !c.fst {
+                add(&[7], TRI_Q, &mut mask);
+            }
+        }
+        if zuse {
+            add(&[8], TRI_Z, &mut mask);
+        }
+        let mut rec = Vec::with_capacity(TRI_HEAD + n * 6 + (r1 - r0 + 1) as usize);
+        rec.extend_from_slice(&[
+            KIND_TRI,
+            (xs as u32) | ((r0 as u32) << 16),
+            (xe as u32) | ((r1 as u32) << 16),
+            p[0].0 as i32 as u32,
+            p[0].1 as i32 as u32,
+            pack_rgba([cl8(at[0][0]), cl8(at[0][1]), cl8(at[0][2]), cl8(at[0][3])]),
+            mask,
+        ]);
+        for &k in &ks[..n] {
+            let pl = if k == 8 { plane(zz) } else { plane([at[0][k], at[1][k], at[2][k]]) };
+            for v in pl {
+                let b = v.to_bits();
+                rec.push(b as u32);
+                rec.push((b >> 32) as u32);
+            }
+        }
+        rec.extend_from_slice(&g.rows[(r0 - ys) as usize..=(r1 - ys) as usize]);
+        // Texel range for the hazard checks.
+        let mut uvr = None;
+        if c.tme {
             if c.fst {
-                put_fix(&mut rec, 46, plane([at[0][5], at[1][5], at[2][5]]));
-                put_fix(&mut rec, 52, plane([at[0][6], at[1][6], at[2][6]]));
                 let ul = at.iter().map(|a| a[5]).fold(f64::MAX, f64::min).floor() as i64 - 1;
                 let uh = at.iter().map(|a| a[5]).fold(f64::MIN, f64::max).floor() as i64 + 1;
                 let vl = at.iter().map(|a| a[6]).fold(f64::MAX, f64::min).floor() as i64 - 1;
                 let vh = at.iter().map(|a| a[6]).fold(f64::MIN, f64::max).floor() as i64 + 1;
                 uvr = Some((ul, uh, vl, vh));
-            } else {
-                for (k, w) in [(5usize, 66usize), (6, 69), (7, 72)] {
-                    let (a, gx, gy) = plane([at[0][k], at[1][k], at[2][k]]);
-                    rec[w] = (a as f32).to_bits();
-                    rec[w + 1] = (gx as f32).to_bits();
-                    rec[w + 2] = (gy as f32).to_bits();
-                }
+            } else if at.iter().all(|a| a[7] > 0.0 && a[7].is_finite()) {
                 // Perspective: s/q stays within the vertices' range when every q > 0.
-                if at.iter().all(|a| a[7] > 0.0 && a[7].is_finite()) {
-                    let us: Vec<f64> = at.iter().map(|a| a[5] / a[7] * c.tw16).collect();
-                    let vs2: Vec<f64> = at.iter().map(|a| a[6] / a[7] * c.th16).collect();
-                    let f = |v: &[f64], mx: bool| {
-                        let r = if mx { v.iter().cloned().fold(f64::MIN, f64::max) } else { v.iter().cloned().fold(f64::MAX, f64::min) };
-                        r.floor() as i64 + if mx { 16 } else { -16 }
-                    };
-                    uvr = Some((f(&us, false), f(&us, true), f(&vs2, false), f(&vs2, true)));
-                }
+                let us: Vec<f64> = at.iter().map(|a| a[5] / a[7] * c.tw16).collect();
+                let vs2: Vec<f64> = at.iter().map(|a| a[6] / a[7] * c.th16).collect();
+                let f = |v: &[f64], mx: bool| {
+                    let r = if mx { v.iter().cloned().fold(f64::MIN, f64::max) } else { v.iter().cloned().fold(f64::MAX, f64::min) };
+                    r.floor() as i64 + if mx { 16 } else { -16 }
+                };
+                uvr = Some((f(&us, false), f(&us, true), f(&vs2, false), f(&vs2, true)));
             }
         }
-        // Depth relative to the smallest vertex depth (clamped to the vertex range on the GPU).
-        let zmin = zz.iter().cloned().fold(f64::MAX, f64::min);
-        let zmaxv = zz.iter().cloned().fold(f64::MIN, f64::max);
-        put_fix(&mut rec, 58, plane([zz[0] - zmin, zz[1] - zmin, zz[2] - zmin]));
-        rec[64] = zmin as u32;
-        rec[65] = (zmaxv - zmin) as u32;
-        let bbox = (xs as i32, ys as i32, xe as i32, ye as i32);
+        let bbox = (xs as i32, r0 as i32, xe as i32, r1 as i32);
+        // Tile bands: x range of the covered pixels per 16-row band.
+        let g = self.gpu.as_mut().unwrap();
+        let rows = &rec[TRI_HEAD + n * 6..];
+        g.tband.clear();
+        let mut ty = r0 >> TILE_SHIFT;
+        while ty <= r1 >> TILE_SHIFT {
+            let (y0, y1) = ((ty << TILE_SHIFT).max(r0), ((ty << TILE_SHIFT) + 15).min(r1));
+            let (mut l, mut h) = (u32::MAX, 0u32);
+            for y in y0..=y1 {
+                let w = rows[(y - r0) as usize];
+                if w != ROW_EMPTY {
+                    l = l.min(w & 0xFFFF);
+                    h = h.max(w >> 16);
+                }
+            }
+            g.tband.push(if l > h { (1, 0) } else { ((l >> TILE_SHIFT) as u16, (h >> TILE_SHIFT) as u16) });
+            ty += 1;
+        }
         let a = self.gpu_access(&c, bbox, uvr);
         let st = self.gpu_state(&c);
         let g = self.gpu_rec();
         g.sync_upload();
         g.begin_prim(&a);
         let s = g.state_index(&st);
-        g.push_prim(s, &rec, bbox);
+        g.push_prim_banded(s, &rec, bbox);
         g.end_prim(&a);
     }
 
@@ -1263,6 +1369,95 @@ mod tests {
             out.push(sys.state_hash());
         }
         out
+    }
+
+    /// A+D packet writing `regs` (address, value).
+    fn ad(regs: &[(u8, u64)]) -> Vec<u8> {
+        let mut d = Vec::new();
+        let tag = regs.len() as u64 | 1 << 15 | 1 << 60;
+        d.extend_from_slice(&tag.to_le_bytes());
+        d.extend_from_slice(&0xEu64.to_le_bytes());
+        for &(r, v) in regs {
+            d.extend_from_slice(&v.to_le_bytes());
+            d.extend_from_slice(&(r as u64).to_le_bytes());
+        }
+        d
+    }
+
+    /// The package names the CLUT slot that was current when it started: a sync uploads the
+    /// CPU-side CLUT there, before the CLUT loads recorded in the package.
+    #[test]
+    fn sync_clut_slot_is_package_start() {
+        use super::super::Gs;
+        let mut gs = Gs::new();
+        gs.set_gpu(true);
+        let tex0 = 0x13u64 << 20 | 1 << 61; // PSMT8, CSM1 CT32 CLUT at 0, CLD = 1
+        let g = |gs: &mut Gs| gs.gpu.as_mut().unwrap().package();
+        gs.gif_transfer(&ad(&[(0x06, tex0)]));
+        gs.gpu_flush();
+        g(&mut gs);
+        let rec = gs.gpu.as_ref().unwrap();
+        assert!(rec.need_sync);
+        assert_eq!(rec.clut_cur, 1);
+        assert_eq!(rec.header[15], 0);
+        gs.gpu.as_mut().unwrap().consumed();
+        // Next package: starts at slot 1, a resync must target it.
+        gs.gif_transfer(&ad(&[(0x06, tex0), (0x06, tex0)]));
+        gs.gpu.as_mut().unwrap().need_sync = true;
+        gs.gpu_flush();
+        g(&mut gs);
+        let rec = gs.gpu.as_ref().unwrap();
+        assert_eq!((rec.clut_cur, rec.header[15]), (3, 1));
+    }
+
+    /// Triangle records: row spans equal the software rasteriser's coverage.
+    #[test]
+    fn triangle_rows_match_software() {
+        use super::super::Gs;
+        // Thin, steep and scissored triangles; flat and Gouraud.
+        let tris: [[(u32, u32); 3]; 4] = [
+            [(0x100, 0x100), (0x1F37, 0x2A1), (0x523, 0x1C40)],
+            [(0x1000, 0x100), (0x1011, 0x1F00), (0x1005, 0x35)],
+            [(0x10, 0x10), (0x7FF0, 0x18), (0x30, 0x7FF0)],
+            [(0x388, 0x388), (0x3C8, 0x388), (0x388, 0x3C8)],
+        ];
+        for (n, t) in tris.iter().enumerate() {
+            let mut regs = vec![
+                (0x4Cu8, 0x0A_0000u64),                       // FRAME_1: FBP 0, FBW 640, CT32
+                (0x40, (0x1FFu64 << 16) | (0x1FF << 48) | 3),  // SCISSOR_1 3..511
+                (0x18, 0),                                     // XYOFFSET_1
+                (0x00, 3 | 1 << 3),                            // PRIM: triangle, Gouraud
+            ];
+            for (i, &(x, y)) in t.iter().enumerate() {
+                regs.push((0x01, 0x80 | (i as u64 * 60) << 8 | 0x80 << 24)); // RGBAQ
+                regs.push((0x05, x as u64 | (y as u64) << 16));              // XYZ2
+            }
+            let pkt = ad(&regs);
+            let mut sw = Gs::new();
+            sw.gif_transfer(&pkt);
+            let mut gs = Gs::new();
+            gs.set_gpu(true);
+            gs.gif_transfer(&pkt);
+            gs.gpu_flush();
+            let g = gs.gpu.as_ref().unwrap();
+            // Coverage of the software result (the frame was black, every colour has R = 0x80).
+            let covered = |x: u32, y: u32| crate::gs::vram::read_pixel(&sw.vram, 0, 0, 10, x, y) != 0;
+            assert!(!g.prims.is_empty(), "triangle {n} recorded");
+            let (ys, ye) = (g.prims[1] >> 16, g.prims[2] >> 16);
+            let mask = g.prims[6];
+            let na = [4 * (mask & 1), (mask >> 1) & 1, 2 * ((mask >> 2) & 1), (mask >> 3) & 1, (mask >> 4) & 1].iter().sum::<u32>();
+            let rows = &g.prims[super::TRI_HEAD + na as usize * 6..];
+            for y in 0..512u32 {
+                for x in 0..640u32 {
+                    let inside = y >= ys && y <= ye && {
+                        let w = rows[(y - ys) as usize];
+                        w != super::ROW_EMPTY && x >= (w & 0xFFFF) && x <= w >> 16
+                    };
+
+                    assert_eq!(inside, covered(x, y), "triangle {n}: pixel {x},{y}");
+                }
+            }
+        }
     }
 
     /// The guest must not be able to tell which renderer is active.

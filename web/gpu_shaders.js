@@ -83,8 +83,275 @@ struct Params { w: array<vec4<u32>, 16> }
 fn pw(i: u32) -> u32 { return P.w[i >> 2u][i & 3u]; }
 `;
 
+export const F64_WGSL = /* wgsl */ `
+// ---- exact IEEE binary64 arithmetic on u32 pairs (round to nearest, ties to even) ----------
+// The software rasteriser evaluates triangle attributes in f64 (src/gs/draw.rs draw_triangle:
+// row start a0 + gx * fx + gy * fy, then one addition per pixel); WGSL has no f64, so these
+// functions reproduce the same results bit for bit. Values are vec2<u32>(low word, high word) of
+// the IEEE encoding; 64-bit integers likewise. Results below the normal range (|v| < 2^-1022)
+// are flushed to zero (subnormal inputs are handled); nothing the GS computes gets there.
+fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let lo = a.x + b.x;
+  return vec2<u32>(lo, a.y + b.y + select(0u, 1u, lo < a.x));
+}
+fn u64_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  return vec2<u32>(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x));
+}
+fn u64_lt(a: vec2<u32>, b: vec2<u32>) -> bool { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+fn u64_eq(a: vec2<u32>, b: vec2<u32>) -> bool { return a.x == b.x && a.y == b.y; }
+fn u64_shl(a: vec2<u32>, n: u32) -> vec2<u32> {
+  if (n == 0u) { return a; }
+  if (n >= 64u) { return vec2<u32>(0u); }
+  if (n >= 32u) { return vec2<u32>(0u, a.x << (n - 32u)); }
+  return vec2<u32>(a.x << n, (a.y << n) | (a.x >> (32u - n)));
+}
+fn u64_shr(a: vec2<u32>, n: u32) -> vec2<u32> {
+  if (n == 0u) { return a; }
+  if (n >= 64u) { return vec2<u32>(0u); }
+  if (n >= 32u) { return vec2<u32>(a.y >> (n - 32u), 0u); }
+  return vec2<u32>((a.x >> n) | (a.y << (32u - n)), a.y >> n);
+}
+// Shift right; bit 0 of the result is set if any bit shifted out was set (sticky).
+fn u64_shr_s(a: vec2<u32>, n: u32) -> vec2<u32> {
+  if (n == 0u) { return a; }
+  if (n >= 64u) { return vec2<u32>(select(0u, 1u, a.x != 0u || a.y != 0u), 0u); }
+  let r = u64_shr(a, n);
+  let lost = !u64_eq(u64_shl(r, n), a);
+  return vec2<u32>(r.x | select(0u, 1u, lost), r.y);
+}
+fn u64_clz(a: vec2<u32>) -> u32 {
+  if (a.y != 0u) { return countLeadingZeros(a.y); }
+  return 32u + countLeadingZeros(a.x);
+}
+fn mul32(a: u32, b: u32) -> vec2<u32> {
+  let al = a & 0xFFFFu;
+  let ah = a >> 16u;
+  let bl = b & 0xFFFFu;
+  let bh = b >> 16u;
+  let ll = al * bl;
+  let lh = al * bh;
+  let hl = ah * bl;
+  let mid = (ll >> 16u) + (lh & 0xFFFFu) + (hl & 0xFFFFu);
+  return vec2<u32>((ll & 0xFFFFu) | (mid << 16u), ah * bh + (lh >> 16u) + (hl >> 16u) + (mid >> 16u));
+}
+// a * n for n < 2^11 and a < 2^53 (no overflow).
+fn u64_mul_small(a: vec2<u32>, n: u32) -> vec2<u32> {
+  let lo = mul32(a.x, n);
+  return vec2<u32>(lo.x, lo.y + a.y * n);
+}
+
+// Unpacked value: sign, exponent, 53-bit significand (bit 52 set), class (0 zero, 1 finite,
+// 2 infinite, 3 NaN).
+struct F64 { s: u32, e: i32, m: vec2<u32>, c: u32 }
+const F_NAN = vec2<u32>(0u, 0x7FF80000u);
+const F_ONE = vec2<u32>(0u, 0x3FF00000u);
+fn f_unpack(b: vec2<u32>) -> F64 {
+  let s = b.y >> 31u;
+  let ex = (b.y >> 20u) & 0x7FFu;
+  let m = vec2<u32>(b.x, b.y & 0xFFFFFu);
+  if (ex == 0x7FFu) { return F64(s, 0, m, select(2u, 3u, m.x != 0u || m.y != 0u)); }
+  if (ex == 0u) {
+    if (m.x == 0u && m.y == 0u) { return F64(s, 0, m, 0u); }
+    let lz = u64_clz(m) - 11u;
+    return F64(s, -1022 - i32(lz), u64_shl(m, lz), 1u);
+  }
+  return F64(s, i32(ex) - 1023, vec2<u32>(m.x, m.y | 0x100000u), 1u);
+}
+// Encoding of sign / exponent / significand already in range.
+fn f_bits(s: u32, e: i32, m: vec2<u32>) -> vec2<u32> {
+  return vec2<u32>(m.x, (s << 31u) | (u32(e + 1023) << 20u) | (m.y & 0xFFFFFu));
+}
+// Round x (significand with 3 extra bits: guard, round, sticky; bit 55 set) and encode.
+fn f_round(s: u32, e0: i32, x: vec2<u32>) -> vec2<u32> {
+  var e = e0;
+  var m = u64_shr(x, 3u);
+  let g = x.x & 7u;
+  if (g > 4u || (g == 4u && (m.x & 1u) != 0u)) {
+    m = u64_add(m, vec2<u32>(1u, 0u));
+    if ((m.y >> 21u) != 0u) { m = u64_shr(m, 1u); e += 1; }
+  }
+  if (e > 1023) { return vec2<u32>(0u, (s << 31u) | 0x7FF00000u); }
+  if (e < -1022) { return vec2<u32>(0u, s << 31u); }
+  return f_bits(s, e, m);
+}
+fn f_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let A = f_unpack(a);
+  let B = f_unpack(b);
+  if (A.c == 3u || B.c == 3u) { return F_NAN; }
+  if (A.c == 2u) {
+    if (B.c == 2u && A.s != B.s) { return F_NAN; }
+    return a;
+  }
+  if (B.c == 2u) { return b; }
+  if (A.c == 0u) {
+    if (B.c == 0u) { return vec2<u32>(0u, (A.s & B.s) << 31u); }
+    return b;
+  }
+  if (B.c == 0u) { return a; }
+  var X = A;
+  var Y = B;
+  if (B.e > A.e || (B.e == A.e && u64_lt(A.m, B.m))) { X = B; Y = A; }
+  var mx = u64_shl(X.m, 3u);
+  let my = u64_shr_s(u64_shl(Y.m, 3u), u32(X.e - Y.e));
+  var e = X.e;
+  if (X.s == Y.s) {
+    mx = u64_add(mx, my);
+    if ((mx.y >> 24u) != 0u) { mx = u64_shr_s(mx, 1u); e += 1; }
+  } else {
+    mx = u64_sub(mx, my);
+    if (mx.x == 0u && mx.y == 0u) { return vec2<u32>(0u); }
+    let lz = u64_clz(mx) - 8u;
+    mx = u64_shl(mx, lz);
+    e -= i32(lz);
+  }
+  return f_round(X.s, e, mx);
+}
+fn f_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let A = f_unpack(a);
+  let B = f_unpack(b);
+  let s = A.s ^ B.s;
+  if (A.c == 3u || B.c == 3u) { return F_NAN; }
+  if (A.c == 2u || B.c == 2u) {
+    if (A.c == 0u || B.c == 0u) { return F_NAN; }
+    return vec2<u32>(0u, (s << 31u) | 0x7FF00000u);
+  }
+  if (A.c == 0u || B.c == 0u) { return vec2<u32>(0u, s << 31u); }
+  var e = A.e + B.e;
+  let p00 = mul32(A.m.x, B.m.x);
+  let p01 = mul32(A.m.x, B.m.y);
+  let p10 = mul32(A.m.y, B.m.x);
+  let p11 = mul32(A.m.y, B.m.y);
+  let mid = u64_add(u64_add(vec2<u32>(p00.y, 0u), vec2<u32>(p01.x, 0u)), vec2<u32>(p10.x, 0u));
+  let hi = u64_add(u64_add(u64_add(p11, vec2<u32>(p01.y, 0u)), vec2<u32>(p10.y, 0u)), vec2<u32>(mid.y, 0u));
+  // Product (hi.y, hi.x, mid.x, p00.x) in [2^104, 2^106): keep 56 bits.
+  var sh = 17u;
+  if ((hi.y >> 9u) != 0u) { sh = 18u; e += 1; }
+  let w1 = mid.x;
+  let x = vec2<u32>((w1 >> sh) | (hi.x << (32u - sh)), (hi.x >> sh) | (hi.y << (32u - sh)));
+  let sticky = p00.x != 0u || (w1 & ((1u << sh) - 1u)) != 0u;
+  return f_round(s, e, vec2<u32>(x.x | select(0u, 1u, sticky), x.y));
+}
+fn f_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+  let A = f_unpack(a);
+  let B = f_unpack(b);
+  let s = A.s ^ B.s;
+  if (A.c == 3u || B.c == 3u || (A.c == 2u && B.c == 2u) || (A.c == 0u && B.c == 0u)) { return F_NAN; }
+  if (A.c == 2u || B.c == 0u) { return vec2<u32>(0u, (s << 31u) | 0x7FF00000u); }
+  if (A.c == 0u || B.c == 2u) { return vec2<u32>(0u, s << 31u); }
+  var e = A.e - B.e;
+  var r = A.m;
+  if (u64_lt(r, B.m)) { r = u64_shl(r, 1u); e -= 1; }
+  var q = vec2<u32>(0u);
+  for (var i = 0u; i < 56u; i++) {
+    q = u64_shl(q, 1u);
+    if (!u64_lt(r, B.m)) { r = u64_sub(r, B.m); q.x = q.x | 1u; }
+    r = u64_shl(r, 1u);
+  }
+  if (r.x != 0u || r.y != 0u) { q.x = q.x | 1u; }
+  return f_round(s, e, q);
+}
+// a * 2^k (exact for the GS's ranges).
+fn f_mul_pow2(a: vec2<u32>, k: i32) -> vec2<u32> {
+  let A = f_unpack(a);
+  if (A.c != 1u) { return a; }
+  let e = A.e + k;
+  if (e > 1023) { return vec2<u32>(0u, (A.s << 31u) | 0x7FF00000u); }
+  if (e < -1022) { return vec2<u32>(0u, A.s << 31u); }
+  return f_bits(A.s, e, A.m);
+}
+fn f_from_i32(v: i32) -> vec2<u32> {
+  if (v == 0) { return vec2<u32>(0u); }
+  let s = select(0u, 1u, v < 0);
+  let a = select(u32(v), 0u - u32(v), v < 0);
+  let e = 31u - countLeadingZeros(a);
+  return f_bits(s, i32(e), u64_shl(vec2<u32>(a, 0u), 52u - e));
+}
+// Rust \`v as i32\` (truncation, saturating, NaN -> 0).
+fn f_trunc_i32(a: vec2<u32>) -> i32 {
+  let A = f_unpack(a);
+  if (A.c == 3u || A.c == 0u) { return 0; }
+  if (A.c == 2u || A.e >= 31) { return select(2147483647, -2147483647 - 1, A.s != 0u); }
+  if (A.e < 0) { return 0; }
+  let mag = u64_shr(A.m, u32(52 - A.e)).x;
+  return select(i32(mag), -i32(mag), A.s != 0u);
+}
+// Rust \`v.floor() as i32\`.
+fn f_floor_i32(a: vec2<u32>) -> i32 {
+  let A = f_unpack(a);
+  if (A.c == 3u || A.c == 0u) { return 0; }
+  if (A.c == 2u || A.e >= 31) { return select(2147483647, -2147483647 - 1, A.s != 0u); }
+  if (A.e < 0) { return select(0, -1, A.s != 0u); }
+  let sh = u32(52 - A.e);
+  let ip = u64_shr(A.m, sh);
+  let mag = ip.x;
+  if (A.s == 0u) { return i32(mag); }
+  let frac = !u64_eq(u64_shl(ip, sh), A.m);
+  return -i32(mag) - select(0, 1, frac);
+}
+// Rust \`v as u32\` (saturating, NaN and negatives -> 0).
+fn f_to_u32(a: vec2<u32>) -> u32 {
+  let A = f_unpack(a);
+  if (A.c == 3u || A.c == 0u || A.s != 0u || (A.c == 1u && A.e < 0)) { return 0u; }
+  if (A.c == 2u || A.e >= 32) { return 0xFFFFFFFFu; }
+  return u64_shr(A.m, u32(52 - A.e)).x;
+}
+// v after k additions of sx (v += sx, each rounded), as the software rasteriser steps along a
+// row. Within one binade every addition adds the same rounded multiple of the binade's ulp, so
+// runs of additions are applied at once; additions that leave the binade, ties and special
+// values are done one by one.
+fn f_step(v0: vec2<u32>, sx: vec2<u32>, k0: u32) -> vec2<u32> {
+  var v = v0;
+  var k = k0;
+  let S = f_unpack(sx);
+  if (S.c == 0u) { return v; }
+  for (var it = 0u; it < 4200u && k > 0u; it++) {
+    let V = f_unpack(v);
+    if (V.c != 1u || S.c != 1u || S.e > V.e) { v = f_add(v, sx); k -= 1u; continue; }
+    // D = sx / ulp(v), rounded.
+    let r = u32(V.e - S.e);
+    var D = vec2<u32>(0u);
+    var tie = false;
+    if (r < 60u) {
+      D = u64_shr(S.m, r);
+      if (r > 0u) {
+        let f = u64_sub(S.m, u64_shl(D, r));
+        let half = u64_shl(vec2<u32>(1u, 0u), r - 1u);
+        if (u64_lt(half, f)) { D = u64_add(D, vec2<u32>(1u, 0u)); } else if (u64_eq(f, half)) { tie = true; }
+      }
+    }
+    if (tie) { v = f_add(v, sx); k -= 1u; continue; }
+    let grow = V.s == S.s;
+    // Additions stay in the binade while n * D < avail (shrinking: strictly above its bottom,
+    // the result of the next smaller binade has a finer ulp).
+    var avail: vec2<u32>;
+    if (grow) { avail = u64_sub(vec2<u32>(0u, 0x200000u), V.m); } else { avail = u64_sub(V.m, vec2<u32>(0u, 0x100000u)); }
+    if (D.x == 0u && D.y == 0u) {
+      if (grow || avail.x != 0u || avail.y != 0u) { return v; }
+      v = f_add(v, sx);
+      k -= 1u;
+      continue;
+    }
+    var n = k;
+    if (!u64_lt(u64_mul_small(D, n), avail)) {
+      let af = f32(avail.y) * 4294967296.0 + f32(avail.x);
+      let df = f32(D.y) * 4294967296.0 + f32(D.x);
+      n = u32(clamp(af / df, 0.0, f32(k)));
+      while (n > 0u && !u64_lt(u64_mul_small(D, n), avail)) { n -= 1u; }
+      while (n + 1u < k && u64_lt(u64_mul_small(D, n + 1u), avail)) { n += 1u; }
+    }
+    if (n > 0u) {
+      let nd = u64_mul_small(D, n);
+      v = f_bits(V.s, V.e, select(u64_sub(V.m, nd), u64_add(V.m, nd), grow));
+      k -= n;
+    }
+    if (k > 0u) { v = f_add(v, sx); k -= 1u; }
+  }
+  return v;
+}
+`;
+
 // ---- rasteriser + CLUT loads (plain u32 VRAM) -------------------------------------------
-export const RASTER_WGSL = PARAMS + ADDR + /* wgsl */ `
+export const RASTER_WGSL = PARAMS + ADDR + F64_WGSL + /* wgsl */ `
 @group(0) @binding(1) var<storage, read_write> vram: array<u32>;
 @group(0) @binding(2) var<storage, read> prims: array<u32>;
 @group(0) @binding(3) var<storage, read> states: array<u32>;
@@ -394,73 +661,60 @@ fn plot(x: u32, y: u32, z: u32, col: vec4<i32>, fog: i32, u: i32, v: i32) {
 fn unpack(c: u32) -> vec4<i32> {
   return vec4<i32>(i32(c & 0xFFu), i32((c >> 8u) & 0xFFu), i32((c >> 16u) & 0xFFu), i32(c >> 24u));
 }
-// Integer part of a 32.32 fixed-point plane A + Gx * i + Gy * j at words b..b+6.
-fn fixv(b: u32, i: u32, j: u32) -> i32 {
-  let ai = prims[b];
-  let af = prims[b + 1u];
-  let xi = prims[b + 2u];
-  let xf = prims[b + 3u];
-  let yi = prims[b + 4u];
-  let yf = prims[b + 5u];
-  let xl = (xf & 0xFFFFu) * i;
-  let xh = (xf >> 16u) * i;
-  let yl = (yf & 0xFFFFu) * j;
-  let yh = (yf >> 16u) * j;
-  let lo = (af & 0xFFFFu) + (xl & 0xFFFFu) + (yl & 0xFFFFu);
-  let hi = (af >> 16u) + (xl >> 16u) + (xh & 0xFFFFu) + (yl >> 16u) + (yh & 0xFFFFu) + (lo >> 16u);
-  let carry = (hi >> 16u) + (xh >> 16u) + (yh >> 16u);
-  return bitcast<i32>(ai + xi * i + yi * j + carry);
-}
 fn cl8(v: i32) -> i32 { return clamp(v, 0, 255); }
-// Edge function E0 + 16 dx j - 16 dy i >= 0, exact (wrapping i32 when |E| < 2^30, else the
-// sign of an f32 estimate whose error is far below 2^30).
-fn edge(b: u32, i: u32, j: u32) -> bool {
-  let ef = bitcast<f32>(prims[b + 1u]);
-  let dx16 = bitcast<i32>(prims[b + 2u]) * 16;
-  let dy16 = bitcast<i32>(prims[b + 3u]) * 16;
-  let est = ef + f32(dx16) * f32(j) - f32(dy16) * f32(i);
-  if (abs(est) < 1073741824.0) {
-    return bitcast<i32>(prims[b] + u32(dx16) * j - u32(dy16) * i) >= 0;
-  }
-  return est > 0.0;
-}
-fn ffloor(v: f32) -> i32 { return i32(floor(v)); }
+fn fpl(o: u32) -> vec2<u32> { return vec2<u32>(prims[o], prims[o + 1u]); }
 
-fn shade_tri(off: u32, x: u32, y: u32, bx0: u32, by0: u32) {
-  let i = x - bx0;
-  let j = y - by0;
-  if (!edge(off + 3u, i, j) || !edge(off + 7u, i, j) || !edge(off + 11u, i, j)) { return; }
-  var col = unpack(prims[off + 15u]);
-  if (fl(27u)) {
-    col = vec4<i32>(cl8(fixv(off + 16u, i, j)), cl8(fixv(off + 22u, i, j)), cl8(fixv(off + 28u, i, j)), cl8(fixv(off + 34u, i, j)));
+// Triangle (src/gs/gpu.rs gpu_triangle): number of attributes in the mask.
+fn tri_attrs(mask: u32) -> u32 {
+  return select(0u, 4u, (mask & 1u) != 0u) + ((mask >> 1u) & 1u) + select(0u, 2u, (mask & 4u) != 0u) + ((mask >> 3u) & 1u) + ((mask >> 4u) & 1u);
+}
+// Row start values (a0 + gx * fx + gy * fy) and per-pixel steps (16 gx) of the attributes.
+var<private> RV: array<vec2<u32>, 9>;
+var<private> RS: array<vec2<u32>, 9>;
+fn tri_row(off: u32, n: u32, lo: u32, y: u32) {
+  let fx = f_from_i32(i32(lo * 16u) - bitcast<i32>(prims[off + 3u]));
+  let fy = f_from_i32(i32(y * 16u) - bitcast<i32>(prims[off + 4u]));
+  for (var i = 0u; i < n; i++) {
+    let o = off + 7u + i * 6u;
+    let gx = fpl(o + 2u);
+    RV[i] = f_add(f_add(fpl(o), f_mul(gx, fx)), f_mul(fpl(o + 4u), fy));
+    RS[i] = f_mul_pow2(gx, 4);
+  }
+}
+// Pixel k of the row (as draw_triangle: shade with the values after k steps).
+fn shade_tri(off: u32, x: u32, y: u32, k: u32) {
+  let mask = prims[off + 6u];
+  var i = 0u;
+  var col = unpack(prims[off + 5u]);
+  if ((mask & 1u) != 0u) {
+    col = vec4<i32>(cl8(f_trunc_i32(f_step(RV[0], RS[0], k))), cl8(f_trunc_i32(f_step(RV[1], RS[1], k))),
+                    cl8(f_trunc_i32(f_step(RV[2], RS[2], k))), cl8(f_trunc_i32(f_step(RV[3], RS[3], k))));
+    i = 4u;
   }
   var fog = 0;
-  if (fl(24u)) { fog = cl8(fixv(off + 40u, i, j)); }
+  if ((mask & 2u) != 0u) {
+    fog = cl8(f_trunc_i32(f_step(RV[i], RS[i], k)));
+    i += 1u;
+  }
   var u = 0;
   var v = 0;
-  if (tme()) {
-    if (fl(26u)) {
-      u = fixv(off + 46u, i, j);
-      v = fixv(off + 52u, i, j);
+  if ((mask & 4u) != 0u) {
+    let s = f_step(RV[i], RS[i], k);
+    let t = f_step(RV[i + 1u], RS[i + 1u], k);
+    i += 2u;
+    if ((mask & 8u) != 0u) {
+      let iq = f_div(F_ONE, f_step(RV[i], RS[i], k));
+      i += 1u;
+      u = f_floor_i32(f_mul_pow2(f_mul(s, iq), 4 + i32((S[6] >> 23u) & 15u)));
+      v = f_floor_i32(f_mul_pow2(f_mul(t, iq), 4 + i32((S[6] >> 27u) & 15u)));
     } else {
-      let fi = f32(i);
-      let fj = f32(j);
-      let s = bitcast<f32>(prims[off + 66u]) + bitcast<f32>(prims[off + 67u]) * fi + bitcast<f32>(prims[off + 68u]) * fj;
-      let t = bitcast<f32>(prims[off + 69u]) + bitcast<f32>(prims[off + 70u]) * fi + bitcast<f32>(prims[off + 71u]) * fj;
-      let q = bitcast<f32>(prims[off + 72u]) + bitcast<f32>(prims[off + 73u]) * fi + bitcast<f32>(prims[off + 74u]) * fj;
-      let iq = 1.0 / q;
-      let tw16 = f32(16u << ((S[6] >> 23u) & 15u));
-      let th16 = f32(16u << ((S[6] >> 27u) & 15u));
-      u = ffloor(s * iq * tw16);
-      v = ffloor(t * iq * th16);
+      u = f_floor_i32(s);
+      v = f_floor_i32(t);
     }
   }
   var z = 0u;
-  if (fl(0u)) {
-    var rel = fixv(off + 58u, i, j);
-    let zr = prims[off + 65u];
-    if (zr < 0x80000000u) { rel = clamp(rel, 0, i32(zr)); }
-    z = min(prims[off + 64u] + u32(rel), zmax());
+  if ((mask & 16u) != 0u) {
+    z = min(f_to_u32(f_step(RV[i], RS[i], k)), zmax());
   }
   plot(x, y, z, col, fog, u, v);
 }
@@ -487,16 +741,28 @@ fn raster(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l:
     let b1 = prims[off + 2u];
     let bx0 = b0 & 0xFFFFu;
     let by0 = b0 >> 16u;
-    let bx1 = b1 & 0xFFFFu;
+    var bx1 = b1 & 0xFFFFu;
     let by1 = b1 >> 16u;
     if (y < by0 || y > by1 || !row_ok(y)) { continue; }
     let kind = h & 3u;
+    if (kind == 2u) {
+      let mask = prims[off + 6u];
+      let n = tri_attrs(mask);
+      let rw = prims[off + 7u + n * 6u + (y - by0)];
+      let lo = rw & 0xFFFFu;
+      let hi = rw >> 16u;
+      if (rw == 0xFFFFu || xa > hi || xa + 8u < lo) { continue; }
+      tri_row(off, n, lo, y);
+      for (var hx = 0u; hx < 2u; hx++) {
+        let x = xa + hx * 8u;
+        if (x >= lo && x <= hi) { shade_tri(off, x, y, x - lo); }
+      }
+      continue;
+    }
     for (var hx = 0u; hx < 2u; hx++) {
       let x = xa + hx * 8u;
       if (x < bx0 || x > bx1) { continue; }
-      if (kind == 2u) {
-        shade_tri(off, x, y, bx0, by0);
-      } else if (kind == 1u) {
+      if (kind == 1u) {
         var u = 0;
         var v = 0;
         if (tme()) {

@@ -230,6 +230,7 @@ impl Gs {
             // Everything recorded so far is obsolete: start over from the restored memory.
             **g = super::gpu::GpuRec::new();
         }
+        self.gpu_request_sync();
     }
 }
 

@@ -151,7 +151,7 @@ mod wasm {
         r.g2.vram_mut().copy_from_slice(&v);
         let c = *r.gs.clut_words();
         *r.g2.clut_words() = c;
-        r.g2.gpu.as_mut().unwrap().need_sync = true;
+        r.g2.gpu_request_sync();
     }
     #[no_mangle]
     pub extern "C" fn gsr2_pkg() -> *const u32 {
