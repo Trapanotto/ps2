@@ -208,6 +208,42 @@ pub mod simd {
     pub const F64X2_MUL: u32 = 0xF2;
     pub const I32X4_TRUNC_SAT_F32X4_S: u32 = 0xF8;
     pub const F32X4_CONVERT_I32X4_S: u32 = 0xFA;
+    // Integer lane operations (MMI).
+    pub const I64X2_REPLACE_LANE: u32 = 0x1E;
+    pub const I8X16_EQ: u32 = 0x23;
+    pub const I8X16_GT_S: u32 = 0x27;
+    pub const I16X8_EQ: u32 = 0x2D;
+    pub const I16X8_GT_S: u32 = 0x31;
+    pub const I32X4_GT_S: u32 = 0x3B;
+    pub const V128_STORE64_LANE: u32 = 0x5B;
+    pub const I8X16_ADD: u32 = 0x6E;
+    pub const I8X16_ADD_SAT_S: u32 = 0x6F;
+    pub const I8X16_ADD_SAT_U: u32 = 0x70;
+    pub const I8X16_SUB: u32 = 0x71;
+    pub const I8X16_SUB_SAT_S: u32 = 0x72;
+    pub const I8X16_SUB_SAT_U: u32 = 0x73;
+    pub const I16X8_ABS: u32 = 0x80;
+    pub const I16X8_SHL: u32 = 0x8B;
+    pub const I16X8_SHR_S: u32 = 0x8C;
+    pub const I16X8_SHR_U: u32 = 0x8D;
+    pub const I16X8_ADD: u32 = 0x8E;
+    pub const I16X8_ADD_SAT_S: u32 = 0x8F;
+    pub const I16X8_ADD_SAT_U: u32 = 0x90;
+    pub const I16X8_SUB: u32 = 0x91;
+    pub const I16X8_SUB_SAT_S: u32 = 0x92;
+    pub const I16X8_SUB_SAT_U: u32 = 0x93;
+    pub const I16X8_MIN_S: u32 = 0x96;
+    pub const I16X8_MIN_U: u32 = 0x97;
+    pub const I16X8_MAX_S: u32 = 0x98;
+    pub const I32X4_ABS: u32 = 0xA0;
+    pub const I32X4_ADD: u32 = 0xAE;
+    pub const I32X4_SUB: u32 = 0xB1;
+    pub const I32X4_MIN_S: u32 = 0xB6;
+    pub const I32X4_MIN_U: u32 = 0xB7;
+    pub const I32X4_MAX_S: u32 = 0xB8;
+    pub const I32X4_MAX_U: u32 = 0xB9;
+    pub const I32X4_EXTMUL_LOW_I16X8_S: u32 = 0xBC;
+    pub const I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xBD;
 }
 
 /// Natural alignment exponent of a memory op (only a hint).
@@ -302,6 +338,20 @@ impl Func {
         self.v(o);
         uleb(&mut self.code, 4);
         uleb(&mut self.code, offset as u64);
+        self
+    }
+    /// SIMD lane instruction (`extract_lane` / `replace_lane`) with its lane index.
+    pub fn vlane(&mut self, o: u32, lane: u8) -> &mut Self {
+        self.v(o);
+        self.code.push(lane);
+        self
+    }
+    /// `v128.load64_lane` / `v128.store64_lane` with a constant offset.
+    pub fn vmem_lane(&mut self, o: u32, offset: u32, lane: u8) -> &mut Self {
+        self.v(o);
+        uleb(&mut self.code, 3);
+        uleb(&mut self.code, offset as u64);
+        self.code.push(lane);
         self
     }
     /// `v128.const` from four i32 lanes.

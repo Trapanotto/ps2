@@ -121,6 +121,8 @@ pub(crate) mod off {
     pub const HALTED: usize = offset_of!(Ee, halted);
     pub const FPR: usize = offset_of!(Ee, fpr);
     pub const FCR31: usize = offset_of!(Ee, fcr31);
+    pub const SA: usize = offset_of!(Ee, sa);
+    pub const COP0: usize = offset_of!(Ee, cop0);
     const JIO: usize = offset_of!(Ee, jio);
     pub const JIO_ST: usize = JIO + offset_of!(JitIo, st);
     pub const JIO_KIND: usize = JIO + offset_of!(JitIo, kind);

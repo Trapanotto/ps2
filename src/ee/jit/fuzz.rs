@@ -12,6 +12,8 @@ const BASE: u32 = 0x8000_1000;
 const DATA: u32 = 0x8002_0000;
 /// Table of instruction words that self-modifying stores copy into the program.
 const SAFE: u32 = DATA + 0x400;
+/// 32 quadwords of MMI edge patterns (`edge128`).
+const EDGE: u32 = DATA + 0x600;
 const N: u32 = 96;
 
 struct Rng(u64);
@@ -48,6 +50,9 @@ const SAFE_WORDS: [u32; 8] = [
 /// Random program of `N` instructions plus `j BASE; nop`.
 fn program(rnd: &mut Rng) -> Vec<u32> {
     let mut prog = Vec::new();
+    // One program in four is MMI-heavy (about 60 % of the picks), so that each of the
+    // ~190 MMI / SA encodings is exercised often enough with chained edge values.
+    let heavy = rnd.next() % 4 == 0;
     while prog.len() < N as usize {
         let k = prog.len() as u32;
         let r = rnd.next();
@@ -55,7 +60,7 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
         let rs = (r >> 16) as u32 % 32;
         let rt = (r >> 24) as u32 % 32;
         let imm = (r >> 32) as i32 as i16 as i32;
-        match r % 15 {
+        match if heavy && (r >> 61) < 5 { 15 } else { r % 17 } {
             0 | 1 => {
                 const F: [u32; 37] = [
                     0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18,
@@ -100,7 +105,10 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
             }
             7 => {
                 let (f1, f2, f3) = (rs, rt, (r >> 44) as u32 % 32);
-                prog.push(match (r >> 52) % 21 {
+                prog.push(match (r >> 52) % 23 {
+                    // mtc0 / mfc0 of registers moved inline (EPC, ErrorEPC, ...) or not
+                    21 => (0x10 << 26) | (4 << 21) | (rt << 16) | ([14, 30, 7, 31, 24, 14][(f3 % 6) as usize] << 11),
+                    22 => (0x10 << 26) | (rd << 16) | ([12, 14, 15, 30, 13, 9, 1, 7][(f3 % 8) as usize] << 11),
                     16 => (0x10 << 26) | (4 << 21) | (rt << 16) | (14 << 11), // mtc0 EPC
                     17 => (0x12 << 26) | (6 << 21) | (rt << 16) | ((1 + f3 % 15) << 11), // ctc2 vi
                     18 => (0x12 << 26) | (2 << 21) | (rd << 16) | ((f3 % 16) << 11), // cfc2
@@ -181,6 +189,18 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
             }
             12 | 13 => prog.push(cop2_op(r, rnd.next())),
             14 => prog.push(fpu_op(r)),
+            15 | 16 => {
+                // MMI / SA moves on adversarial operands: sometimes load a 128-bit edge
+                // pattern first; a small register set lets results feed each other.
+                if (r >> 46) % 2 == 0 {
+                    let x = 3 + (r >> 40) as u32 % 6;
+                    prog.push(i(0x1E, 1, x, (EDGE - DATA) as i32 + 16 * ((r >> 48) as i32 % 32)));
+                }
+                prog.push(mmi_pick(rnd));
+                if (r >> 52) % 3 == 0 {
+                    prog.push(mmi_pick(rnd));
+                }
+            }
             _ => prog.push(0),
         }
     }
@@ -223,6 +243,87 @@ fn cop2_op(r: u64, r2: u64) -> u32 {
             macro_(f, (r2 >> 16) as u32 % 32)
         }
     }
+}
+
+/// A random MMI instruction (every table, reserved encodings included) or SA move. Registers
+/// are mostly from r3..r8 (where the edge patterns are loaded), sometimes r0 or anything.
+fn mmi_op(r: u64) -> u32 {
+    let reg = |x: u64| match x % 8 {
+        0 => 0,
+        1 => (x >> 3) as u32 % 32,
+        _ => 3 + (x >> 3) as u32 % 6,
+    };
+    let (rs, rt) = (reg(r >> 8), reg(r >> 16));
+    let rd = match (r >> 24) % 8 {
+        0 => 0,
+        1 => 3 + (r >> 27) as u32 % 29,
+        _ => 3 + (r >> 27) as u32 % 6,
+    };
+    let sub = (r >> 32) as u32 % 32;
+    let w = |f: u32, sa: u32| (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | f;
+    match (r >> 40) % 16 {
+        0..=7 => w([0x08, 0x28, 0x09, 0x29][(r >> 44) as usize % 4], sub),
+        8..=10 => {
+            const F: [u32; 21] = [
+                0x00, 0x01, 0x20, 0x21, 0x04, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1A, 0x1B, 0x30, 0x31, 0x34, 0x36, 0x37, 0x3C,
+                0x3E, 0x3F,
+            ];
+            let f = F[(r >> 44) as usize % F.len()];
+            w(f, if f == 0x30 { sub % 6 } else { sub })
+        }
+        11 => w((r >> 44) as u32 % 64, sub),
+        12 => (1 << 26) | (rs << 21) | (0x18 << 16) | ((r >> 48) as u32 & 0xFFFF), // mtsab
+        13 => (1 << 26) | (rs << 21) | (0x19 << 16) | ((r >> 48) as u32 & 0xFFFF), // mtsah
+        14 if (r >> 50) & 1 == 0 => (rs << 21) | 0x29,                             // mtsa
+        14 => (rd << 11) | 0x28,                                                   // mfsa
+        _ => w(0x28, 0x1B),                                                        // qfsrv
+    }
+}
+
+/// An MMI / SA instruction. While a deliberately broken MMI translation is selected
+/// (`emit::BREAK_MMI`, fuzzer self-check), half of the picks are instructions it affects.
+fn mmi_pick(rnd: &mut Rng) -> u32 {
+    let k = crate::ee::jit::emit::BREAK_MMI.load(core::sync::atomic::Ordering::Relaxed);
+    let w = mmi_op(rnd.next());
+    if k == 0 || rnd.next() % 2 == 0 {
+        return w;
+    }
+    (0..4000).map(|_| mmi_op(rnd.next())).find(|&w| affected(k, w)).unwrap_or(w)
+}
+
+/// Whether broken MMI variant `k` changes instruction `w`.
+fn affected(k: u32, w: u32) -> bool {
+    let (f, sub) = (w & 0x3F, (w >> 6) & 31);
+    let mmi = w >> 26 == 0x1C;
+    match k {
+        1 => mmi && f == 0x28 && sub == 0x18,                           // PADDUB
+        2 => mmi && f == 0x08 && matches!(sub, 0x10 | 0x11),            // PADDSW / PSUBSW
+        3 => mmi && f == 0x28 && sub == 0x1B,                           // QFSRV
+        4 => mmi && f == 0x00,                                          // MADD
+        5 => mmi && (matches!(f, 0x1A | 0x1B) || (matches!(f, 0x09 | 0x29) && sub == 0x0D) || (f == 0x09 && sub == 0x1D)),
+        6 => mmi && f == 0x30 && sub == 2,                              // PMFHL.SLW
+        7 => mmi && f == 0x09 && sub == 0x15,                           // PHMSBH
+        8 => w >> 26 == 1 && matches!((w >> 16) & 31, 0x18 | 0x19),     // MTSAB / MTSAH
+        _ => false,
+    }
+}
+
+/// A word biased towards MMI edge cases: zero, all-ones, sign / saturation boundaries of
+/// words, halfwords and bytes, small values (division), or random.
+fn edge_word(r: u64) -> u32 {
+    const E: [u32; 24] = [
+        0, 0xFFFF_FFFF, 0x7FFF_FFFF, 0x8000_0000, 1, 0xFFFF_FFFE, 0x8000_0001, 0x7FFF_FFFE, 0x7FFF_8000, 0x8000_7FFF, 0xFFFF_0000,
+        0x0000_FFFF, 0x7F80_FF01, 0x807F_00FF, 0x7F7F_7F7F, 0x8080_8080, 0xFF00_FF00, 0x0001_0001, 0x8000_8000, 0x7FFF_7FFF,
+        0xFFFF_8000, 0x0000_8000, 0x0000_7FFF, 0x0000_0002,
+    ];
+    match r % 4 {
+        0 => (r >> 8) as u32,
+        _ => E[(r >> 2) as usize % E.len()],
+    }
+}
+
+fn edge128(g: &mut Rng) -> u128 {
+    (0..4).fold(0, |v, k| v | (edge_word(g.next()) as u128) << (32 * k))
 }
 
 /// A random COP1 instruction (single / word formats).
@@ -311,10 +412,24 @@ fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
         // float data for LQC2 / LWC1 (offsets 0x40..0xC0 from r1)
         bus.write32(DATA + 4 * k, special_float(fl.next()));
     }
+    // MMI edge patterns: in memory (`EDGE`), in some registers, in HI / LO and SA.
+    let mut eg = Rng(round.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+    for k in 0..32 {
+        let v = edge128(&mut eg);
+        for w in 0..4 {
+            bus.write32(EDGE + 16 * k + 4 * w, (v >> (32 * w)) as u32);
+        }
+    }
+    for r in 3..9 {
+        if eg.next() % 2 == 0 {
+            ee.gpr[r] = edge128(&mut eg);
+        }
+    }
     ee.gpr[1] = DATA as u128;
     ee.gpr[2] = BASE as u128;
-    ee.hi = 0x55;
-    ee.lo = 0xAA;
+    ee.hi = edge128(&mut eg);
+    ee.lo = edge128(&mut eg);
+    ee.sa = (eg.next() % 128) as u32;
     ee.cop0[STATUS] = 0;
     ee.set_pc(BASE);
     (ee, bus)
@@ -336,6 +451,11 @@ pub struct Report {
     pub loop_skips: u64,
     /// TLB exceptions (refill, invalid, modified) taken by the JIT side.
     pub tlb_faults: u64,
+    /// MMI / SA-move instructions in the programs, and the distinct MMI encodings among them
+    /// (funct x sub-opcode for the four sub-tables, funct otherwise; reserved ones included).
+    pub mmi_ops: u64,
+    pub mmi_kinds: u32,
+    mmi_seen: std::collections::HashSet<u32>,
 }
 
 fn compare(a: &(Box<Ee>, Box<Bus>), b: &(Box<Ee>, Box<Bus>)) -> Option<String> {
@@ -353,7 +473,10 @@ fn compare(a: &(Box<Ee>, Box<Bus>), b: &(Box<Ee>, Box<Bus>)) -> Option<String> {
         }
     }
     if (ae.hi, ae.lo) != (be.hi, be.lo) {
-        return Some("hi/lo".into());
+        return Some(format!("hi/lo {:032x}/{:032x} vs {:032x}/{:032x}", ae.hi, ae.lo, be.hi, be.lo));
+    }
+    if ae.sa != be.sa {
+        return Some(format!("sa {:x} vs {:x}", ae.sa, be.sa));
     }
     if (ae.fpr, ae.fcr31, ae.facc) != (be.fpr, be.fcr31, be.facc) {
         return Some("fpu".into());
@@ -397,6 +520,17 @@ pub fn run_opts(seed: u64, rounds: u32, cycles: u64, detail: bool) -> Report {
     let mut rnd = Rng(seed | 1);
     for round in 0..rounds as u64 {
         let prog = program(&mut rnd);
+        for &w in &prog {
+            if w >> 26 == 0x1C || crate::ee::jit::emit::is_sa_op(w) {
+                rep.mmi_ops += 1;
+                let f = w & 0x3F;
+                let key = if w >> 26 != 0x1C {
+                    0x1000 | if w >> 26 == 0 { f } else { 0x40 | (w >> 16) & 31 }
+                } else if matches!(f, 0x08 | 0x09 | 0x28 | 0x29) { f << 5 | (w >> 6) & 31 } else { 0x800 | f };
+                rep.mmi_seen.insert(key);
+            }
+        }
+        rep.mmi_kinds = rep.mmi_seen.len() as u32;
         let mut a = setup(&prog, round);
         let mut b = setup(&prog, round);
         b.0.jit.enabled = true;

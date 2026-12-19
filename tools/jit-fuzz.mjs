@@ -1,7 +1,7 @@
 // Differential JIT fuzz under Node: node tools/jit-fuzz.mjs <ps2_core.wasm> [rounds] [seed] [cycles]
 // Runs random EE programs through the block interpreter and the JIT (`ps2_jit_fuzz`), then
-// repeats short runs with a deliberately mistranslated XOR and VMADD (computed as VMSUB),
-// which must be detected.
+// repeats short runs with a deliberately mistranslated XOR, VMADD (computed as VMSUB) and
+// eight MMI cases, each of which must be detected.
 import { readFileSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
@@ -33,4 +33,14 @@ const broken = x.ps2_jit_fuzz(seed, 200, cycles, 1);
 console.log(`deliberately broken XOR: ${broken} of 200 programs detected | ${msg().slice(0, 300)}`);
 const brokenVu = x.ps2_jit_fuzz(seed, 200, cycles, 4);
 console.log(`deliberately broken VMADD: ${brokenVu} of 200 programs detected | ${msg().slice(0, 300)}`);
-process.exit(fails === 0 && broken > 0 && brokenVu > 0 ? 0 : 1);
+// Deliberately broken MMI translations (`emit::BREAK_MMI`), each must be detected.
+const MMI_BREAKS = ['PADDUB without saturation', 'PADDSW / PSUBSW without saturation', 'QFSRV shift + 8 bits',
+  'MADD rd zero-extended', 'PDIVW / DIV1 by zero: quotient 0', 'PMFHL.SLW unclamped', 'PHMSBH operands swapped',
+  'MTSAB / MTSAH shift + 1'];
+let mmiMissed = 0;
+MMI_BREAKS.forEach((what, k) => {
+  const n = x.ps2_jit_fuzz(seed, 200, cycles, (k + 1) << 8);
+  if (!n) mmiMissed++;
+  console.log(`deliberately broken MMI ${k + 1} (${what}): ${n} of 200 programs detected | ${msg().split(' | ').slice(-1)[0].slice(0, 160)}`);
+});
+process.exit(fails === 0 && broken > 0 && brokenVu > 0 && mmiMissed === 0 ? 0 : 1);
