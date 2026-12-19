@@ -13,7 +13,11 @@ const seg = Number(segArg || 50);
 const hex = (x, i) => (x.gsr_hash(i + 1) >>> 0).toString(16).padStart(8, '0') + (x.gsr_hash(i) >>> 0).toString(16).padStart(8, '0');
 let best = null;
 for (let r = 0; r < reps; r++) {
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const mod = new WebAssembly.Module(bytes);
+  // Stub every host import (disc, JIT, ...): the GS replay never calls them.
+  const imports = {};
+  for (const i of WebAssembly.Module.imports(mod)) (imports[i.module] ??= {})[i.name] = () => 0;
+  const instance = await WebAssembly.instantiate(mod, imports);
   const x = instance.exports;
   const p = x.ps2_alloc(dump.length);
   new Uint8Array(x.memory.buffer, p, dump.length).set(dump);
