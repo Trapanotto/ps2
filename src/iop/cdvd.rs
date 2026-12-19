@@ -117,7 +117,6 @@ pub struct Drive {
     pub key: [u8; 16],
     pub key_xor: u8,
     pub dec_set: u8,
-    pub mg: MagicGate,
     pub stats: DriveStats,
 }
 
@@ -159,7 +158,6 @@ impl Drive {
             key: [0; 16],
             key_xor: 0,
             dec_set: 0,
-            mg: MagicGate::default(),
             stats: DriveStats::default(),
         }
     }
@@ -198,6 +196,9 @@ pub struct Cdvd {
     pub cfg_write: bool,
     pub cfg_area: u8,
     pub cfg_index: usize,
+    /// Mechacon authentication / MagicGate state (S-commands 0x80..0x97). Lives outside
+    /// the drive: memory card authentication uses it with no disc inserted.
+    pub mg: MagicGate,
 }
 
 impl Default for Cdvd {
@@ -223,6 +224,7 @@ impl Default for Cdvd {
             cfg_write: false,
             cfg_area: 0,
             cfg_index: 0,
+            mg: MagicGate::default(),
         }
     }
 }
@@ -976,9 +978,8 @@ fn mg_bit_offset(buf: &[u8]) -> usize {
 
 /// S-commands 0x80..0x97 (mechacon authentication and MagicGate), answered the way PCSX2
 /// does without real mechacon keys: every step reports success with fixed data.
-fn mg_scmd(d: &mut Drive, cmd: u8, p: &[u8], res: &mut Vec<u8>) -> bool {
+fn mg_scmd(mg: &mut MagicGate, cmd: u8, p: &[u8], res: &mut Vec<u8>) -> bool {
     let arg = |i: usize| p.get(i).copied().unwrap_or(0);
-    let mg = &mut d.mg;
     match cmd {
         0x80 | 0x81 => {
             mg.datatype = 0;
@@ -1122,7 +1123,6 @@ fn start_scmd(bus: &mut Bus, cmd: u8) {
                 }
                 true
             }
-            0x80..=0x97 => mg_scmd(d, cmd, &p, &mut res),
             _ => false,
         };
         if handled {
@@ -1245,6 +1245,8 @@ fn start_scmd(bus: &mut Bus, cmd: u8) {
         // Single-byte "ok" commands (various setters / controls).
         0x09 | 0x0C | 0x0F | 0x14 | 0x16 | 0x19 | 0x1B | 0x1C | 0x1D | 0x1F | 0x21 | 0x24
         | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2F | 0x38 | 0x3E => res.push(0),
+        // Mechacon authentication (card and KELF): handled with or without a disc.
+        0x80..=0x97 if mg_scmd(&mut c.mg, cmd, &p, &mut res) => {}
         _ => {
             unknown = true;
             res.push(0);
@@ -1318,6 +1320,22 @@ mod tests {
             out.push(read8(bus, 0x1F40_2018));
         }
         out
+    }
+
+    #[test]
+    fn card_auth_scmds_without_disc() {
+        // Memory card authentication runs with an empty drive: every step answers
+        // "success" with the full result length, and nothing is reported as unknown.
+        let mut bus = Bus::new();
+        assert!(bus.iop.cdvd.drive.is_none());
+        for c in [0x80u8, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x8F] {
+            assert_eq!(scmd(&mut bus, c, &[0; 8]), vec![0], "S-cmd {c:02x}");
+        }
+        for c in [0x84u8, 0x85] {
+            let r = scmd(&mut bus, c, &[]);
+            assert_eq!((r.len(), r[0]), (13, 0), "S-cmd {c:02x}");
+        }
+        assert!(!String::from_utf8_lossy(&bus.iop.tty).contains("unknown S-cmd"));
     }
 
     #[test]
@@ -1537,7 +1555,7 @@ mod tests {
     }
 }
 
-crate::savestate::snap_struct!(Cdvd { n_cmd, n_params, n_busy, error, intr_stat, status, tray_state, disc_type, s_cmd, s_params, s_result, nvram, regs, drive, timing, unknown_seen, cfg_write, cfg_area, cfg_index } skip { disc });
+crate::savestate::snap_struct!(Cdvd { n_cmd, n_params, n_busy, error, intr_stat, status, tray_state, disc_type, s_cmd, s_params, s_result, nvram, regs, drive, timing, unknown_seen, cfg_write, cfg_area, cfg_index, mg } skip { disc });
 impl Default for Drive {
     fn default() -> Self {
         Self::new(Timing::Fast)

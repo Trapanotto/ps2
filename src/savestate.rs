@@ -368,16 +368,17 @@ snap_tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G);
 
 /// `snap_struct!(Type { saved fields } skip { unsaved fields });` implements [`Snap`] by
 /// exhaustive destructuring (every field must be listed in one of the two groups). Skipped
-/// fields are left untouched by `load`.
+/// fields are left untouched by `load`. `skip_test { .. }` lists skipped fields that exist only
+/// in test builds (`#[cfg(test)]`).
 macro_rules! snap_struct {
-    ($t:ty { $($f:ident),* $(,)? } $(skip { $($s:ident),* $(,)? })?) => {
+    ($t:ty { $($f:ident),* $(,)? } $(skip { $($s:ident),* $(,)? })? $(skip_test { $($ts:ident),* $(,)? })?) => {
         impl $crate::savestate::Snap for $t {
             fn save(&self, w: &mut $crate::savestate::Writer) {
-                let Self { $($f,)* $($($s: _,)*)? } = self;
+                let Self { $($f,)* $($($s: _,)*)? $($(#[cfg(test)] $ts: _,)*)? } = self;
                 $($crate::savestate::Snap::save($f, w);)*
             }
             fn load(&mut self, r: &mut $crate::savestate::Reader) -> $crate::savestate::Res {
-                let Self { $($f,)* $($($s: _,)*)? } = self;
+                let Self { $($f,)* $($($s: _,)*)? $($(#[cfg(test)] $ts: _,)*)? } = self;
                 $($crate::savestate::Snap::load($f, r)?;)*
                 Ok(())
             }
@@ -431,7 +432,7 @@ snap_struct!(crate::bus::Bus {
 } skip { bios, io_unknown, code });
 
 snap_struct!(crate::ee::Ee {
-    gpr, pc, next_pc, hi, lo, sa, cop0, fpr, facc, fcr31, in_delay_slot, branch_pending, halted,
+    gpr, pc, next_pc, hi, lo, sa, cop0, pcr, pcr_count, fpr, facc, fcr31, in_delay_slot, branch_pending, halted,
     cur_pc, blk_limit, blk_hard, blk_target, count_base, io_impure, blk_cont, iop_sync, trap_lo,
     trap_len
 } skip { block_max, idle_skip, blocks, probe, probing, stats, hot, sample, hard_hist, io_hist, jit, jio });
@@ -461,7 +462,7 @@ snap_struct!(crate::iop::dma::Dma { ch, dpcr, dicr, dpcr2, dicr2, dmacen, dmacin
 snap_struct!(crate::iop::dma::Chan { madr, bcr, chcr, tadr, busy, pkt, words_left, tag_end, adma });
 snap_struct!(crate::iop::cdvd::Drive {
     timing, tray_open, detecting, status, sticky, spinning, pos, read, stalled, break_req, fifo,
-    fifo_final, retry, spindle, key, key_xor, dec_set, mg
+    fifo_final, retry, spindle, key, key_xor, dec_set
 } skip { stats });
 snap_struct!(crate::iop::cdvd::ReadOp { kind, next, left, block });
 snap_struct!(crate::iop::cdvd::MagicGate { buffer, maxsize, datatype, kbit, kcon });

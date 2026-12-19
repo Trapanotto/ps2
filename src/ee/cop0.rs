@@ -61,6 +61,27 @@ pub mod exc {
 pub const PRID_VALUE: u32 = 0x2E20;
 
 impl Ee {
+
+    /// Advance the performance counters to the current COP0 Count. A counter counts while
+    /// PCCR.CTE (bit 31) is set, its event is 1 (processor cycle) and any of its mode bits
+    /// (EXL / K / S / U) is set; the mode is not tracked per cycle and other events (issue,
+    /// cache, TLB, ...) do not count. Overflow interrupts are not raised.
+    pub(crate) fn pc_sync(&mut self) {
+        let now = self.cop0[COUNT];
+        let d = now.wrapping_sub(self.pcr_count);
+        self.pcr_count = now;
+        let pccr = self.cop0[25];
+        if pccr & 0x8000_0000 == 0 {
+            return;
+        }
+        for i in 0..2 {
+            let modes = (pccr >> (1 + 10 * i)) & 0xF;
+            let event = (pccr >> (5 + 10 * i)) & 0x1F;
+            if event == 1 && modes != 0 {
+                self.pcr[i] = self.pcr[i].wrapping_add(d);
+            }
+        }
+    }
     pub(super) fn cop0_reset(&mut self) {
         self.cop0 = [0; 32];
         self.cop0[STATUS] = ST_BEV | ST_ERL;
@@ -68,6 +89,8 @@ impl Ee {
         // Config: 16K I$/8K D$ sizes, BPE/NBE/DCE/ICE enabled as the BIOS leaves it.
         self.cop0[CONFIG] = 0x0000_0440;
         self.cop0[RANDOM] = 47;
+        self.pcr = [0; 2];
+        self.pcr_count = 0;
     }
 
     /// Bring the MMU's mode / ERL / ASID in line with Status and EntryHi. Called at the
@@ -145,6 +168,11 @@ impl Ee {
 
     #[cold]
     fn exception_vec(&mut self, bus: &mut Bus, code: u32, op: u32, refill: bool) -> u32 {
+        if code != exc::SYS && code != exc::BP && code != 0 && FAULT_TRACE.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            FAULT_TRACE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let g: Vec<String> = (0..32).map(|r| format!("r{r}={:08x}", self.gpr[r] as u32)).collect();
+            eprintln!("[fault] t={} code {code} refill {refill} pc={:08x} op={op:08x} badvaddr={:08x} | {}", bus.sched.now(), self.cur_pc, self.cop0[BADVADDR], g.join(" "));
+        }
         if code == exc::SYS {
             let from = SYSCALL_TRACE.load(std::sync::atomic::Ordering::Relaxed);
             if from != 0 && bus.sched.now() >= from {
@@ -279,6 +307,11 @@ impl Ee {
                         self.cop0[CAUSE] = c;
                         c
                     }
+                    // MFPS (PCCR) / MFPC (PCR0 / PCR1, selected by bit 1 of the instruction).
+                    25 if op & 1 != 0 => {
+                        self.pc_sync();
+                        self.pcr[((op >> 1) & 1) as usize]
+                    }
                     RANDOM => self.random(),
                     _ => self.cop0[rd],
                 };
@@ -290,6 +323,15 @@ impl Ee {
                 let v = self.gpr[rt] as u32;
                 match rd {
                     PRID | RANDOM | BADVADDR => {}
+                    // MTPS (PCCR) / MTPC (PCR0 / PCR1).
+                    25 => {
+                        self.pc_sync();
+                        if op & 1 != 0 {
+                            self.pcr[((op >> 1) & 1) as usize] = v;
+                        } else {
+                            self.cop0[25] = v;
+                        }
+                    }
                     CAUSE => {
                         self.cop0[CAUSE] = (self.cop0[CAUSE] & !0x300) | (v & 0x300);
                     }
@@ -307,18 +349,25 @@ impl Ee {
                         self.cop0[ENTRYHI] = v & 0xFFFF_E0FF;
                         self.apply_asid(bus);
                     }
+                    COUNT => {
+                        self.pc_sync();
+                        self.cop0[COUNT] = v;
+                        self.pcr_count = v;
+                    }
                     _ => self.cop0[rd] = v,
                 }
                 cost::COP0
             }
-            // BC0F / BC0T / BC0FL / BC0TL (CPCOND0 treated as always true)
+            // BC0F / BC0T / BC0FL / BC0TL: CPCOND0 is set when every DMA channel selected in
+            // D_PCR.CPC (bits 0-9) has its D_STAT.CIS bit set.
             0x08 => {
                 let off = op as i16;
+                let cond = ((!bus.dmac.pcr | bus.dmac.stat) & 0x3FF) == 0x3FF;
                 match rt {
-                    0 => self.branch(false, off, false),
-                    1 => self.branch(true, off, false),
-                    2 => self.branch(false, off, true),
-                    3 => self.branch(true, off, true),
+                    0 => self.branch(!cond, off, false),
+                    1 => self.branch(cond, off, false),
+                    2 => self.branch(!cond, off, true),
+                    3 => self.branch(cond, off, true),
                     _ => return self.exception(bus, exc::RI, op),
                 }
                 cost::BRANCH
@@ -392,6 +441,10 @@ impl Ee {
 
 /// Diagnostics: print every SYSCALL exception from this EE cycle on (0 = off).
 pub static SYSCALL_TRACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostics: print the GPRs at the next N exceptions that are not interrupts, syscalls or
+/// breaks (`examples/bios.rs --fault-trace <n>`).
+pub static FAULT_TRACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Diagnostics (step mode only): print v0/a0..a3/ra whenever the EE reaches one of these pcs.
 pub static WATCH_PCS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];

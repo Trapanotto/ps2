@@ -4,6 +4,7 @@
 //! Time base: EE cycles (294.912 MHz), kept in `bus.sched`.
 
 pub mod bus;
+pub mod coverage;
 pub mod disc;
 pub mod dmac;
 pub mod ee;

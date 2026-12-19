@@ -22,9 +22,12 @@ mod regs;
 pub mod replay;
 mod span;
 mod transfer;
+mod tri;
 pub mod vram;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod xfertest;
 
 use draw::Vertex;
 use gif::GifPath;
@@ -37,7 +40,7 @@ const CSR_HSINT: u32 = 1 << 2;
 const CSR_VSINT: u32 = 1 << 3;
 
 /// Per-context drawing registers (raw 64-bit values, decoded at draw setup).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Context {
     pub xyoffset: u64,
     pub tex0: u64,
@@ -79,6 +82,10 @@ pub struct Gs {
     /// CSR event flags (bits 0..4).
     csr: u32,
     field: bool,
+    /// Display weaving (see the display module): last two field pictures (by parity) and
+    /// the geometry / parity of the last one.
+    weave_buf: [Vec<u8>; 2],
+    weave_key: Option<((u32, u32, bool), u32)>,
     imr: u32,
     busdir: u64,
     siglblid: u64,
@@ -143,6 +150,16 @@ pub struct Gs {
     pub rec: Option<Vec<u8>>,
     /// Diagnostics / tests: always use the generic per-pixel pipeline.
     pub generic_only: bool,
+    /// Tests: use the per-word reference GIF / image transfer code.
+    #[cfg(test)]
+    pub(crate) use_ref: bool,
+    /// Diagnostics / tests: draw triangles with the per-pixel reference loop, but consult the
+    /// texture cache like the row pipeline (	ri) does, so both leave identical state.
+    pub tri_reference: bool,
+    /// Last decoded drawing state (see setup_draw).
+    draw_cache: Option<(draw::DrawKey, pixel::DrawCtx)>,
+    /// Row buffers of the triangle pipeline.
+    tri_bufs: tri::Bufs,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -161,11 +178,18 @@ impl Gs {
             preg: [0; 16],
             csr: 0,
             field: false,
+            weave_buf: [Vec::new(), Vec::new()],
+            weave_key: None,
             imr: 0x7F00,
             stats: [0; STAT_COUNT],
             prof: prof::Prof::default(),
             rec: None,
             generic_only: false,
+            #[cfg(test)]
+            use_ref: false,
+            tri_reference: false,
+            draw_cache: None,
+            tri_bufs: tri::Bufs::default(),
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,
@@ -344,6 +368,18 @@ impl Gs {
     /// paths do not corrupt each other (the real GIF arbitrates at packet boundaries).
     pub fn gif_transfer_path(&mut self, path: usize, data: &[u8]) {
         let path = path.clamp(1, 3);
+        if path == 1 {
+            // Every XGKICK starts a new PATH1 transfer at a GIFtag. A previous kick whose data
+            // ran out before an EOP tag (the sender gives up after one pass over VU1 memory)
+            // must not leave PATH1 inside a packet, or the next kick's tag would be read as
+            // data (seen with the BIOS: a kick at boot without EOP made a much later kick
+            // write vertex data to SCANMSK / PABE through A+D, striping the Browser screens).
+            if self.gif_path == 1 {
+                self.gif = GifPath::default();
+            } else {
+                self.gif_saved[1] = GifPath::default();
+            }
+        }
         if let Some(r) = &mut self.rec {
             r.push(REC_GIF);
             r.push(path as u8);
@@ -356,11 +392,17 @@ impl Gs {
             self.gif_path = path;
         }
         let t = self.prof.start();
-        for qw in data.chunks_exact(16) {
-            let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
-            let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
-            self.gif_qword(lo, hi);
+        #[cfg(test)]
+        if self.use_ref {
+            for qw in data.chunks_exact(16) {
+                let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
+                self.gif_qword(lo, hi);
+            }
+            self.prof.stop(prof::P_GIF, t);
+            return;
         }
+        self.gif_run(&data[..data.len() & !15]);
         self.prof.stop(prof::P_GIF, t);
     }
 
@@ -406,8 +448,9 @@ impl Gs {
 crate::savestate::snap_struct!(Gs {
     preg, csr, field, imr, busdir, siglblid, irq_pending, vram, gif, gif_saved, gif_path, trx, dl, prim,
     rgba, q, s, t, u, v, fog, prmodecont, prmode, texclut, scanmsk, texa, fogcol, dimx, dthe, colclamp,
-    pabe, bitbltbuf, trxpos, trxreg, trxdir, ctx, vq, vcount, clut, cbp0, cbp1, pal, pal_valid, pal_key
-} skip { stats, prof, rec, generic_only, texcache, gpu });
+    pabe, bitbltbuf, trxpos, trxreg, trxdir, ctx, vq, vcount, clut, cbp0, cbp1, pal, pal_valid, pal_key,
+    weave_buf, weave_key
+} skip { stats, prof, rec, generic_only, texcache, gpu, tri_reference, draw_cache, tri_bufs } skip_test { use_ref });
 crate::savestate::snap_struct!(Context { xyoffset, tex0, clamp, tex1, miptbp1, miptbp2, scissor, alpha, test, fba, frame, zbuf });
 crate::savestate::snap_struct!(GifPath { nloop, flg, nreg, regs, reg_idx, q });
 crate::savestate::snap_struct!(Vertex { x, y, z, f, rgba, q, s, t, u, v });
@@ -430,8 +473,9 @@ impl crate::savestate::Snap for Trx {
     }
 }
 impl Gs {
-    /// After `load_state`: drop the decoded-texture cache.
+    /// After `load_state`: drop the decoded-texture and drawing-state caches.
     pub(crate) fn after_state_load(&mut self) {
         self.texcache = texcache::TexCache::default();
+        self.draw_cache = None;
     }
 }

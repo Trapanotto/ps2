@@ -372,6 +372,28 @@ fn micro_div_q_latency_and_waitq() {
 }
 
 #[test]
+fn micro_branch_after_flag_read_sees_new_vi() {
+    // A VI written by a flag-reading instruction (here FSOR) is not subject to the branch VI
+    // delay: the IBNE right after it sees the new value (BIOS Browser VU1 backface culling:
+    // FMAND + IBNE).
+    let mut bus = Bus::new();
+    run1(
+        &mut bus,
+        &[
+            (NOP_U, l(0x17, 1 << 16 | 1)),     // 0: FSOR vi1, 1 -> vi1 = 1
+            (NOP_U, ibr(0x29, 0, 1, 3)),       // 1: IBNE vi1, vi0 -> taken -> 5
+            (NOP_U, iaddiu(2, 0, 2)),          // 2: delay slot
+            (EBIT | NOP_U, iaddiu(3, 0, 3)),   // 3: fall-through
+            (NOP_U, NOP_L),                    // 4
+            (EBIT | NOP_U, iaddiu(4, 0, 4)),   // 5: branch target
+            (NOP_U, NOP_L),                    // 6
+        ],
+    );
+    let vi = bus.vu1.vi;
+    assert_eq!(vi[1..5], [1, 2, 0, 4]);
+}
+
+#[test]
 fn micro_integer_ops_branches_and_vi_hazard() {
     let mut bus = Bus::new();
     run1(

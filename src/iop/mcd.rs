@@ -2,17 +2,18 @@
 //!
 //! Image layout: raw `.ps2` format, 16384 pages x (512 data + 16 spare) = 8,650,752 bytes.
 //! The spare area holds a 3-byte Hamming ECC for each 128-byte chunk (12 bytes) followed by
-//! 4 unused bytes (0xFF). Erased flash reads 0xFF, programming can only clear bits.
+//! 4 unused bytes (written as 0x00 by the BIOS). Erased flash reads 0xFF, programming can only clear bits.
 //!
 //! # Protocol (what the BIOS MCMAN/XMCMAN sends through SIO2, device byte 0x81)
 //!
 //! Every reply starts with 0xFF, has the card flags (0x2B) at index 2 and ends with the
 //! terminator byte (default 0x55, changeable with 0x27). Commands:
 //! `11/12` probe / reset, `21/22/23` set erase / write / read page pointer (u32 LE page +
-//! XOR checksum), `26` card specs, `27/28` set / get terminator, `82` erase the block at the
+//! XOR checksum), `26` card specs, `27/28` set / get terminator (`28` replies `FF xx 2B term
+//! term`; MCMAN re-probes a known card with it), `82` erase the block at the
 //! erase pointer, `42` stage `len` bytes for writing, `81` end of transaction (commits the staged page),
 //! `43/52` read `len` bytes of the raw page stream (data + spare, continuing across pages),
-//! `F0..F7` authentication family (answered like a card without MagicGate keys).
+//! `F0..F7` authentication family (correctly framed, zero payloads: no MagicGate keys).
 //!
 //! The exact byte positions inside the replies were written from public documentation and
 //! checked only against the real BIOS' behaviour (see README); unknown commands are
@@ -38,27 +39,31 @@ fn parity(v: u8) -> u8 {
     (v.count_ones() & 1) as u8
 }
 
-/// 3-byte Hamming ECC of 128 bytes (SmartMedia style: 6 column parity bits, 2 x 7 line
-/// parity bits, everything inverted so that 128 x 0xFF yields FF FF FF).
+/// Column parity masks and their bit position in ECC byte 0 (bits 3 and 7 are unused).
+const COL_MASKS: [(u8, u8); 6] = [(0x55, 0), (0x33, 1), (0x0F, 2), (0xAA, 4), (0xCC, 5), (0xF0, 6)];
+
+fn col_parity(v: u8) -> u8 {
+    COL_MASKS.iter().fold(0, |a, &(m, bit)| a | parity(v & m) << bit)
+}
+
+/// 3-byte Hamming ECC of 128 bytes, in the convention the BIOS' MCMAN writes (checked
+/// against a card formatted by the real BIOS): byte 0 = 0x77 ^ column parity (bits 0/1/2
+/// over the bit groups 0x55/0x33/0x0F, bits 4/5/6 over 0xAA/0xCC/0xF0), byte 1 = 0x7F ^
+/// XOR of `!index & 0x7F` and byte 2 = 0x7F ^ XOR of `index` over all bytes with odd
+/// parity. 128 x 0xFF yields 77 7F 7F.
 pub fn ecc128(d: &[u8]) -> [u8; 3] {
     debug_assert!(d.len() >= 128);
     let mut col = 0u8;
-    let mut lo = 0u8; // line parity: index bit k set
-    let mut hi = 0u8; // line parity: index bit k clear
+    let mut inv = 0u8;
+    let mut idx = 0u8;
     for (i, &b) in d[..128].iter().enumerate() {
         col ^= b;
         if parity(b) != 0 {
-            lo ^= i as u8;
-            hi ^= !(i as u8) & 0x7F;
+            idx ^= i as u8;
+            inv ^= !(i as u8) & 0x7F;
         }
     }
-    let cp = parity(col & 0x55)
-        | parity(col & 0xAA) << 1
-        | parity(col & 0x33) << 2
-        | parity(col & 0xCC) << 3
-        | parity(col & 0x0F) << 4
-        | parity(col & 0xF0) << 5;
-    [!cp, !hi, !lo]
+    [0x77 ^ col_parity(col), 0x7F ^ inv, 0x7F ^ idx]
 }
 
 pub enum EccResult {
@@ -76,22 +81,43 @@ pub fn ecc_check(d: &[u8], stored: &[u8]) -> EccResult {
     if s == [0; 3] {
         return EccResult::Ok;
     }
-    let (cp, hi, lo) = (s[0] & 0x3F, s[1], s[2]); // inversions cancel in the XOR
-    // Single data-bit error: line syndromes complementary, column pairs complementary.
-    let pair_ok = (cp ^ (cp >> 1)) & 0x15 == 0x15;
-    if (hi ^ lo) & 0x7F == 0x7F && pair_ok && s[0] & 0xC0 == 0 {
-        let bit = ((cp >> 1) & 1) | (((cp >> 3) & 1) << 1) | (((cp >> 5) & 1) << 2);
-        return EccResult::Correctable((lo & 0x7F) as usize, bit);
+    // The constant inversions cancel in the XOR. A single data-bit error at (byte i, bit b)
+    // sets exactly one bit of each column pair (0/4, 1/5, 2/6; the high one when b has
+    // that bit set) and the line syndromes !i and i.
+    let (cp, inv, idx) = (s[0], s[1], s[2]);
+    let pairs_ok = ((cp ^ (cp >> 4)) & 0x07) == 0x07 && cp & 0x88 == 0;
+    if pairs_ok && inv ^ idx == 0x7F && idx & 0x80 == 0 {
+        return EccResult::Correctable(idx as usize, (cp >> 4) & 7);
     }
     EccResult::Uncorrectable
 }
 
 /// Spare area (16 bytes) for a 512-byte page.
 pub fn page_spare(data: &[u8]) -> [u8; SPARE_SIZE] {
-    let mut sp = [0xFFu8; SPARE_SIZE];
+    let mut sp = [0u8; SPARE_SIZE];
     for c in 0..4 {
         let e = ecc128(&data[c * 128..c * 128 + 128]);
         sp[c * 3..c * 3 + 3].copy_from_slice(&e);
+    }
+    sp
+}
+
+/// Spare area as earlier versions of this emulator wrote it (inverted ECC with different
+/// column bits, 0xFF padding); only used to recognise and convert such images.
+fn legacy_spare(data: &[u8]) -> [u8; SPARE_SIZE] {
+    let mut sp = [0xFFu8; SPARE_SIZE];
+    for c in 0..4 {
+        let d = &data[c * 128..c * 128 + 128];
+        let (mut col, mut lo, mut hi) = (0u8, 0u8, 0u8);
+        for (i, &b) in d.iter().enumerate() {
+            col ^= b;
+            if parity(b) != 0 {
+                lo ^= i as u8;
+                hi ^= !(i as u8) & 0x7F;
+            }
+        }
+        let cp = [0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0].iter().enumerate().fold(0u8, |a, (k, &m)| a | parity(col & m) << k);
+        sp[c * 3..c * 3 + 3].copy_from_slice(&[!cp, !hi, !lo]);
     }
     sp
 }
@@ -140,7 +166,19 @@ impl MemCard {
     pub fn from_image(img: &[u8]) -> Option<Self> {
         let mut c = Self::new_blank();
         match img.len() {
-            IMAGE_SIZE => c.raw.copy_from_slice(img),
+            IMAGE_SIZE => {
+                c.raw.copy_from_slice(img);
+                // Images written by earlier versions of this emulator used another ECC
+                // convention (inverted, 0xFF padding): give those pages the BIOS' ECC.
+                for p in 0..PAGES {
+                    let o = p * RAW_PAGE;
+                    let d = &c.raw[o..o + PAGE_SIZE];
+                    if c.raw[o + PAGE_SIZE..o + RAW_PAGE] == legacy_spare(d) && !d.iter().all(|&b| b == 0xFF) {
+                        let sp = page_spare(d);
+                        c.raw[o + PAGE_SIZE..o + RAW_PAGE].copy_from_slice(&sp);
+                    }
+                }
+            }
             DATA_SIZE => {
                 for p in 0..PAGES {
                     let d = &img[p * PAGE_SIZE..(p + 1) * PAGE_SIZE];
@@ -154,7 +192,12 @@ impl MemCard {
         Some(c)
     }
 
-    /// Correctly formatted empty card (superblock, indirect FAT, FAT, empty root directory).
+    /// Correctly formatted empty card, laid out exactly as the BIOS' own format leaves it
+    /// (compared page by page with a card formatted through the BIOS browser): superblock
+    /// (page 0), indirect FAT cluster 8, FAT clusters 9..=40, root directory cluster 41,
+    /// every other page of blocks 0..=5 programmed as 0xFF with ECC, block 1023 (backup
+    /// block 1) holding a copy of block 0, block 1022 (backup block 2) erased. Directory
+    /// times are 2004-01-01 00:00:00, the date the emulated RTC reports.
     pub fn new_formatted() -> Self {
         let mut c = Self::new_blank();
         let mut sb = [0u8; PAGE_SIZE];
@@ -179,6 +222,14 @@ impl MemCard {
         w32(&mut sb, 0x50, 8);
         sb[0x150] = 2; // card type: PS2
         sb[0x151] = FLAGS;
+        // The rest is what MCMAN stores there: cluster size, FAT entries per cluster,
+        // clusters per block, -1, max. allocatable clusters, then unprogrammed bytes.
+        w32(&mut sb, 0x154, 1024);
+        w32(&mut sb, 0x158, 256);
+        w32(&mut sb, 0x15C, 8);
+        w32(&mut sb, 0x160, 0xFFFF_FFFF);
+        w32(&mut sb, 0x170, 8001);
+        sb[0x17C..].iter_mut().for_each(|b| *b = 0xFF);
         c.program_page(0, &sb);
 
         // Indirect FAT cluster 8 (pages 16, 17): FAT clusters 9..=40.
@@ -187,11 +238,13 @@ impl MemCard {
             ifc[i as usize * 4..i as usize * 4 + 4].copy_from_slice(&(9 + i).to_le_bytes());
         }
         c.program_cluster(8, &ifc);
-        // FAT: entry 0 (root directory) = end of chain, the rest free.
+        // FAT: entry 0 (root directory) = end of chain, the allocatable rest free, entries
+        // past the allocatable range marked used.
         for f in 0..32usize {
             let mut fat = [0u8; 1024];
             for e in 0..256usize {
-                let v: u32 = if f == 0 && e == 0 { 0xFFFF_FFFF } else { 0x7FFF_FFFF };
+                let n = f * 256 + e;
+                let v: u32 = if n == 0 || n >= 8135 { 0xFFFF_FFFF } else { 0x7FFF_FFFF };
                 fat[e * 4..e * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
             c.program_cluster(9 + f, &fat);
@@ -202,7 +255,7 @@ impl MemCard {
             let mut e = [0u8; 512];
             e[0..2].copy_from_slice(&mode.to_le_bytes());
             e[4..8].copy_from_slice(&len.to_le_bytes());
-            let ts = [0, 0, 0, 0, 1, 1, 0xD0, 0x07]; // 2000-01-01 00:00:00
+            let ts = [0, 0, 0, 0, 1, 1, 0xD4, 0x07]; // 2004-01-01 00:00:00
             e[8..16].copy_from_slice(&ts);
             e[24..32].copy_from_slice(&ts);
             e[64..64 + name.len()].copy_from_slice(name);
@@ -211,6 +264,19 @@ impl MemCard {
         root[..512].copy_from_slice(&entry(0x8427, 2, b"."));
         root[512..].copy_from_slice(&entry(0xA426, 0, b".."));
         c.program_cluster(41, &root);
+        // Remaining pages of blocks 0..=5: programmed 0xFF (valid ECC).
+        let ff = [0xFFu8; PAGE_SIZE];
+        for p in 1..6 * PAGES_PER_BLOCK {
+            if c.page_spare(p).iter().all(|&b| b == 0xFF) {
+                c.program_page(p, &ff);
+            }
+        }
+        // Backup block 1 = copy of block 0.
+        let b1 = 1023 * PAGES_PER_BLOCK;
+        for p in 0..PAGES_PER_BLOCK {
+            let d = c.page_data(p).to_vec();
+            c.program_page(b1 + p, &d);
+        }
         c.dirty = false;
         c.dirty_bits.iter_mut().for_each(|b| *b = 0);
         c.generation = 0;
@@ -340,7 +406,16 @@ impl MemCard {
                 data_reply = true;
             }
             0x27 => self.term = at(2),
-            0x28 => {}
+            0x28 => {
+                // 81 28 00 00 00 -> FF xx 2B term term: MCMAN's quick re-probe (used before
+                // every format / write sequence) requires the terminator at index 3 and
+                // treats 0x66 there as "busy".
+                r[2] = FLAGS;
+                if n > 4 {
+                    r[3] = self.term;
+                }
+                data_reply = true;
+            }
             0x82 => self.erase_block(self.erase_page as usize),
             0x81 => {
                 // end of a read / write transaction: commit what was staged
@@ -386,13 +461,12 @@ impl MemCard {
                 }
             }
             0xF0..=0xF7 | 0xBF => {
-                // Authentication family (SECRMAN <-> mechacon <-> card): the mechacon side is
-                // answered with fixed data by the CDVD, so the card only has to frame its
-                // replies correctly (flags, 8 payload bytes + XOR, terminator).
+                // Authentication family (SECRMAN relays between card and mechacon; the
+                // mechacon decides, `cdvd::mg_scmd` accepts every step). PLACEHOLDER: the
+                // card has no MagicGate keys, its 8-byte "get" payloads are zeros (with a
+                // matching XOR); only the framing is real (flags, payload + XOR, terminator).
+                // F3 (reset auth) and F7 01 (auth start) carry no data.
                 auth = true;
-                if cmd != 0xF3 && cmd != 0xBF {
-                    self.unknown.push((cmd, at(2)));
-                }
             }
             _ => self.unknown.push((cmd, at(2))),
         }
@@ -473,8 +547,14 @@ mod tests {
     }
 
     #[test]
-    fn ecc_erased_is_ff_and_detects_single_bit() {
-        assert_eq!(ecc128(&[0xFF; 128]), [0xFF; 3]);
+    fn ecc_convention_and_single_bit_correction() {
+        // MCMAN's convention: a chunk of 0xFF has ECC 77 7F 7F, the spare's last 4 bytes are 0.
+        assert_eq!(ecc128(&[0xFF; 128]), [0x77, 0x7F, 0x7F]);
+        assert_eq!(page_spare(&[0xFF; 512])[9..], [0x77, 0x7F, 0x7F, 0, 0, 0, 0]);
+        // one odd-parity byte at index 5: line syndromes !5 / 5, column parity of bit 0
+        let mut one = [0u8; 128];
+        one[5] = 1;
+        assert_eq!(ecc128(&one), [0x77 ^ 0x07, 0x7F ^ (!5u8 & 0x7F), 0x7F ^ 5]);
         let mut d = [0u8; 128];
         for (i, b) in d.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(37) ^ 0x5A;
@@ -527,6 +607,9 @@ mod tests {
         // terminator
         cmd(&mut c, &[0x81, 0x27, 0x66, 0]);
         assert_eq!(cmd(&mut c, &[0x81, 0x28, 0, 0])[3], 0x66);
+        // the 5-byte form MCMAN uses: terminator at index 3 (0x66 would mean "busy" there)
+        cmd(&mut c, &[0x81, 0x27, 0x5A, 0]);
+        assert_eq!(cmd(&mut c, &[0x81, 0x28, 0, 0, 0]), vec![0xFF, 0, FLAGS, 0x5A, 0x5A]);
         cmd(&mut c, &[0x81, 0x27, 0x55, 0]);
         // specs
         let r = cmd(&mut c, &[0x81, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -579,10 +662,32 @@ mod tests {
         assert_eq!(u16::from_le_bytes([d[0], d[1]]), 0x8427);
         assert_eq!(&d[64..65], b".");
         assert_eq!(&c.page_data(83)[64..66], b"..");
-        // FAT: first entry end of chain, second free
+        // FAT: first entry end of chain, second free, entries from 8135 on (past the
+        // allocatable clusters) used
         let fat = c.page_data(18);
         assert_eq!(&fat[..4], &[0xFF; 4]);
         assert_eq!(&fat[4..8], &0x7FFF_FFFFu32.to_le_bytes());
+        let last = c.page_data(81); // FAT entries 8064..8191
+        assert_eq!(&last[(8134 - 8064) * 4..][..4], &0x7FFF_FFFFu32.to_le_bytes());
+        assert_eq!(&last[(8135 - 8064) * 4..][..4], &[0xFF; 4]);
+        // superblock tail as MCMAN writes it
+        assert_eq!(sb[0x151], FLAGS);
+        assert_eq!(u32::from_le_bytes(sb[0x154..0x158].try_into().unwrap()), 1024);
+        assert_eq!(u32::from_le_bytes(sb[0x170..0x174].try_into().unwrap()), 8001);
+        assert!(sb[0x17C..].iter().all(|&b| b == 0xFF));
+        // blocks 0..=5 fully programmed, block 1023 = copy of block 0, block 1022 erased
+        for p in 0..96 {
+            assert_eq!(&c.page_spare(p)[12..], &[0; 4], "page {p}");
+            for k in 0..4 {
+                assert!(matches!(ecc_check(&c.page_data(p)[k * 128..][..128], &c.page_spare(p)[k * 3..]), EccResult::Ok));
+            }
+        }
+        assert!(c.page_spare(96).iter().all(|&b| b == 0xFF));
+        for p in 0..16 {
+            assert_eq!(c.page_data(1023 * 16 + p), c.page_data(p));
+            assert_eq!(c.page_spare(1023 * 16 + p), c.page_spare(p));
+            assert!(c.page_spare(1022 * 16 + p).iter().all(|&b| b == 0xFF));
+        }
         // images round trip; bare 8 MiB images get ECC generated
         let c2 = MemCard::from_image(&c.raw).unwrap();
         assert_eq!(c2.raw, c.raw);
@@ -593,6 +698,14 @@ mod tests {
         let c3 = MemCard::from_image(&bare).unwrap();
         assert_eq!(c3.page_spare(0), c.page_spare(0));
         assert!(MemCard::from_image(&bare[..100]).is_none());
+        // images with the old ECC convention are converted, erased pages stay erased
+        let mut old = c.raw.clone();
+        for p in [0usize, 82, 200] {
+            let d = c.page_data(p).to_vec();
+            old[p * RAW_PAGE + PAGE_SIZE..(p + 1) * RAW_PAGE].copy_from_slice(&legacy_spare(&d));
+        }
+        let c4 = MemCard::from_image(&old).unwrap();
+        assert_eq!(c4.raw, c.raw);
         assert!(!c.dirty);
     }
 }

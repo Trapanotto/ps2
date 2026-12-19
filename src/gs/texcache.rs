@@ -57,10 +57,11 @@ impl Default for TexCache {
 /// Block range [start, end) a buffer at `bp` (width `bw`) touches for pixels with x <= `xmax`,
 /// y in `ymin..=ymax`; `None` if it is not a simple range inside the 4 MB (wraps around).
 pub(super) fn block_span(swz: &Swizzle, bp: u32, bw: u32, xmax: u32, ymin: u32, ymax: u32) -> Option<(u32, u32)> {
-    let (pw, ph) = swz.page_size();
-    let ppr = (bw << 6) / pw;
-    let first = (ymin / ph) * ppr;
-    let last = (xmax / pw) + (ymax / ph) * ppr;
+    // Page sizes are powers of two: shifts instead of divisions.
+    let (pws, phs) = swz.page_shifts();
+    let ppr = (bw << 6) >> pws;
+    let first = (ymin >> phs) * ppr;
+    let last = (xmax >> pws) + (ymax >> phs) * ppr;
     let start = bp + first * 32;
     let end = bp + (last + 1) * 32;
     (end <= 0x4000).then_some((start, end))

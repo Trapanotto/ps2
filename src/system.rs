@@ -244,9 +244,11 @@ impl System {
         // `hle::boot` resets the EE: front-end JIT settings survive (as in `boot_bios`).
         let j = &self.ee.jit;
         let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
+        let vu1_jit = self.bus.vu1.jit.enabled;
         hle::boot(&mut self.ee, &mut self.bus, entry);
         let n = &mut self.ee.jit;
         (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
+        self.bus.vu1.jit.enabled = vu1_jit;
         Ok(())
     }
 
@@ -256,6 +258,7 @@ impl System {
         // in the drive (it is in the tray at power-on).
         let j = &self.ee.jit;
         let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
+        let vu1_jit = self.bus.vu1.jit.enabled;
         let disc = self.bus.iop.cdvd.disc.take();
         let timing = self.bus.iop.cdvd.timing;
         let fast_boot = self.fast_boot.enabled;
@@ -263,6 +266,7 @@ impl System {
         *self = Self::new();
         let n = &mut self.ee.jit;
         (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
+        self.bus.vu1.jit.enabled = vu1_jit;
         self.bus.iop.cdvd.timing = timing;
         if let Some(d) = disc {
             iop::cdvd::insert(&mut self.bus, *d, false);
