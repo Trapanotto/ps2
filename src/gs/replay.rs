@@ -2,7 +2,7 @@
 //! `gsreplay` example and an optional WASM benchmark export (see the bottom of this file).
 #![allow(unexpected_cfgs)]
 
-use super::{Gs, REC_FRAME, REC_GIF, REC_PRIV};
+use super::{Gs, REC_FRAME, REC_GIF, REC_PRIV, REC_SNAP};
 
 pub fn fnv(seed: u64, bytes: &[u8]) -> u64 {
     let mut x = seed;
@@ -39,6 +39,11 @@ pub fn replay_frame(gs: &mut Gs, dump: &[u8], pos: &mut usize, out: &mut Vec<u8>
                 let val = u64::from_le_bytes(dump[p + 5..p + 13].try_into().unwrap());
                 gs.write_priv(addr, val);
                 *pos = p + 13;
+            }
+            REC_SNAP => {
+                let len = u32::from_le_bytes(dump[p + 1..p + 5].try_into().unwrap()) as usize;
+                gs.restore_snapshot(&dump[p + 5..p + 5 + len]);
+                *pos = p + 5 + len;
             }
             REC_FRAME => {
                 *pos = p + 1;
