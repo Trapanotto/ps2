@@ -15,16 +15,9 @@
 //! so even overwritten MAC values leave a trace).
 
 use super::super::off;
+use super::super::vfloat::{self, bcast, dmask, ClampLocals, MAXF, SIGN};
 use super::super::wasm::{op::*, simd::*};
 use super::{Em, H, Ins, L_BUS, L_EE};
-
-const SIGN: u32 = 0x8000_0000;
-const EXPM: u32 = 0x7F80_0000;
-const MAXF: u32 = 0x7F7F_FFFF;
-const MANT: u32 = 0x007F_FFFF;
-/// `f32::MIN_POSITIVE as f64` (2^-126) in both f64x2 lanes.
-const MINPOS2: [u32; 4] = [0, 0x3810_0000, 0, 0x3810_0000];
-const MINPOS: f64 = 1.1754943508222875e-38;
 
 /// Debug knob for the fuzzer: VMADD* computes VMSUB*.
 pub static BREAK_COP2: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -178,19 +171,6 @@ pub(crate) fn gpr_write(op: u32) -> Option<usize> {
     }
 }
 
-fn dmask(d: u8) -> [u32; 4] {
-    core::array::from_fn(|i| if d & (8 >> i) != 0 { u32::MAX } else { 0 })
-}
-
-fn bcast(k: u8) -> [u8; 16] {
-    core::array::from_fn(|j| 4 * k + (j as u8 & 3))
-}
-
-const HI_SH: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15];
-const JOIN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
-const LOW32: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
-const REV: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
-
 fn vf(r: usize) -> u32 {
     (off::VU_VF + 16 * r) as u32
 }
@@ -212,14 +192,7 @@ impl Em<'_> {
 
     /// v128 on the stack -> `float::cv` of each lane.
     fn cvv(&mut self) {
-        let [t0, t1, t2] = [self.lv[0], self.lv[1], self.lv[2]];
-        self.f.set(t0);
-        self.f.get(t0).vconst([SIGN; 4]).v(V128_AND);
-        self.f.get(t0).vconst([EXPM; 4]).v(V128_AND).tee(t1).vconst([EXPM; 4]).v(I32X4_EQ).tee(t2);
-        self.f.vconst([MAXF; 4]).v(V128_AND).v(V128_OR);
-        self.f.get(t0);
-        self.f.get(t1).vconst([0; 4]).v(I32X4_EQ).get(t2).v(V128_OR);
-        self.f.v(V128_BITSELECT);
+        vfloat::cvv(&mut self.f, [self.lv[0], self.lv[1], self.lv[2]]);
     }
 
     /// Push VF `r` (raw bits).
@@ -229,43 +202,22 @@ impl Em<'_> {
     }
 
     fn lo(&mut self, x: u32) {
-        self.f.get(x).v(F64X2_PROMOTE_LOW_F32X4);
+        vfloat::lo(&mut self.f, x);
     }
     fn hi(&mut self, x: u32) {
-        self.f.get(x).get(x).shuffle(HI_SH).v(F64X2_PROMOTE_LOW_F32X4);
+        vfloat::hi(&mut self.f, x);
     }
 
     /// `float::clamp64` of the f64x2 halves in locals `lo` / `hi`: pushes the result bits.
     /// With a dest mask, also leaves the MAC flags in `l_u` and the Z/S/U/O summary in `l_w`.
     fn vclamp(&mut self, lo: u32, hi: u32, dm: Option<u8>) {
-        let [t0, t1] = [self.lv[0], self.lv[1]];
-        let [v, tiny, m0e, mo, mz] = [self.lv[9], self.lv[10], self.lv[11], self.lv[12], self.lv[13]];
-        self.f.get(lo).v(F32X4_DEMOTE_F64X2_ZERO).get(hi).v(F32X4_DEMOTE_F64X2_ZERO).shuffle(JOIN).set(v);
-        for x in [lo, hi] {
-            self.f.get(x).v(F64X2_ABS).vconst(MINPOS2).v(F64X2_LT);
-            self.f.get(x).vconst([0; 4]).v(F64X2_NE).v(V128_AND);
-        }
-        self.f.shuffle(LOW32).set(tiny);
-        self.f.get(v).vconst([EXPM; 4]).v(V128_AND).tee(t0).vconst([0; 4]).v(I32X4_EQ).set(m0e);
-        self.f.get(t0).vconst([EXPM; 4]).v(I32X4_EQ).set(mo);
-        self.f.get(m0e).get(tiny).v(V128_OR).set(mz);
-        // result = zero-like ? sign : overflow ? sign | MAX : v
-        self.f.get(v).vconst([SIGN; 4]).v(V128_AND).get(mo).vconst([MAXF; 4]).v(V128_AND).v(V128_OR);
-        self.f.get(v);
-        self.f.get(mz).get(mo).v(V128_OR);
-        self.f.v(V128_BITSELECT);
-        if let Some(d) = dm {
-            let m = dmask(d);
-            self.f.get(mz).vconst(m).v(V128_AND);
-            self.f.get(v).i32c(31).v(I32X4_SHR_S).vconst(m).v(V128_AND);
-            self.f.v(I16X8_NARROW_I32X4_S);
-            self.f.get(tiny).get(m0e).get(v).vconst([MANT; 4]).v(V128_AND).vconst([0; 4]).v(I32X4_NE).v(V128_AND).v(V128_OR);
-            self.f.vconst(m).v(V128_AND);
-            self.f.get(mo).vconst(m).v(V128_AND);
-            self.f.v(I16X8_NARROW_I32X4_S);
-            self.f.v(I8X16_NARROW_I16X8_S).tee(t1).get(t1).shuffle(REV).v(I8X16_BITMASK).set(self.l_u);
-            self.f.get(t1).vconst([0; 4]).v(I32X4_NE).v(I32X4_BITMASK).set(self.l_w);
-        }
+        let c = ClampLocals {
+            t: [self.lv[0], self.lv[1]],
+            s: [self.lv[9], self.lv[10], self.lv[11], self.lv[12], self.lv[13]],
+            mac: self.l_u,
+            zsuo: self.l_w,
+        };
+        vfloat::vclamp(&mut self.f, lo, hi, dm, c);
     }
 
     /// MAC <- `l_u`; status Z/S/U/O <- `l_w` (and their sticky copies), as `apply_flags`.
@@ -299,26 +251,12 @@ impl Em<'_> {
 
     /// Scalar `float::cv` of the i32 on the stack (uses `l_t`).
     fn cvs(&mut self) {
-        let t = self.l_t;
-        self.f.tee(t).u32c(SIGN).op(I32_AND).u32c(MAXF).op(I32_OR);
-        self.f.get(t).u32c(SIGN).op(I32_AND);
-        self.f.get(t);
-        self.f.get(t).u32c(EXPM).op(I32_AND).op(I32_EQZ).op(SELECT);
-        self.f.get(t).u32c(EXPM).op(I32_AND).u32c(EXPM).op(I32_EQ).op(SELECT);
+        vfloat::cvs(&mut self.f, self.l_t);
     }
 
     /// Scalar `float::clamp64(r).0` of the f64 on the stack (uses `lf`, `l_t`).
     fn clamp64s(&mut self) {
-        let (r, t) = (self.lf, self.l_t);
-        self.f.tee(r).op(F32_DEMOTE_F64).op(I32_REINTERPRET_F32).set(t);
-        self.f.get(t).u32c(SIGN).op(I32_AND);
-        self.f.get(t).u32c(SIGN).op(I32_AND).u32c(MAXF).op(I32_OR);
-        self.f.get(t);
-        self.f.get(t).u32c(EXPM).op(I32_AND).u32c(EXPM).op(I32_EQ).op(SELECT);
-        self.f.get(r).f64c(0.0).op(F64_NE);
-        self.f.get(r).op(F64_ABS).f64c(MINPOS).op(F64_LT).op(I32_AND);
-        self.f.get(t).u32c(EXPM).op(I32_AND).op(I32_EQZ).op(I32_OR);
-        self.f.op(SELECT);
+        vfloat::clamp64s(&mut self.f, self.lf, self.l_t);
     }
 
     /// Q <- i32 on the stack... (`commit_q`): status I/D from `flag` (constant or `l_t`).

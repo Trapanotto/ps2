@@ -62,6 +62,7 @@
 
 pub(crate) mod emit;
 pub(crate) mod fuzz;
+pub(crate) mod vfloat;
 pub(crate) mod wasm;
 
 use std::collections::HashMap;
