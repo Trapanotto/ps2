@@ -3,7 +3,8 @@
 // Package header (24 u32 at ex.ps2_gpu_pkg() / gsr2_pkg()):
 //   0/1 ops ptr/len (u32 words, 64 per op), 2/3 prims, 4/5 states, 6/7 tiles, 8/9 index,
 //   10/11 upload ptr/len (bytes), 12 flags (1 sync, 2 readback, 4 display), 13/14 readback
-//   page range, 15 current CLUT slot.
+//   page range, 15 CLUT slot at the package start (a sync uploads the CLUT there),
+//   16 / 17 VRAM / CLUT to upload for a sync (0: the caller's current ones, src below).
 // Ops (first word): 1 draw batch, 2 upload chunk, 3 local->local copy, 4 CLUT load, 5 display,
 // 6 readback snapshot (local->host transfer start).
 
@@ -176,8 +177,8 @@ export async function createGpuRenderer({ canvas = null, onLost = null } = {}) {
     const h = new Uint32Array(mem.buffer, pkg, 24).slice();
     const flags = h[12];
     if (flags & PKG_SYNC) {
-      device.queue.writeBuffer(vram, 0, mem.buffer, src.vramPtr, VRAM_BYTES);
-      const c16 = new Uint16Array(mem.buffer, src.clutPtr, 512);
+      device.queue.writeBuffer(vram, 0, mem.buffer, h[16] || src.vramPtr, VRAM_BYTES);
+      const c16 = new Uint16Array(mem.buffer, h[17] || src.clutPtr, 512);
       const c32 = new Uint32Array(512);
       for (let i = 0; i < 512; i++) c32[i] = c16[i];
       device.queue.writeBuffer(clut, h[15] * 2048, c32);

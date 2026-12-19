@@ -281,6 +281,7 @@ fn main() {
     let mut prof = false;
     let mut sysprof = false;
     let mut gsdump: Option<String> = None;
+    let mut gsdump_ranges: Vec<(u32, u32, String)> = Vec::new();
     let mut fbhash_every: u32 = 0;
     let mut no_idle = false;
     let mut disc_path: Option<String> = None;
@@ -340,6 +341,15 @@ fn main() {
             "--prof" => prof = true,
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
+            // --gsdump-range <first>:<end>:<file>: GS recording of frames first..end (exclusive),
+            // starting with a state snapshot (repeatable, ranges must not overlap).
+            "--gsdump-range" => {
+                let s = args.next().unwrap_or_default();
+                let mut it = s.splitn(3, ':');
+                let a = it.next().and_then(|v| v.parse().ok()).expect("--gsdump-range first:end:file");
+                let b = it.next().and_then(|v| v.parse().ok()).expect("--gsdump-range first:end:file");
+                gsdump_ranges.push((a, b, it.next().expect("--gsdump-range first:end:file").to_string()));
+            }
             "--no-idle" => no_idle = true,
             // --disc <image>: disc in the drive at power-on (or at --insert <frame>, like closing
             // the tray); --eject <frame> opens the tray; --fastboot skips menu and logo;
@@ -510,6 +520,10 @@ fn main() {
         if wav.is_some() {
             sys.bus.iop.spu2.mix.audio.enabled = true;
         }
+        if let Some(r) = gsdump_ranges.iter().find(|r| r.0 == f) {
+            println!("--- frame {f}: GS recording for {} starts", r.2);
+            sys.bus.gs.rec = Some(sys.bus.gs.snapshot_record());
+        }
         // STALL_SECS=<s>: run the frame slice by slice; if it takes longer than <s> seconds of
         // wall time, dump EE/IOP RAM to target/gta3/stall.{ee,iop}, print the EE state and the
         // code around the EE pc, and stop.
@@ -552,6 +566,12 @@ fn main() {
             sys.fb_height = h;
         } else {
             sys.run_frame();
+        }
+        if let Some(r) = gsdump_ranges.iter().find(|r| r.1 == f + 1) {
+            if let Some(d) = sys.bus.gs.rec.take() {
+                std::fs::write(&r.2, &d).expect("write gs dump");
+                println!("--- wrote GS dump {} (frames {}..{}, {} bytes)", r.2, r.0, r.1, d.len());
+            }
         }
         if wav.is_some() {
             let a = &mut sys.bus.iop.spu2.mix.audio;

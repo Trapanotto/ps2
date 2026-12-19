@@ -21,6 +21,7 @@ pub mod prof;
 mod texcache;
 mod regs;
 pub mod replay;
+mod snapshot;
 mod span;
 pub mod stream;
 mod transfer;
@@ -63,6 +64,8 @@ pub(crate) struct Context {
 pub const REC_GIF: u8 = 1;
 pub const REC_PRIV: u8 = 2;
 pub const REC_FRAME: u8 = 3;
+/// Complete GS state (see the snapshot module): u32 length, payload.
+pub const REC_SNAP: u8 = 4;
 
 /// Debug counter indices for `Gs::stats`.
 pub const STAT_PATH1_QW: usize = 0;
