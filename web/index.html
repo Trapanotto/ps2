@@ -154,6 +154,8 @@
           <option value="software">Software</option>
         </select>
       </label>
+      <button id="muteBtn" type="button" title="Ton stumm schalten / einschalten">Ton aus</button>
+      <label>Lautstärke <input id="volume" type="range" min="0" max="100" step="1" value="80" title="Lautstärke"></label>
       <input id="file" type="file" accept=".elf,application/octet-stream" hidden>
       <input id="biosFile" type="file" accept=".bin,.rom,application/octet-stream" hidden>
       <input id="discFile" type="file" accept=".iso,.bin,application/x-iso9660-image,application/octet-stream" hidden>
@@ -181,6 +183,7 @@
     <span>Zyklen: <b id="stCycles">–</b></span>
     <span>Renderer: <b id="stRenderer">–</b></span>
     <span id="stGpuWrap" class="hidden">GPU: <b id="stGpu">–</b></span>
+    <span>Ton: <b id="stAudio">–</b></span>
   </div>
 
   <section class="panel">

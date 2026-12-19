@@ -54,6 +54,8 @@ cargo test
 | `src/disc/`          | Disc-Abbilder (.iso, rohe .bin), ISO-9660-Leser und -Erzeuger |
 | `src/iop/cdvd.rs`    | CD/DVD-Laufwerk (N-/S-Befehle, DMA, Interrupts) |
 | `src/fastboot.rs`    | Schnellstart (BIOS-Intro überspringen)          |
+| `src/iop/spu2/`      | SPU2-Klangerzeugung (Stimmen, Hall, Mischer)    |
+| `web/audio.js`, `web/audio-worklet.js` | Tonausgabe im Browser         |
 | `examples/gen_disc.rs` | Erzeugt Test-Discs (CD, DVD, DVD-9) nach `target/discs` |
 
 ## Disc-Abbilder
@@ -72,7 +74,8 @@ bei selbst erstellten Discs ins Browser-Menü zurück; der Schnellstart umgeht d
 ## Aktueller Stand / Grenzen
 
 - ELF-Dateien laufen über den HLE-Kernel; mit BIOS-Abbild bootet das echte BIOS (auch von Disc)
-- Nicht oder nur teilweise implementiert: SPU2, IPU, MagicGate-Entschlüsselung (KELF)
+- Ton: SPU2 mit beiden Kernen (48 Stimmen, ADPCM, ADSR, Hall, ADMA-Streaming), Ausgabe im Browser über ein AudioWorklet; „Ton aus“ und „Lautstärke“ werden im Browser gespeichert. Der Ton startet mit dem ersten Klick oder Tastendruck auf der Seite
+- Nicht oder nur teilweise implementiert: IPU, MagicGate-Entschlüsselung (KELF)
 - Keine TLB-Emulation
 - Keine kommerziellen Spiele lauffähig; das Projekt ist ein Entwicklungs- und Forschungsstand
 
