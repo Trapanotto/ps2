@@ -43,6 +43,8 @@ export async function createGpuRenderer({ canvas = null, onLost = null } = {}) {
   const vram = mk(VRAM_BYTES, S.STORAGE | S.COPY_SRC | S.COPY_DST, 'vram');
   const clut = mk(CLUT_SLOTS * 512 * 4, S.STORAGE | S.COPY_SRC | S.COPY_DST, 'clut');
   const scratch = mk(VRAM_BYTES, S.STORAGE, 'scratch');
+  // Display weaving: the last two field pictures (2 x 640 x 256 RGBA), see DISPLAY_WGSL.
+  const fields = mk(2 * 640 * 256 * 4, S.STORAGE, 'fields');
   // Local->host transfers: VRAM pages as of the transfer start (filled by op 6, read by readPages).
   const rbBuf = mk(VRAM_BYTES, S.COPY_DST | S.COPY_SRC, 'readback');
   // Growable per-package buffers.
@@ -107,6 +109,7 @@ export async function createGpuRenderer({ canvas = null, onLost = null } = {}) {
     entries: [
       { binding: 0, visibility: F, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: OP_BYTES } },
       { binding: 1, visibility: F, buffer: ro },
+      { binding: 2, visibility: F, buffer: { type: 'storage' } },
     ],
   });
   let ctx = null;
@@ -153,7 +156,7 @@ export async function createGpuRenderer({ canvas = null, onLost = null } = {}) {
           e(5, dyn.index.buf), e(6, clut), e(7, dyn.upload.buf), e(8, scratch),
         ],
       });
-      dBindGroup = device.createBindGroup({ layout: dLayout, entries: [e(0, dyn.params.buf, OP_BYTES), e(1, vram)] });
+      dBindGroup = device.createBindGroup({ layout: dLayout, entries: [e(0, dyn.params.buf, OP_BYTES), e(1, vram), e(2, fields)] });
     }
     return bindGroup;
   }

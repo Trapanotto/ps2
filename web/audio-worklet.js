@@ -10,10 +10,12 @@
 
 const RING = 1 << 17;            // frames (2.7 s at 48 kHz)
 const SRC_RATE = 48000;
-const TARGET_MS = 110;           // fill the adaptation aims at
-const START_MS = 90;             // fill needed to (re)start after an underrun
-const MAX_MS = 300;              // above this the backlog is cut back to the target
-const MAX_ADJUST = 0.005;        // +-0.5 % rate adaptation
+const TARGET_MS = 70;            // fill the adaptation aims at (the worker's audio-master pacing uses the same)
+const START_MS = 45;             // fill needed to (re)start after an underrun
+const MAX_START_MS = 180;        // restart threshold after repeated underruns (emulator too slow)
+const MAX_MS = 250;              // above this the backlog is cut back to the target
+const MAX_ADJUST = 0.005;        // +-0.5 % rate adaptation (only while the worker does not pace by audio)
+const REPORT_QUANTA = 4;         // fill report to the worker every 4 render quanta (~10 ms)
 const FADE = 240;                // frames for fade in / out (5 ms)
 
 class Ps2Audio extends AudioWorkletProcessor {
@@ -34,6 +36,10 @@ class Ps2Audio extends AudioWorkletProcessor {
     this.received = 0;
     this.blocks = 0;
     this.statsAt = 0;
+    this.quanta = 0;
+    this.minFill = Infinity;       // lowest fill since the last stats report
+    this.quiet = 0;                // seconds of undisturbed playback since the last underrun
+    this.paced = false;            // the worker produces frames by our fill reports
     this.step = SRC_RATE / sampleRate; // source frames per output frame
     this.target = (TARGET_MS / 1000) * SRC_RATE;
     this.startFill = (START_MS / 1000) * SRC_RATE;
@@ -43,9 +49,14 @@ class Ps2Audio extends AudioWorkletProcessor {
       if (m.type === 'port') {
         this.src = m.port;
         this.src.onmessage = (ev) => this.onPcm(ev.data);
+      } else if (m.type === 'paced') {
+        this.paced = !!m.on;
       } else if (m.type === 'reset') {
+        // Machine paused / reset: drop the buffer silently (not an underrun).
         this.pos = this.w;
         this.playing = false;
+        this.startFill = (START_MS / 1000) * SRC_RATE;
+        this.quiet = 0;
       }
     };
   }
@@ -83,15 +94,23 @@ class Ps2Audio extends AudioWorkletProcessor {
     const R = out[1] || out[0];
     const frames = L.length;
     let fill = this.fill();
+    if (this.playing && fill < this.minFill) this.minFill = fill;
     if (!this.playing && fill >= this.startFill) {
       this.playing = true;
       this.avgFill = fill;
     }
-    if (this.playing) {
+    if (this.src && ++this.quanta >= REPORT_QUANTA) {
+      this.quanta = 0;
+      this.src.postMessage({ type: 'fill', fill, playing: this.playing, start: this.startFill });
+    }
+    // While the worker paces by the reported fill the buffer needs no rate correction.
+    const paced = this.paced;
+    if (this.playing && !paced) {
       this.avgFill += (fill - this.avgFill) * 0.01;
       const err = (this.avgFill - this.target) / this.target;
       this.ratio = 1 + Math.max(-MAX_ADJUST, Math.min(MAX_ADJUST, err * 0.01));
     }
+    if (paced) this.ratio = 1;
     const step = this.step * this.ratio;
     for (let i = 0; i < frames; i++) {
       let l = 0, r = 0;
@@ -110,6 +129,10 @@ class Ps2Audio extends AudioWorkletProcessor {
           // Buffer ran dry: fade out from the last value, wait for a refill.
           this.playing = false;
           this.underruns++;
+          // Graceful degradation when the emulator is too slow: wait for a bigger cushion
+          // before restarting so the gaps get longer but rarer instead of a constant crackle.
+          this.startFill = Math.min((MAX_START_MS / 1000) * SRC_RATE, this.startFill * 1.6);
+          this.quiet = 0;
         }
         this.gain = Math.max(0, this.gain - 1 / FADE);
         l = this.lastL;
@@ -118,20 +141,31 @@ class Ps2Audio extends AudioWorkletProcessor {
       L[i] = l * this.gain;
       R[i] = r * this.gain;
     }
+    if (this.playing && this.startFill > (START_MS / 1000) * SRC_RATE) {
+      // Slowly relax the restart threshold again after a stretch without underruns.
+      this.quiet += frames / sampleRate;
+      if (this.quiet > 10) {
+        this.quiet = 0;
+        this.startFill = Math.max((START_MS / 1000) * SRC_RATE, this.startFill / 1.6);
+      }
+    }
     if (currentTime - this.statsAt > 0.25) {
       this.statsAt = currentTime;
       this.port.postMessage({
         type: 'stats',
         fillMs: (this.fill() / SRC_RATE) * 1000,
+        minFillMs: Number.isFinite(this.minFill) ? (this.minFill / SRC_RATE) * 1000 : null,
         underruns: this.underruns,
         dropped: this.dropped,
         received: this.received,
         blocks: this.blocks,
         maxGapMs: (this.maxGap || 0) * 1000, // longest pause between two blocks since the last report
         ratio: this.ratio,
+        startMs: (this.startFill / SRC_RATE) * 1000,
         playing: this.playing,
       });
       this.maxGap = 0;
+      this.minFill = Infinity;
     }
     return true;
   }

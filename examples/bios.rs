@@ -379,6 +379,7 @@ fn main() {
                 }
             }
             // --sys-trace <ee cycle>: log EE syscalls from that time on.
+            "--fault-trace" => ps2_core::ee::cop0::FAULT_TRACE.store(args.next().and_then(|s| s.parse().ok()).unwrap_or(1), std::sync::atomic::Ordering::Relaxed),
             "--sys-trace" => ps2_core::ee::cop0::SYSCALL_TRACE.store(args.next().and_then(|s| s.parse().ok()).unwrap_or(1), std::sync::atomic::Ordering::Relaxed),
             "--mc" => mc_files[0] = args.next(),
             "--mc1" => mc_files[1] = args.next(),
@@ -481,7 +482,49 @@ fn main() {
             println!("--- frame {f}: GS recording for {} starts", r.2);
             sys.bus.gs.rec = Some(sys.bus.gs.snapshot_record());
         }
-        sys.run_frame();
+        // STALL_SECS=<s>: run the frame slice by slice; if it takes longer than <s> seconds of
+        // wall time, dump EE/IOP RAM to target/gta3/stall.{ee,iop}, print the EE state and the
+        // code around the EE pc, and stop.
+        let stall_from: u32 = std::env::var("STALL_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if let Some(lim) = std::env::var("STALL_SECS").ok().and_then(|s| s.parse::<f64>().ok()).filter(|_| f >= stall_from) {
+            let f0 = sys.frame;
+            let ts = std::time::Instant::now();
+            let mut slices = 0u64;
+            while sys.frame == f0 {
+                ps2_core::vif::after_slice(&mut sys.bus);
+                sys.run_slice();
+                slices += 1;
+                if ts.elapsed().as_secs_f64() > lim {
+                    std::fs::write("target/gta3/stall.ee", &sys.bus.ram).ok();
+                    std::fs::write("target/gta3/stall.iop", &sys.bus.iop.ram).ok();
+                    for (n, v) in [(0, &sys.bus.vu0), (1, &sys.bus.vu1)] {
+                        std::fs::write(format!("target/gta3/stall.vu{n}c"), &v.code).ok();
+                        std::fs::write(format!("target/gta3/stall.vu{n}d"), &v.data).ok();
+                        println!("VU{n} pc {:04x} tpc {:04x} cycles {} running {} vi {:04x?} fbrst {:x}", v.pc, v.tpc, v.cycles, v.running, v.vi, v.fbrst);
+                    }
+                    println!("--- stall in frame {f}: {slices} slices, cycle {} scanline {}", sys.bus.sched.now(), sys.scanline);
+                    let g = &sys.ee.gpr;
+                    for r in 0..32 {
+                        print!("r{r}={:016x}{}", g[r] as u64, if r % 4 == 3 { "\n" } else { " " });
+                    }
+                    println!("EE pc {:08x} status {:08x} cause {:08x} epc {:08x} IOP pc {:08x}", sys.ee.pc, sys.ee.cop0[12], sys.ee.cop0[13], sys.ee.cop0[14], sys.iop.pc);
+                    let pc = sys.ee.pc;
+                    for k in 0..48u32 {
+                        let a = (pc & !3).wrapping_sub(64).wrapping_add(4 * k);
+                        println!("  {a:08x}: {}", disassemble(sys.bus.peek32(a), a));
+                    }
+                    print_gs(&sys);
+                    println!("--- ipu: {}", sys.bus.ipu.describe());
+                    println!("--- intc stat {:04x} mask {:04x} | d_stat {:08x}", sys.bus.intc.stat, sys.bus.intc.mask, sys.bus.dmac.stat);
+                    std::process::exit(3);
+                }
+            }
+            let (w, h) = sys.bus.gs.render_display(&mut sys.fb);
+            sys.fb_width = w;
+            sys.fb_height = h;
+        } else {
+            sys.run_frame();
+        }
         if let Some(r) = gsdump_ranges.iter().find(|r| r.1 == f + 1) {
             if let Some(d) = sys.bus.gs.rec.take() {
                 std::fs::write(&r.2, &d).expect("write gs dump");
@@ -519,6 +562,18 @@ fn main() {
             break;
         }
         last_pc = sys.ee.pc;
+        // PROGRESS_FROM=<frame>: one line per frame with wall time and EE counters (stderr).
+        if let Some(pf) = std::env::var("PROGRESS_FROM").ok().and_then(|s| s.parse::<u32>().ok()) {
+            if f >= pf {
+                let s = &sys.ee.stats;
+                let t = sys.bus.mmu.stats;
+                eprintln!(
+                    "[prog f{f}] {:.0} ms EE pc {:08x} IOP pc {:08x} blocks {} instrs {} decoded {} flushes {} code_stores {} idle_skips {} tlbw {} codeflush {} vu1 {} prims {} cyc {} cd {} vu1cyc {}",
+                    per_frame.last().unwrap().0, sys.ee.pc, sys.iop.pc, s.blocks, s.instrs, s.decoded, s.flushes, s.code_stores, s.idle_skips, t.writes, t.code_flushes,
+                    sys.bus.gs.stats[gs::STAT_VU1_RUNS], sys.bus.gs.stats[gs::STAT_PRIMS], sys.bus.sched.now(), sys.bus.iop.cdvd.drive.as_ref().map_or(0, |d| d.stats.sectors), sys.bus.vu1.cycles
+                );
+            }
+        }
         if fbhash_every > 0 && (f + 1) % fbhash_every == 0 {
             println!("fbhash frame {}: {:016x}", f + 1, fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
         }
@@ -590,6 +645,12 @@ fn main() {
     if let Some(p) = &dump_ram {
         std::fs::write(format!("{p}.ee"), &sys.bus.ram).expect("dump");
         std::fs::write(format!("{p}.iop"), &sys.bus.iop.ram).expect("dump");
+        std::fs::write(format!("{p}.spr"), &sys.bus.scratchpad).expect("dump");
+        std::fs::write(format!("{p}.vu0c"), &sys.bus.vu0.code).expect("dump");
+        std::fs::write(format!("{p}.vu0d"), &sys.bus.vu0.data).expect("dump");
+        std::fs::write(format!("{p}.vu1c"), &sys.bus.vu1.code).expect("dump");
+        std::fs::write(format!("{p}.vu1d"), &sys.bus.vu1.data).expect("dump");
+        println!("--- vu1 pc {:04x} tpc {:04x} vi {:04x?}", sys.bus.vu1.pc, sys.bus.vu1.tpc, sys.bus.vu1.vi);
     }
     for imm in &iop_find {
         for a in (0..0x20_0000u32).step_by(4) {
@@ -610,6 +671,8 @@ fn main() {
         std::fs::write(p, &sys.bus.iop.cdvd.nvram).expect("write nvram");
     }
     println!("--- ipu: {}", sys.bus.ipu.describe());
+    println!("--- vif0: {}\n--- vif1: {}", sys.bus.vif[0].describe(), sys.bus.vif[1].describe());
+    println!("--- D0 chcr/madr/qwc/tadr {:08x} {:08x} {:08x} {:08x}", sys.bus.dmac.read(0x1000_8000), sys.bus.dmac.read(0x1000_8010), sys.bus.dmac.read(0x1000_8020), sys.bus.dmac.read(0x1000_8030));
     println!("--- intc stat {:04x} mask {:04x} | EE pc {:08x} status {:08x} cause {:08x} epc {:08x} | d_stat {:08x}", sys.bus.intc.stat, sys.bus.intc.mask, sys.ee.pc, sys.ee.cop0[12], sys.ee.cop0[13], sys.ee.cop0[14], sys.bus.dmac.stat);
     if let Ok(l) = ps2_core::iop::dma::LAST.lock() {
         for (c, s) in ps2_core::iop::dma::STARTS.iter().enumerate() {
@@ -627,9 +690,13 @@ fn main() {
             }
         }
     }
-    for (n, base) in [(3, 0x1000_B000u32), (4, 0x1000_B400)] {
+    for (n, base) in [(3, 0x1000_B000u32), (4, 0x1000_B400), (5, 0x1000_C000), (6, 0x1000_C400)] {
         let r: Vec<String> = [0, 0x10, 0x20, 0x30].iter().map(|o| format!("{:08x}", sys.bus.dmac.read(base + o))).collect();
         println!("    D{n} chcr/madr/qwc/tadr {}", r.join(" "));
+    }
+    {
+        let s = &sys.bus.sif;
+        println!("    SIF fifo0 {} fifo1 {} words, smflg {:08x} msflg {:08x} ctrl {:08x}", s.fifo0.len(), s.fifo1.len(), s.smflg, s.msflg, s.ctrl);
     }
     if let Some(d) = &sys.bus.iop.cdvd.drive {
         let s = &d.stats;
@@ -652,6 +719,15 @@ fn main() {
         }
         println!("--- final frame: {}x{} non-black={}", sys.fb_width, sys.fb_height, non_black(&sys.fb));
         return;
+    }
+    // DISASM=<from hex>-<to hex>: disassemble EE memory at the end (diagnostics).
+    if let Ok(r) = std::env::var("DISASM") {
+        let mut it = r.split('-').map(|s| u32::from_str_radix(s, 16).unwrap_or(0));
+        let (lo, hi) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        for a in (lo..hi).step_by(4) {
+            let op = sys.bus.peek32(a);
+            println!("  {a:08x}: {op:08x}  {}", disassemble(op, a));
+        }
     }
     println!("--- tty ---\n{}", String::from_utf8_lossy(&sys.bus.tty));
     let pc = sys.ee.pc;
@@ -729,10 +805,24 @@ impl Sampler {
         use std::sync::atomic::Ordering::Relaxed;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s2 = stop.clone();
+        // WATCH_PCS=<seconds>: also print the hottest (phase, EE block pc) of every window.
+        let watch = std::env::var("WATCH_PCS").ok().and_then(|s| s.parse::<u64>().ok());
         let h = std::thread::spawn(move || {
             let mut m = std::collections::HashMap::new();
+            let mut win: std::collections::HashMap<(u32, u32), u64> = std::collections::HashMap::new();
+            let mut tw = std::time::Instant::now();
             let mut t = std::time::Instant::now();
             while !s2.load(Relaxed) {
+                if let Some(w) = watch {
+                    if tw.elapsed().as_secs() >= w && !win.is_empty() {
+                        let mut v: Vec<_> = win.drain().collect();
+                        v.sort_by(|a, b| b.1.cmp(&a.1));
+                        let tot: u64 = v.iter().map(|e| e.1).sum();
+                        let s: Vec<String> = v.iter().take(12).map(|((p, pc), n)| format!("{p}:{pc:08x} {:.0}%", *n as f64 * 100.0 / tot as f64)).collect();
+                        eprintln!("[watch] {}", s.join(" | "));
+                        tw = std::time::Instant::now();
+                    }
+                }
                 while t.elapsed().as_micros() < 20 {
                     std::hint::spin_loop();
                 }
@@ -743,6 +833,9 @@ impl Sampler {
                 let ph = ps2_core::system::PROF_PHASE.load(Relaxed);
                 let pc = if ph == 1 { ps2_core::ee::block::PROF_PC.load(Relaxed) } else { 0 };
                 *m.entry((ph, pc)).or_insert(0u64) += 1;
+                if watch.is_some() {
+                    *win.entry((ph, pc)).or_insert(0u64) += 1;
+                }
             }
             m
         });

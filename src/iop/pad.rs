@@ -155,7 +155,18 @@ impl Pad {
                 self.mask = m(0) | m(1) << 8 | (m(2) & 0x03) << 16 | 0x03;
                 (vec![0x00, 0x00, 0x00, 0x00, 0x5A, 0x00], 0)
             }
-            _ => (vec![0; 6], 0), // 0x40, 0x41, unknown
+            // Query the reply bytes that can be enabled with 0x4F: none in digital mode,
+            // 18 bits (buttons, sticks, pressure) in analog mode.
+            0x41 => {
+                if self.analog {
+                    (vec![0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A], 0)
+                } else {
+                    (vec![0; 6], 0)
+                }
+            }
+            // Set pressure VREF parameter (analog mode only).
+            0x40 if self.analog => (vec![0x00, 0x00, 0x02, 0x00, 0x00, 0x5A], 0),
+            _ => (vec![0; 6], 0), // 0x40 in digital mode, unknown
         };
         let mut out = vec![filler; len];
         let hdr = [0xFF, id, 0x5A];

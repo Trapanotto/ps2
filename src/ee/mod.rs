@@ -27,6 +27,10 @@ pub struct Ee {
     pub sa: u32,
     /// COP0 registers (Status=12, Cause=13, EPC=14, Count=9, Compare=11, PRId=15, ...).
     pub cop0: [u32; 32],
+    /// Performance counters PCR0 / PCR1 (PCCR itself is `cop0[25]`) and the COP0 Count value
+    /// up to which they have been advanced (`cop0::pc_sync`).
+    pub pcr: [u32; 2],
+    pub pcr_count: u32,
     /// FPU registers as raw IEEE-754 single bit patterns.
     pub fpr: [u32; 32],
     /// FPU accumulator (raw bits).
@@ -108,6 +112,8 @@ impl Ee {
             lo: 0,
             sa: 0,
             cop0: [0; 32],
+            pcr: [0; 2],
+            pcr_count: 0,
             fpr: [0; 32],
             facc: 0,
             fcr31: 0,

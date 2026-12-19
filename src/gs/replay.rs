@@ -47,6 +47,9 @@ pub fn replay_frame(gs: &mut Gs, dump: &[u8], pos: &mut usize, out: &mut Vec<u8>
             }
             REC_FRAME => {
                 *pos = p + 1;
+                // Every displayed frame follows a vertical blank start (CSR.FIELD toggle,
+                // needed by interlaced display weaving).
+                gs.on_vblank(true);
                 return Some(gs.render_display(out));
             }
             t => panic!("bad record tag {t} at {p}"),

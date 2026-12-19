@@ -937,3 +937,35 @@ mod tests {
         assert_eq!(bus.read128(0x1000_5000) as u32, 0x5000_0000 + 44);
     }
 }
+
+impl Vif {
+    /// Diagnostics: decoder state, last VIFcode, stall / queue.
+    pub fn describe(&self) -> String {
+        format!(
+            "stat {:08x} err {:x} code {:08x} st {} stalled {} pend_irq {} queue {} B cl/wl {}/{} mode {} itops {:x} top {:x} tops {:x} base {:x} ofst {:x}",
+            self.stat,
+            self.err,
+            self.code,
+            match self.st {
+                St::Cmd => "cmd",
+                St::Mask => "mask",
+                St::Row(_) => "row",
+                St::Col(_) => "col",
+                St::Mpg { .. } => "mpg",
+                St::Direct { .. } => "direct",
+                St::Unpack => "unpack",
+            },
+            self.stalled,
+            self.pend_irq,
+            self.queue.len(),
+            self.cl,
+            self.wl,
+            self.mode,
+            self.itops,
+            self.top,
+            self.tops,
+            self.base,
+            self.ofst
+        )
+    }
+}

@@ -223,6 +223,9 @@ impl Gs {
         self.dl = Default::default();
         self.texcache = Default::default();
         self.pal_valid = false;
+        self.draw_cache = None;
+        // Display weaving restarts (no previous field).
+        self.weave_key = None;
         if let Some(g) = &mut self.gpu {
             // Everything recorded so far is obsolete: start over from the restored memory.
             **g = super::gpu::GpuRec::new();

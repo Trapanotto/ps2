@@ -6,11 +6,12 @@
 //   node tools/wasm-bench.mjs <ps2_core.wasm> bios <bios.bin> [frames] [reps]
 //        BIOS boot, ms per 50-frame segment, JIT off/on interleaved (`reps` runs each)
 //   node tools/wasm-bench.mjs <ps2_core.wasm> verify <bios.bin|demo> [frames] [press frames, comma-separated]
-//        state / frame-buffer hashes every 100 frames (and at the end), JIT off and on
+//        state / frame-buffer hashes every 100 frames (and at the end), JIT off and on; a press
+//        is <frame>[:<buttons hex>] (default Cross), held for 10 frames
 //
 // Environment: CPU=1 measures process CPU time instead of wall time. DISC=<image> inserts a
 // disc image (read on demand through env.disc_read, like web/worker.js), FASTBOOT=1 skips the
-// BIOS intro.
+// BIOS intro. MC=formatted|blank inserts a new memory card in slot 1 (verify).
 import { readFileSync, openSync, readSync, fstatSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
@@ -258,7 +259,7 @@ if (cmd === 'vu1') {
 } else if (cmd === 'verify') {
   const [what, framesArg, pressArg] = rest;
   const n = Number(framesArg || 800);
-  const presses = pressArg ? pressArg.split(',').map(Number) : [];
+  const presses = pressArg ? pressArg.split(',').map((p) => { const [f, b] = p.split(':'); return [Number(f), b ? parseInt(b, 16) : 1 << 14]; }) : [];
   const lines = {};
   for (const on of [false, true]) {
     const x = await fresh(on);
@@ -269,15 +270,23 @@ if (cmd === 'vu1') {
       const d = readFileSync(what);
       x.ps2_load_bios(put(x, d), d.length);
     }
+    if (process.env.MC) x.ps2_mc_new(0, process.env.MC === 'blank' ? 0 : 1);
     if (on && process.env.DIAG) x.ps2_jit_diag(1, 0);
     const out = [];
+    const seg = [];
+    let t0 = clk();
     let tty = '';
     for (let f = 0; f < n; f++) {
-      x.ps2_set_pad(presses.some((p) => f >= p && f < p + 10) ? 1 << 14 : 0);
+      x.ps2_set_pad(presses.reduce((a, [p, b]) => (f >= p && f < p + 10 ? a | b : a), 0));
       x.ps2_run_frame();
       if (process.env.TTY) {
         tty += new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_tty_ptr(), x.ps2_tty_len()));
         x.ps2_tty_clear();
+      }
+      if ((f + 1) % 100 === 0 || f + 1 === n) {
+        const t1 = clk();
+        seg.push(((t1 - t0) / 100).toFixed(1));
+        t0 = t1;
       }
       if ((f + 1) % 100 === 0 || f + 1 === n) out.push(`frame ${f + 1}: state ${stateHash(x)} fb ${fbHash(x)} cycles ${x.ps2_cycles()}`);
     }
@@ -287,6 +296,9 @@ if (cmd === 'vu1') {
       console.log('exits to pcs without a region:' + new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len())));
     }
     console.log(`jit ${on ? 'on' : 'off'}${on ? ' | ' + jitSummary(x) : ''}`);
+    console.log(`  ms/frame per 100 frames: ${seg.join(' ')}`);
+    const v = (i) => x.ps2_vu1_jit_stat(i);
+    console.log(`  vu1 jit: enabled ${v(0)} runs ${v(1)} calls ${v(2)} pairs jit ${v(3)} interp ${v(4)} compiles ${v(5)} fails ${v(6)} invalidated ${v(8)} cap exits ${v(11)} bypass ${v(12)}`);
     if (process.env.TTY) console.log(tty.split('\n').filter((l) => l.includes(process.env.TTY)).join('\n'));
   }
   let same = true;
