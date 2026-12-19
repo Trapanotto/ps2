@@ -311,6 +311,10 @@ fn main() {
     // on a thread returning every picture, or on a thread pipelined (pictures and their
     // hashes are taken from the back end at the end).
     let mut gs_split: Option<String> = None;
+    // --save-state <path> <frame>: write a save state once <frame> frames have run (and keep
+    // running); --load-state <path>: continue from a save state (frame numbers stay absolute).
+    let mut save_state: Option<(String, u32)> = None;
+    let mut load_state: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -390,6 +394,12 @@ fn main() {
             "--mc-blank" => mc_blank = true,
             // --mc-trace <n>: print the first n SIO2 transfers (pad / card) at the end.
             "--mc-trace" => mc_trace = args.next().and_then(|s| s.parse().ok()),
+            "--save-state" => {
+                let p = args.next().expect("--save-state <path> <frame>");
+                let n = args.next().and_then(|s| s.parse().ok()).expect("--save-state <path> <frame>");
+                save_state = Some((p, n));
+            }
+            "--load-state" => load_state = args.next(),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--gs" => gs_split = args.next(),
             _ if path.is_none() => path = Some(a),
@@ -472,9 +482,17 @@ fn main() {
         sys.ee.sample = true;
         Sampler::start()
     });
+    let mut start = 0;
+    if let Some(p) = &load_state {
+        let data = std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let t = std::time::Instant::now();
+        sys.load_state(&data).unwrap_or_else(|e| panic!("{p}: {e}"));
+        start = sys.frame as u32;
+        println!("--- loaded state {p} ({} bytes, {:.0} ms): continuing at frame {start}", data.len(), t.elapsed().as_secs_f64() * 1e3);
+    }
     let t0 = std::time::Instant::now();
     let (c0, s0) = (cpu::cycles(), tsc());
-    for f in 0..frames {
+    for f in start..frames {
         sys.bus.pad_buttons = presses.iter().filter(|p| f >= p.0 && f < p.0 + 10).fold(0, |a, p| a | p.1);
         let (tf, g0) = (std::time::Instant::now(), gfx_ns(&sys));
         if f == std::env::var("SAMPLE_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0) {
@@ -541,6 +559,18 @@ fn main() {
             audio.extend_from_slice(&a.staging[..n * 2]);
         }
         per_frame.push((tf.elapsed().as_secs_f64() * 1e3, (gfx_ns(&sys) - g0) as f64 / 1e6));
+        if let Some((p, n)) = &save_state {
+            if f + 1 == *n {
+                let t = std::time::Instant::now();
+                let data = sys.save_state();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                if let Some(d) = std::path::Path::new(p).parent() {
+                    std::fs::create_dir_all(d).expect("create save state directory");
+                }
+                std::fs::write(p, &data).expect("write save state");
+                println!("--- frame {n}: wrote state {p} ({} bytes, save {ms:.0} ms)", data.len());
+            }
+        }
         if live {
             if sys.bus.tty.len() > tty_seen {
                 for l in String::from_utf8_lossy(&sys.bus.tty[tty_seen..]).lines() {
@@ -659,6 +689,12 @@ fn main() {
     if let (Some(p), Some(r)) = (&gsdump, &sys.bus.gs.rec) {
         std::fs::write(p, r).expect("write gs dump");
         println!("--- wrote GS dump {p} ({} bytes)", r.len());
+    }
+    // --components: hashes of every part of the save state (find what diverges).
+    if std::env::args().any(|a| a == "--components") {
+        for (name, h) in sys.state_components() {
+            println!("--- component {name:<12} {h:016x}");
+        }
     }
     if hash {
         println!(

@@ -562,3 +562,5 @@ impl Gs {
         &self.dl.data
     }
 }
+
+crate::savestate::snap_struct!(Download { data, pos, waiting, event });

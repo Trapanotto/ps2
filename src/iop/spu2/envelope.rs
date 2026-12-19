@@ -160,3 +160,7 @@ impl Sweep {
         self.level
     }
 }
+
+crate::savestate::snap_struct!(Stepper { counter });
+crate::savestate::snap_struct!(Adsr { phase, level, st });
+crate::savestate::snap_struct!(Sweep { level, mag, st });

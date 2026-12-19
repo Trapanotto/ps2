@@ -462,3 +462,39 @@ impl Gs {
         r
     }
 }
+
+// ---- save states (`crate::savestate`) ----
+crate::savestate::snap_struct!(Gs {
+    preg, csr, field, imr, busdir, siglblid, irq_pending, vram, gif, gif_saved, gif_path, trx, dl, prim,
+    rgba, q, s, t, u, v, fog, prmodecont, prmode, texclut, scanmsk, texa, fogcol, dimx, dthe, colclamp,
+    pabe, bitbltbuf, trxpos, trxreg, trxdir, ctx, vq, vcount, clut, cbp0, cbp1, pal, pal_valid, pal_key,
+    weave_buf, weave_key
+} skip { stats, prof, rec, generic_only, texcache, gpu, tri_reference, draw_cache, tri_bufs } skip_test { use_ref });
+crate::savestate::snap_struct!(Context { xyoffset, tex0, clamp, tex1, miptbp1, miptbp2, scissor, alpha, test, fba, frame, zbuf });
+crate::savestate::snap_struct!(GifPath { nloop, flg, nreg, regs, reg_idx, q });
+crate::savestate::snap_struct!(Vertex { x, y, z, f, rgba, q, s, t, u, v });
+impl crate::savestate::Snap for Trx {
+    fn save(&self, w: &mut crate::savestate::Writer) {
+        let Trx { active, swz: _, bp, bw, psm, sx, sy, w: tw, h, x, y, carry, ncarry } = self;
+        for v in [bp, bw, psm, sx, sy, tw, h, x, y, carry, ncarry] {
+            v.save(w);
+        }
+        active.save(w);
+    }
+    fn load(&mut self, r: &mut crate::savestate::Reader) -> crate::savestate::Res {
+        let Trx { active, swz, bp, bw, psm, sx, sy, w, h, x, y, carry, ncarry } = self;
+        for v in [bp, bw, &mut *psm, sx, sy, w, h, x, y, carry, ncarry] {
+            v.load(r)?;
+        }
+        // The swizzle table always follows the transfer's pixel format.
+        *swz = vram::swizzle(*psm);
+        active.load(r)
+    }
+}
+impl Gs {
+    /// After `load_state`: drop the decoded-texture and drawing-state caches.
+    pub(crate) fn after_state_load(&mut self) {
+        self.texcache = texcache::TexCache::default();
+        self.draw_cache = None;
+    }
+}

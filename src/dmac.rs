@@ -915,3 +915,6 @@ mod tests {
         assert_eq!(b.read32(D_STAT) & 0x3FF, (1 << 1) | (1 << 6));
     }
 }
+
+crate::savestate::snap_struct!(Dmac { chans, ctrl, stat, pcr, sqwc, rbsr, rbor, stadr, enablew, scratch });
+crate::savestate::snap_struct!(Chan { chcr, madr, qwc, tadr, asr0, asr1, sadr, busy, tag_end, moved, pkt });

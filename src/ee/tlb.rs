@@ -899,3 +899,27 @@ mod tests {
         assert_eq!(bus.mmu.stats.invalid, 1);
     }
 }
+
+// ---- save states (`crate::savestate`) ----
+// Only the architectural state is saved; the host page tables are rebuilt by
+// `after_state_load`.
+crate::savestate::snap_struct!(Mmu { tlb, asid, mode, erl, key, code_flush, fault }
+    skip { rt, wt, kr, kw, ur, uw, ram, spr, code, code_any, tc, tc_used, stats });
+impl Mmu {
+    /// After `load_state` (`tlb`, `asid`, `mode`, `erl`, `key` loaded): rebuild every table
+    /// from scratch for the same RAM / scratchpad.
+    pub(crate) fn after_state_load(&mut self) {
+        let mut m = Mmu::new(self.ram, self.spr);
+        m.tlb = self.tlb;
+        m.asid = self.asid;
+        m.erl = self.erl;
+        m.refill(0, VPAGES as u32);
+        m.mode = self.mode;
+        m.select();
+        m.key = self.key;
+        m.fault = self.fault;
+        m.code_flush = self.code_flush;
+        m.stats = self.stats;
+        *self = m;
+    }
+}

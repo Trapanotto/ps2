@@ -709,3 +709,10 @@ mod tests {
         assert!(!c.dirty);
     }
 }
+
+crate::savestate::snap_struct!(MemCard { raw, dirty_bits, dirty, generation, term, erase_page, write_page, read_idx, stage, stage_len, fresh } skip { unknown });
+impl Default for MemCard {
+    fn default() -> Self {
+        Self::new_blank()
+    }
+}
