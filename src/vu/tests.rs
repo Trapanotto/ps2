@@ -88,6 +88,7 @@ fn load(vu: &mut Vu, at: usize, prog: &[(u32, u32)]) {
         vu.code[a..a + 4].copy_from_slice(&lo.to_le_bytes());
         vu.code[a + 4..a + 8].copy_from_slice(&u.to_le_bytes());
     }
+    vu.note_code_write();
 }
 fn set_qw(vu: &mut Vu, qaddr: usize, v: [u32; 4]) {
     let a = (qaddr * 16) & (vu.data.len() - 1);

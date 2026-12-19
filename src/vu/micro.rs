@@ -31,14 +31,19 @@ pub(crate) enum Stop {
 pub fn run(bus: &mut Bus, n: usize, start: Option<u32>) {
     bus.gs.stats[if n == 0 { crate::gs::STAT_VU0_RUNS } else { crate::gs::STAT_VU1_RUNS }] += 1;
     let fbrst = bus.vu0.fbrst;
-    let (vu, other) = if n == 0 { (&mut bus.vu0, &mut bus.vu1) } else { (&mut bus.vu1, &mut bus.vu0) };
-    let mut ctx = Ctx { other, gs: &mut bus.gs, macro_mode: false, kicked: false };
-    vu.start(start);
     let shift = if n == 0 { 0 } else { 8 };
     let de = fbrst & (4 << shift) != 0;
     let te = fbrst & (8 << shift) != 0;
-    let stop = vu.execute(&mut ctx, MAX_INSTRUCTIONS, de, te);
-    let kicked = ctx.kicked;
+    let (stop, kicked) = if n == 1 && super::jit::active(bus) {
+        bus.vu1.start(start);
+        super::jit::execute(bus, de, te)
+    } else {
+        let (vu, other) = if n == 0 { (&mut bus.vu0, &mut bus.vu1) } else { (&mut bus.vu1, &mut bus.vu0) };
+        let mut ctx = Ctx { other, gs: &mut bus.gs, macro_mode: false, kicked: false };
+        vu.start(start);
+        let stop = vu.execute(&mut ctx, MAX_INSTRUCTIONS, de, te);
+        (stop, ctx.kicked)
+    };
     if kicked {
         bus.sync_gs_irq();
     }
@@ -187,7 +192,6 @@ impl Vu {
 
     /// Execute until the program ends. `de` / `te`: D / T bits enabled.
     pub(crate) fn execute(&mut self, ctx: &mut Ctx, max: u64, de: bool, te: bool) -> Stop {
-        let cmask = (self.code.len() - 1) as u32 & !7;
         let mut end_after = false;
         let mut count = 0u64;
         let mut stop = Stop::Cap;
@@ -196,61 +200,75 @@ impl Vu {
                 break;
             }
             count += 1;
-            self.commit();
-            let cur = (self.pc & cmask) as usize;
-            let lo = u32::from_le_bytes(self.code[cur..cur + 4].try_into().unwrap());
-            let hi = u32::from_le_bytes(self.code[cur + 4..cur + 8].try_into().unwrap());
-
-            let need = self.issue_cycle(hi, lo);
-            if need > self.cycles {
-                self.cycles = need;
-                self.commit();
-            }
-
-            self.pc = self.next_pc & cmask;
-            self.next_pc = (self.pc + 8) & cmask;
-
-            let ibit = hi & 0x8000_0000 != 0;
-            if ibit {
-                self.i = lo;
-            }
-            let up = self.exec_upper(hi);
-            let lw = if ibit { None } else { self.exec_lower(ctx, lo) };
-            let upper_reg = up.write.map(|w| w.0);
-            self.finish_upper(up, false);
-            if let Some(w) = lw {
-                if upper_reg != Some(w.0) {
-                    self.writeback(w, FMAC_LATENCY);
-                }
-            }
-            self.vi_backup_prev = self.vi_backup_cur.take();
-            self.cycles += 1;
-
-            if end_after {
-                stop = Stop::End;
-                self.running = false;
-                break;
-            }
-            if hi & 0x4000_0000 != 0 {
-                end_after = true;
-            }
-            if hi & 0x1000_0000 != 0 && de {
-                self.stopped_d = true;
-                stop = Stop::DBit;
-                self.running = false;
-                break;
-            }
-            if hi & 0x0800_0000 != 0 && te {
-                self.stopped_t = true;
-                stop = Stop::TBit;
-                self.running = false;
+            if let Some(s) = self.step(ctx, de, te, &mut end_after) {
+                stop = s;
                 break;
             }
         }
+        self.finish_run();
+        stop
+    }
+
+    /// End of a run: the unit stops and every pipeline completes.
+    pub(crate) fn finish_run(&mut self) {
         self.running = false;
         self.flush();
         self.tpc = self.pc / 8;
         self.vi_backup_prev = None;
-        stop
+    }
+
+    /// Execute one instruction pair. `end_after`: the previous pair had the E bit (updated
+    /// for the next pair). Returns why the unit stopped after this pair, if it did.
+    #[inline]
+    pub(crate) fn step(&mut self, ctx: &mut Ctx, de: bool, te: bool, end_after: &mut bool) -> Option<Stop> {
+        let cmask = (self.code.len() - 1) as u32 & !7;
+        self.commit();
+        let cur = (self.pc & cmask) as usize;
+        let lo = u32::from_le_bytes(self.code[cur..cur + 4].try_into().unwrap());
+        let hi = u32::from_le_bytes(self.code[cur + 4..cur + 8].try_into().unwrap());
+
+        let need = self.issue_cycle(hi, lo);
+        if need > self.cycles {
+            self.cycles = need;
+            self.commit();
+        }
+
+        self.pc = self.next_pc & cmask;
+        self.next_pc = (self.pc + 8) & cmask;
+
+        let ibit = hi & 0x8000_0000 != 0;
+        if ibit {
+            self.i = lo;
+        }
+        let up = self.exec_upper(hi);
+        let lw = if ibit { None } else { self.exec_lower(ctx, lo) };
+        let upper_reg = up.write.map(|w| w.0);
+        self.finish_upper(up, false);
+        if let Some(w) = lw {
+            if upper_reg != Some(w.0) {
+                self.writeback(w, FMAC_LATENCY);
+            }
+        }
+        self.vi_backup_prev = self.vi_backup_cur.take();
+        self.cycles += 1;
+
+        if *end_after {
+            self.running = false;
+            return Some(Stop::End);
+        }
+        if hi & 0x4000_0000 != 0 {
+            *end_after = true;
+        }
+        if hi & 0x1000_0000 != 0 && de {
+            self.stopped_d = true;
+            self.running = false;
+            return Some(Stop::DBit);
+        }
+        if hi & 0x0800_0000 != 0 && te {
+            self.stopped_t = true;
+            self.running = false;
+            return Some(Stop::TBit);
+        }
+        None
     }
 }
