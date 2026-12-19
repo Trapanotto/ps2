@@ -607,9 +607,13 @@ fn main() {
             }
         }
     }
-    for (n, base) in [(3, 0x1000_B000u32), (4, 0x1000_B400)] {
+    for (n, base) in [(3, 0x1000_B000u32), (4, 0x1000_B400), (5, 0x1000_C000), (6, 0x1000_C400)] {
         let r: Vec<String> = [0, 0x10, 0x20, 0x30].iter().map(|o| format!("{:08x}", sys.bus.dmac.read(base + o))).collect();
         println!("    D{n} chcr/madr/qwc/tadr {}", r.join(" "));
+    }
+    {
+        let s = &sys.bus.sif;
+        println!("    SIF fifo0 {} fifo1 {} words, smflg {:08x} msflg {:08x} ctrl {:08x}", s.fifo0.len(), s.fifo1.len(), s.smflg, s.msflg, s.ctrl);
     }
     if let Some(d) = &sys.bus.iop.cdvd.drive {
         let s = &d.stats;
