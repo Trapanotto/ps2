@@ -77,7 +77,10 @@ bei selbst erstellten Discs ins Browser-Menü zurück; der Schnellstart umgeht d
 - IPU (MPEG-1/2-Videodekodierung: BDEC/IDEC/VDEC/FDEC, IDCT, Farbraumwandlung, DMA-Kanäle 3/4)
   ist implementiert; Spielvideos (PSS) laufen
 - Ton: SPU2 mit beiden Kernen (48 Stimmen, ADPCM, ADSR, Hall, ADMA-Streaming), Ausgabe im Browser über ein AudioWorklet; „Ton aus“ und „Lautstärke“ werden im Browser gespeichert. Der Ton startet mit dem ersten Klick oder Tastendruck auf der Seite
-- Speicherkarten (im Browser gespeichert) und DualShock 2 mit Analogsticks
+- Speicherkarten (im Browser gespeichert) und DualShock 2 mit Analogsticks; der BIOS-Browser
+  zeigt Karte und Disc an und kann leere Karten formatieren (Layout und ECC wie beim echten
+  BIOS). Die MagicGate-Kartenauthentifizierung ist nur nachgebildet (Mechacon bestätigt jeden
+  Schritt, die Karte liefert Nullwerte)
 - Nicht implementiert: MagicGate-Entschlüsselung (KELF)
 - Keine TLB-Emulation
 - Keine kommerziellen Spiele lauffähig; das Projekt ist ein Entwicklungs- und Forschungsstand

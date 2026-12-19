@@ -102,6 +102,26 @@ pub fn page_spare(data: &[u8]) -> [u8; SPARE_SIZE] {
     sp
 }
 
+/// Spare area as earlier versions of this emulator wrote it (inverted ECC with different
+/// column bits, 0xFF padding); only used to recognise and convert such images.
+fn legacy_spare(data: &[u8]) -> [u8; SPARE_SIZE] {
+    let mut sp = [0xFFu8; SPARE_SIZE];
+    for c in 0..4 {
+        let d = &data[c * 128..c * 128 + 128];
+        let (mut col, mut lo, mut hi) = (0u8, 0u8, 0u8);
+        for (i, &b) in d.iter().enumerate() {
+            col ^= b;
+            if parity(b) != 0 {
+                lo ^= i as u8;
+                hi ^= !(i as u8) & 0x7F;
+            }
+        }
+        let cp = [0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0].iter().enumerate().fold(0u8, |a, (k, &m)| a | parity(col & m) << k);
+        sp[c * 3..c * 3 + 3].copy_from_slice(&[!cp, !hi, !lo]);
+    }
+    sp
+}
+
 pub struct MemCard {
     /// `PAGES` x (512 data + 16 spare).
     pub raw: Vec<u8>,
@@ -146,7 +166,19 @@ impl MemCard {
     pub fn from_image(img: &[u8]) -> Option<Self> {
         let mut c = Self::new_blank();
         match img.len() {
-            IMAGE_SIZE => c.raw.copy_from_slice(img),
+            IMAGE_SIZE => {
+                c.raw.copy_from_slice(img);
+                // Images written by earlier versions of this emulator used another ECC
+                // convention (inverted, 0xFF padding): give those pages the BIOS' ECC.
+                for p in 0..PAGES {
+                    let o = p * RAW_PAGE;
+                    let d = &c.raw[o..o + PAGE_SIZE];
+                    if c.raw[o + PAGE_SIZE..o + RAW_PAGE] == legacy_spare(d) && !d.iter().all(|&b| b == 0xFF) {
+                        let sp = page_spare(d);
+                        c.raw[o + PAGE_SIZE..o + RAW_PAGE].copy_from_slice(&sp);
+                    }
+                }
+            }
             DATA_SIZE => {
                 for p in 0..PAGES {
                     let d = &img[p * PAGE_SIZE..(p + 1) * PAGE_SIZE];
@@ -666,6 +698,14 @@ mod tests {
         let c3 = MemCard::from_image(&bare).unwrap();
         assert_eq!(c3.page_spare(0), c.page_spare(0));
         assert!(MemCard::from_image(&bare[..100]).is_none());
+        // images with the old ECC convention are converted, erased pages stay erased
+        let mut old = c.raw.clone();
+        for p in [0usize, 82, 200] {
+            let d = c.page_data(p).to_vec();
+            old[p * RAW_PAGE + PAGE_SIZE..(p + 1) * RAW_PAGE].copy_from_slice(&legacy_spare(&d));
+        }
+        let c4 = MemCard::from_image(&old).unwrap();
+        assert_eq!(c4.raw, c.raw);
         assert!(!c.dirty);
     }
 }
