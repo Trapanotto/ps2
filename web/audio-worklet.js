@@ -10,8 +10,8 @@
 
 const RING = 1 << 17;            // frames (2.7 s at 48 kHz)
 const SRC_RATE = 48000;
-const TARGET_MS = 70;            // fill the adaptation aims at
-const START_MS = 60;             // fill needed to (re)start after an underrun
+const TARGET_MS = 110;           // fill the adaptation aims at
+const START_MS = 90;             // fill needed to (re)start after an underrun
 const MAX_MS = 300;              // above this the backlog is cut back to the target
 const MAX_ADJUST = 0.005;        // +-0.5 % rate adaptation
 const FADE = 240;                // frames for fade in / out (5 ms)
@@ -66,6 +66,9 @@ class Ps2Audio extends AudioWorkletProcessor {
     this.w += n;
     this.received += n;
     this.blocks++;
+    const now = currentTime;
+    if (this.lastBlock) this.maxGap = Math.max(this.maxGap || 0, now - this.lastBlock);
+    this.lastBlock = now;
     if (this.fill() > this.maxFill) {
       // Running ahead (e.g. after a stall of the audio thread): drop the oldest frames.
       const cut = Math.floor(this.fill() - this.target);
@@ -124,9 +127,11 @@ class Ps2Audio extends AudioWorkletProcessor {
         dropped: this.dropped,
         received: this.received,
         blocks: this.blocks,
+        maxGapMs: (this.maxGap || 0) * 1000, // longest pause between two blocks since the last report
         ratio: this.ratio,
         playing: this.playing,
       });
+      this.maxGap = 0;
     }
     return true;
   }

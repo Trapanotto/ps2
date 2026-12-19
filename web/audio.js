@@ -15,6 +15,7 @@ export function setupAudio({ worker, muteBtn, volume, statusEl }) {
   let starting = null;
   let failed = '';
   let stats = null;
+  const history = []; // recent worklet reports (debugging: ps2Audio.history())
   let muted = localStorage.getItem(KEY_MUTED) === '1';
   const saved = Number(localStorage.getItem(KEY_VOLUME));
   volume.value = String(Number.isFinite(saved) && localStorage.getItem(KEY_VOLUME) !== null ? saved : 80);
@@ -69,6 +70,8 @@ export function setupAudio({ worker, muteBtn, volume, statusEl }) {
         node.port.onmessage = (e) => {
           if (e.data.type === 'stats') {
             stats = e.data;
+            history.push(stats);
+            if (history.length > 2400) history.shift();
             show();
           }
         };
@@ -100,5 +103,5 @@ export function setupAudio({ worker, muteBtn, volume, statusEl }) {
     apply();
   });
   show();
-  return { stats: () => stats, context: () => ctx };
+  return { stats: () => stats, history: () => history, context: () => ctx };
 }

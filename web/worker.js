@@ -268,8 +268,10 @@ async function tick() {
     // event loop so the stats timer and incoming messages get a turn.
     slow = performance.now() - t0 > FRAME_MS;
   }
-  // Still behind after the frame budget: drop the backlog instead of spiralling.
-  if (acc >= FRAME_MS) acc %= FRAME_MS;
+  // Still behind after the frame budget: drop the backlog instead of spiralling. After a
+  // single slow frame (yield) the backlog is kept, so emulated time (and the audio stream)
+  // does not fall behind real time; MAX_CATCHUP_MS still bounds it.
+  if (acc >= FRAME_MS && !slow) acc %= FRAME_MS;
 
   timer = setTimeout(tick, slow ? 0 : Math.max(1, Math.ceil(FRAME_MS - acc)));
 }
