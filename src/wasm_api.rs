@@ -84,6 +84,114 @@ pub extern "C" fn ps2_set_pad(buttons: u32) {
     with(|s| s.bus.pad_buttons = buttons as u16);
 }
 
+/// DualShock analog sticks of pad 0 (each 0..255, 128 = centre). Only used in analog mode.
+#[no_mangle]
+pub extern "C" fn ps2_set_pad_analog(lx: u32, ly: u32, rx: u32, ry: u32) {
+    with(|s| s.bus.iop.sio2.set_analog(lx as u8, ly as u8, rx as u8, ry as u8));
+}
+
+/// Connect (1) or disconnect (0) the controller on port 0 / 1 (port 0 is connected by default).
+#[no_mangle]
+pub extern "C" fn ps2_pad_connect(port: u32, on: u32) {
+    with(|s| {
+        if let Some(p) = s.bus.iop.sio2.pads.get_mut(port as usize) {
+            p.connected = on != 0;
+        }
+    });
+}
+
+/// Motor state requested by the game for the pad on `port`: bit 0..7 small motor (0 / 255),
+/// bit 8..15 large motor (0..255).
+#[no_mangle]
+pub extern "C" fn ps2_pad_rumble(port: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.pads.get(port as usize).map_or(0, |p| p.rumble[0] as u32 | (p.rumble[1] as u32) << 8))
+}
+
+// ---- memory cards (see iop/mcd.rs). Slot 0 / 1. -------------------------------------------
+
+/// Insert a card made from an image (raw `.ps2`, 8,650,752 bytes, or a bare 8 MiB image).
+/// Returns 0, or -1 if the image is not a card image.
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ps2_mc_insert(slot: u32, ptr: *const u8, len: usize) -> i32 {
+    let data = std::slice::from_raw_parts(ptr, len);
+    with(|s| match (s.bus.iop.sio2.cards.get_mut(slot as usize), crate::iop::mcd::MemCard::from_image(data)) {
+        (Some(c), Some(card)) => {
+            *c = Some(Box::new(card));
+            0
+        }
+        _ => -1,
+    })
+}
+
+/// Insert a new card: formatted (1) or blank / unformatted (0).
+#[no_mangle]
+pub extern "C" fn ps2_mc_new(slot: u32, formatted: u32) {
+    with(|s| {
+        if let Some(c) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            *c = Some(Box::new(if formatted != 0 {
+                crate::iop::mcd::MemCard::new_formatted()
+            } else {
+                crate::iop::mcd::MemCard::new_blank()
+            }));
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_eject(slot: u32) {
+    with(|s| {
+        if let Some(c) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            *c = None;
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_present(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).is_some_and(|c| c.is_some()) as u32)
+}
+
+/// Pointer to the raw card image (`ps2_mc_size` bytes); valid until the card is replaced or the
+/// machine is re-created. Null if the slot is empty.
+#[no_mangle]
+pub extern "C" fn ps2_mc_ptr(slot: u32) -> *const u8 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(std::ptr::null(), |c| c.raw.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_size(slot: u32) -> usize {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(0, |c| c.raw.len()))
+}
+
+/// 1 if the card was written since the last `ps2_mc_clear_dirty`.
+#[no_mangle]
+pub extern "C" fn ps2_mc_dirty(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).is_some_and(|c| c.dirty) as u32)
+}
+
+/// Modification counter (wraps); changes with every erase / write.
+#[no_mangle]
+pub extern "C" fn ps2_mc_generation(slot: u32) -> u32 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(0, |c| c.generation))
+}
+
+/// Bitmap (one bit per 528-byte page, 2048 bytes) of the pages changed since the last clear.
+#[no_mangle]
+pub extern "C" fn ps2_mc_dirty_pages_ptr(slot: u32) -> *const u8 {
+    with(|s| s.bus.iop.sio2.cards.get(slot as usize).and_then(|c| c.as_ref()).map_or(std::ptr::null(), |c| c.dirty_bits.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn ps2_mc_clear_dirty(slot: u32) {
+    with(|s| {
+        if let Some(Some(c)) = s.bus.iop.sio2.cards.get_mut(slot as usize) {
+            c.clear_dirty();
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "C" fn ps2_tty_ptr() -> *const u8 {
     with(|s| s.bus.tty.as_ptr())

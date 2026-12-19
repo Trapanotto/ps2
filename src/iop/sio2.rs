@@ -360,4 +360,60 @@ mod tests {
         assert_eq!(read(&mut bus, 0x1F80_1044, 4) & 5, 5);
         assert_eq!(read(&mut bus, 0x1F80_1040, 1), 0xFF);
     }
+
+    #[test]
+    fn libpad_init_sequence_enables_analog_and_pressure() {
+        let mut bus = Bus::new();
+        bus.pad_buttons = 1 << 14; // Cross
+        bus.iop.sio2.set_analog(10, 20, 30, 40);
+        // enter config, query model, set analog + lock, vibration map, pressure mask, exit
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x45, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 3, 2, 0, 2, 1, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 3, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x4D, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(r[3..], [0, 1, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let r = run(&mut bus, 0, &[0x01, 0x4F, 0, 0xFF, 0xFF, 3, 0, 0, 0]);
+        assert_eq!(r[1], 0xF3);
+        run(&mut bus, 0, &[0x01, 0x43, 0, 0, 0, 0, 0, 0, 0]);
+        // 0x79 poll: 18 data bytes, sticks rx ry lx ly, pressure from the digital state
+        let mut cmd = vec![0x01, 0x42, 0, 0x01, 0xFF];
+        cmd.resize(21, 0);
+        let r = run(&mut bus, 0, &cmd);
+        assert_eq!(&r[..3], &[0xFF, 0x79, 0x5A]);
+        assert_eq!(&r[3..5], &[0xFF, 0xBF]);
+        assert_eq!(&r[5..9], &[30, 40, 10, 20]);
+        assert_eq!(r[9 + 6], 0xFF); // cross pressure
+        assert_eq!(r[9 + 4], 0x00); // triangle pressure
+        // vibration: small motor on, large motor 0xFF
+        assert_eq!(bus.iop.sio2.pads[0].rumble, [0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn analog_mode_without_pressure_and_port1() {
+        let mut bus = Bus::new();
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x43, 0, 0, 0, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x42, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[1], 0x73);
+        assert_eq!(&r[5..9], &[0x80; 4]);
+        // port 1 is unconnected until enabled
+        assert_eq!(run(&mut bus, 1, &[0x01, 0x42, 0, 0, 0]), vec![0xFF; 5]);
+        bus.iop.sio2.pads[1].connected = true;
+        assert_eq!(run(&mut bus, 1, &[0x01, 0x42, 0, 0, 0])[1], 0x41);
+    }
+
+    #[test]
+    fn memory_card_via_sio2_ports() {
+        let mut bus = Bus::new();
+        // no card: not present
+        assert_eq!(run(&mut bus, 2, &[0x81, 0x11, 0, 0]), vec![0xFF; 4]);
+        assert_eq!(read(&mut bus, 0x1F80_826C, 4), RECV1_NONE);
+        bus.iop.sio2.cards[0] = Some(Box::new(MemCard::new_formatted()));
+        // card slots 0/1 appear as SIO2 ports 2/3
+        assert_eq!(run(&mut bus, 2, &[0x81, 0x11, 0, 0]), vec![0xFF, 0, 0x2B, 0x55]);
+        assert_eq!(read(&mut bus, 0x1F80_826C, 4), RECV1_OK);
+        assert_eq!(run(&mut bus, 3, &[0x81, 0x11, 0, 0]), vec![0xFF; 4]);
+    }
 }

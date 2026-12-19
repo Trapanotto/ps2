@@ -26,6 +26,7 @@
 
 import { createJitHost } from './jit.js';
 import { createGpuRenderer } from './gpu.js';
+import { createMemcardHost } from './memcard.js';
 
 const CYCLES_PER_SECOND = 294912000;
 const FRAME_MS = 1000 / 59.94;
@@ -42,6 +43,7 @@ let iopDecoder = new TextDecoder('utf-8');
 const queue = [];
 
 let ex = null;            // wasm exports (memory, ps2_*)
+const memcards = createMemcardHost({ getEx: () => ex, post }); // memory cards (web/memcard.js)
 let ready = false;
 let initFailed = false;
 let statsTimer = null;
@@ -451,6 +453,7 @@ function boot() {
   stopLoop();
   hasProgram = false;
   errored = false;
+  memcards.beforeBoot();
   ex.ps2_init();
   if (gpuActive) ex.ps2_gpu_enable(1);
   ex.ps2_set_pad(pad);
@@ -473,6 +476,7 @@ function boot() {
 
   if (image === null) {
     post({ type: 'log', text: 'Maschine zurückgesetzt. Kein Programm geladen.\n' });
+    memcards.afterBoot();
     return;
   }
 
@@ -490,6 +494,7 @@ function boot() {
     hasProgram = true;
     post({ type: 'loaded', kind: 'bios', ok: true, size: image.bytes.length });
   }
+  memcards.afterBoot();
   ensureLoop();
 }
 
@@ -615,7 +620,7 @@ function handle(msg) {
       }
       break;
     default:
-      post({ type: 'log', text: `[worker] Unbekannter Befehl: ${msg.type}\n` });
+      if (!memcards.handle(msg)) post({ type: 'log', text: `[worker] Unbekannter Befehl: ${msg.type}\n` });
   }
 }
 
@@ -638,6 +643,9 @@ self.onmessage = (ev) => {
   }
   ready = true;
   post({ type: 'ready' });
-  statsTimer = setInterval(sendStats, STATS_INTERVAL_MS);
+  statsTimer = setInterval(() => {
+    sendStats();
+    memcards.tick();
+  }, STATS_INTERVAL_MS);
   for (const msg of queue.splice(0)) handle(msg);
 })();

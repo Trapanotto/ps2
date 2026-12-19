@@ -1,5 +1,7 @@
 // UI logic on the main thread. The emulator core runs in worker.js.
 
+import { initMemcardUI } from './memcard.js';
+
 const LOG_MAX_LINES = 2000;
 
 const ELF_EXT = /\.elf$/i;
@@ -45,6 +47,7 @@ let buttons = 0;
 
 const worker = new Worker('./worker.js', { type: 'module' });
 worker.onmessage = (ev) => onWorkerMessage(ev.data);
+const memcardUI = initMemcardUI(worker); // memory card panel (web/memcard.js)
 worker.onerror = (ev) => appendLog(`[fehler] Worker: ${ev.message || 'unbekannter Fehler'}\n`);
 
 // Renderer: ?renderer=software|webgpu forces one, default (auto) prefers WebGPU. The WebGPU
@@ -180,7 +183,7 @@ function onWorkerMessage(msg) {
       appendLog(`\n[fehler] ${msg.message}\n`);
       break;
     default:
-      appendLog(`[worker] unbekannte Nachricht: ${msg.type}\n`);
+      if (!memcardUI.onMessage(msg)) appendLog(`[worker] unbekannte Nachricht: ${msg.type}\n`);
   }
 }
 
