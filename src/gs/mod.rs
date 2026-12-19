@@ -469,7 +469,7 @@ crate::savestate::snap_struct!(Gs {
     rgba, q, s, t, u, v, fog, prmodecont, prmode, texclut, scanmsk, texa, fogcol, dimx, dthe, colclamp,
     pabe, bitbltbuf, trxpos, trxreg, trxdir, ctx, vq, vcount, clut, cbp0, cbp1, pal, pal_valid, pal_key,
     weave_buf, weave_key
-} skip { stats, prof, rec, generic_only, texcache, gpu, tri_reference, draw_cache, tri_bufs } skip_test { use_ref });
+} skip { stats, prof, rec, generic_only, texcache, gpu, tri_reference, draw_cache, tri_bufs, remote } skip_test { use_ref });
 crate::savestate::snap_struct!(Context { xyoffset, tex0, clamp, tex1, miptbp1, miptbp2, scissor, alpha, test, fba, frame, zbuf });
 crate::savestate::snap_struct!(GifPath { nloop, flg, nreg, regs, reg_idx, q });
 crate::savestate::snap_struct!(Vertex { x, y, z, f, rgba, q, s, t, u, v });

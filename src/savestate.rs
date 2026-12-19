@@ -435,7 +435,7 @@ snap_struct!(crate::ee::Ee {
     gpr, pc, next_pc, hi, lo, sa, cop0, pcr, pcr_count, fpr, facc, fcr31, in_delay_slot, branch_pending, halted,
     cur_pc, blk_limit, blk_hard, blk_target, count_base, io_impure, blk_cont, iop_sync, trap_lo,
     trap_len
-} skip { block_max, idle_skip, blocks, probe, probing, stats, hot, sample, hard_hist, io_hist, jit, jio });
+} skip { block_max, idle_skip, blocks, probe, probing, stats, hot, sample, hard_hist, io_hist, jit, jio, float_accurate });
 
 snap_struct!(crate::ee::tlb::Tlb { mask, hi, lo0, lo1, g });
 snap_struct!(crate::ee::tlb::Fault { code, tlb, refill, vaddr });
@@ -449,7 +449,7 @@ snap_struct!(crate::vu::Vu {
     id, code, data, vf, vi, acc, q, p, i, r, mac, status, clip, pc, tpc, cmsar, fbrst, running,
     stopped_d, stopped_t, top, itop, cycles, xgkick_addr, next_pc, flag_pipe, q_pending, p_pending,
     vf_ready, vi_backup_prev, vi_backup_cur, code_gen
-} skip { jit });
+} skip { jit, float_accurate });
 snap_struct!(crate::vu::FlagEntry { ready, mac, clip });
 
 snap_struct!(crate::ipu::csc::Thresholds { th0, th1 });
