@@ -24,6 +24,8 @@ pub enum Event {
     Sio2(u8),
     /// VIF `n` (0/1).
     Vif(u8),
+    /// IPU command end (`ipu::on_event`).
+    Ipu,
 }
 
 pub struct Scheduler {

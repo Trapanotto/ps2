@@ -72,7 +72,10 @@ bei selbst erstellten Discs ins Browser-Menü zurück; der Schnellstart umgeht d
 ## Aktueller Stand / Grenzen
 
 - ELF-Dateien laufen über den HLE-Kernel; mit BIOS-Abbild bootet das echte BIOS (auch von Disc)
-- Nicht oder nur teilweise implementiert: SPU2, IPU, MagicGate-Entschlüsselung (KELF)
+- IPU (MPEG-1/2-Videodekodierung: BDEC/IDEC/VDEC/FDEC, IDCT, Farbraumwandlung, DMA-Kanäle 3/4)
+  ist implementiert; Spielvideos (PSS) laufen
+- SPU2 nur auf Registerebene (AutoDMA läuft im Wiedergabetakt von 48 kHz, aber keine
+  Tonausgabe); MagicGate-Entschlüsselung (KELF) fehlt
 - Keine TLB-Emulation
 - Keine kommerziellen Spiele lauffähig; das Projekt ist ein Entwicklungs- und Forschungsstand
 

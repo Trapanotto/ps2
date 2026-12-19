@@ -119,7 +119,8 @@ pub(crate) fn is_io(p: u32) -> bool {
 #[inline]
 pub(crate) fn io_is_idle_safe(p: u32) -> bool {
     matches!(p,
-        0x1000_3000..=0x1000_3FFF       // GIF / VIF0 / VIF1 registers
+        0x1000_2000..=0x1000_203F       // IPU registers (FIFOs excluded)
+        | 0x1000_3000..=0x1000_3FFF     // GIF / VIF0 / VIF1 registers
         | 0x1000_8000..=0x1000_EFFF     // DMAC channels
         | 0x1000_F000 | 0x1000_F010     // INTC
         | 0x1000_F200..=0x1000_F24F     // SIF (IOP-driven: idle skips are chunked)

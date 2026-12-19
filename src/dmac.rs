@@ -6,8 +6,9 @@
 //! Channels: 0 VIF0, 1 VIF1, 2 GIF, 3 fromIPU, 4 toIPU, 5 SIF0, 6 SIF1, 7 SIF2, 8 fromSPR, 9 toSPR.
 //!
 //! Known gaps: interleave mode is treated as normal; MFIFO, stall control, SQWC skipping and the
-//! ring buffer are not implemented; IPU/SIF2 channels only consume data (SIF0/SIF1 go through
-//! the FIFOs in `sif.rs`, see `sif0_progress`); VIF chain mode supports TTE; fromSPR chain mode
+//! ring buffer are not implemented; the SIF2 channel only consumes data (SIF0/SIF1 go through
+//! the FIFOs in `sif.rs`, see `sif0_progress`; toIPU / fromIPU are paced by the IPU, see
+//! `to_ipu_pull` / `from_ipu_drain`, fromIPU in normal mode only); VIF chain mode supports TTE; fromSPR chain mode
 //! is approximate (tags read from the scratchpad at TADR, ID 0 and 7 end the chain, destination is
 //! the tag ADDR, data comes sequentially from SADR); END tags leave TADR after the data.
 
@@ -132,6 +133,13 @@ impl Dmac {
                     if val & CHCR_STR != 0 && ch.chcr & CHCR_STR == 0 {
                         ch.tag_end = false;
                         ch.moved = 0;
+                        // Source chain resumed with QWC > 0: the transfer continues under the
+                        // tag held in CHCR[31:16], so a refe / end tag (or an IRQ tag with
+                        // TIE) ends the chain once QWC reaches 0 instead of reading TADR.
+                        if (val >> 2) & 3 == 1 && ch.qwc > 0 && matches!(c, 0 | 1 | 2 | 4 | 6 | 9) {
+                            let id = (val >> 28) & 7;
+                            ch.tag_end = id == 0 || id == 7 || (val >> 31 != 0 && val & CHCR_TIE != 0);
+                        }
                     }
                     ch.chcr = val;
                 }
@@ -240,6 +248,11 @@ pub fn service(bus: &mut Bus) {
             sif0_progress(bus);
             continue;
         }
+        if c == CH_FROM_IPU || c == CH_TO_IPU {
+            // Paced by the IPU (`to_ipu_pull`, `from_ipu_drain`).
+            crate::ipu::run(bus);
+            continue;
+        }
         let qw = run_channel(bus, c);
         if c == CH_VIF1 && bus.dmac.chans[c].chcr & CHCR_DIR == 0 && bus.dmac.chans[c].qwc != 0 {
             // VIF1 -> memory waits for GS local->host data (`vif::after_slice` retries).
@@ -320,6 +333,141 @@ pub fn sif0_progress(bus: &mut Bus) -> bool {
     }
 }
 
+/// The channel's last data moved: STR clears at `at` (`Event::Dmac`).
+fn complete_at(bus: &mut Bus, c: usize, at: u64) {
+    bus.dmac.chans[c].busy = true;
+    bus.sched.schedule_at(Event::Dmac(c as u8), at);
+}
+
+#[inline]
+fn chan_active(bus: &Bus, c: usize) -> bool {
+    let ch = &bus.dmac.chans[c];
+    ch.chcr & CHCR_STR != 0 && !ch.busy && bus.dmac.can_run()
+}
+
+/// toIPU (channel 4): move up to `n` quadwords from memory into the IPU input buffer
+/// (normal or source chain mode). The channel completes once its last quadword moved.
+/// Returns the number of quadwords moved.
+pub(crate) fn to_ipu_pull(bus: &mut Bus, n: usize) -> usize {
+    let c = CH_TO_IPU;
+    let mut moved = 0;
+    let mut buf = std::mem::take(&mut bus.dmac.scratch);
+    let mut tags = 0;
+    while chan_active(bus, c) {
+        let chain = (bus.dmac.chans[c].chcr >> 2) & 3 == 1;
+        if bus.dmac.chans[c].qwc == 0 {
+            if !chain || bus.dmac.chans[c].tag_end || tags >= MAX_TAGS_PER_SERVICE {
+                let t = crate::ipu::dma_time(bus);
+                complete_at(bus, c, t);
+                break;
+            }
+            ipu_tag(bus);
+            tags += 1;
+            continue;
+        }
+        if moved >= n {
+            break;
+        }
+        let ch = &mut bus.dmac.chans[c];
+        let k = (ch.qwc as usize).min(n - moved);
+        read_mem(&bus.ram, &bus.scratchpad, ch.madr, k * 16, &mut buf);
+        ch.madr = ch.madr.wrapping_add(k as u32 * 16);
+        ch.qwc -= k as u32;
+        moved += k;
+        bus.ipu.inbuf.extend_from_slice(&buf);
+    }
+    bus.dmac.scratch = buf;
+    bus.ipu.stats.pulled_qw += moved as u64;
+    moved
+}
+
+/// toIPU source chain: read the next tag at TADR (same tag rules as `run_chain`).
+fn ipu_tag(bus: &mut Bus) {
+    let c = CH_TO_IPU;
+    let mut tag_buf = Vec::with_capacity(16);
+    read_mem(&bus.ram, &bus.scratchpad, bus.dmac.chans[c].tadr, 16, &mut tag_buf);
+    let tag = u64::from_le_bytes(tag_buf[..8].try_into().unwrap());
+    let ch = &mut bus.dmac.chans[c];
+    let qwc = (tag & 0xFFFF) as u32;
+    let id = ((tag >> 28) & 7) as u32;
+    let irq = tag >> 31 & 1 != 0;
+    let addr = ((tag >> 32) as u32) & 0xFFFF_FFF0;
+    ch.chcr = (ch.chcr & 0xFFFF) | (tag as u32 & 0xFFFF_0000);
+    ch.qwc = qwc;
+    let next = ch.tadr.wrapping_add(16);
+    match id {
+        0 => {
+            ch.madr = addr;
+            ch.tadr = next;
+            ch.tag_end = true;
+        }
+        3 | 4 => {
+            ch.madr = addr;
+            ch.tadr = next;
+        }
+        2 => {
+            ch.madr = next;
+            ch.tadr = addr;
+        }
+        5 => {
+            ch.madr = next;
+            let ret = next.wrapping_add(qwc * 16);
+            let asp = (ch.chcr >> 4) & 3;
+            match asp {
+                0 => ch.asr0 = ret,
+                1 => ch.asr1 = ret,
+                _ => {}
+            }
+            if asp < 2 {
+                ch.chcr = (ch.chcr & !0x30) | ((asp + 1) << 4);
+            }
+            ch.tadr = addr;
+        }
+        6 => {
+            ch.madr = next;
+            let asp = (ch.chcr >> 4) & 3;
+            if asp == 0 {
+                ch.tadr = next.wrapping_add(qwc * 16);
+                ch.tag_end = true;
+            } else {
+                ch.tadr = if asp == 1 { ch.asr0 } else { ch.asr1 };
+                ch.chcr = (ch.chcr & !0x30) | ((asp - 1) << 4);
+            }
+        }
+        _ => {
+            // cnt (1) / end (7): data follows the tag.
+            ch.madr = next;
+            ch.tadr = next.wrapping_add(qwc * 16);
+            if id == 7 {
+                ch.tag_end = true;
+            }
+        }
+    }
+    if irq && ch.chcr & CHCR_TIE != 0 {
+        ch.tag_end = true;
+    }
+}
+
+/// fromIPU (channel 3, normal mode): move IPU output quadwords to memory while the channel
+/// runs; it completes when QWC reaches 0.
+pub(crate) fn from_ipu_drain(bus: &mut Bus) {
+    let c = CH_FROM_IPU;
+    while chan_active(bus, c) && bus.dmac.chans[c].qwc > 0 {
+        let Some(q) = bus.ipu.outq.pop_front() else { break };
+        let ch = &mut bus.dmac.chans[c];
+        let madr = ch.madr;
+        ch.madr = madr.wrapping_add(16);
+        ch.qwc -= 1;
+        let done = ch.qwc == 0;
+        write_mem(&mut bus.ram, &mut bus.scratchpad, madr, &q.to_le_bytes());
+        bus.code.note_write_range(madr, 16);
+        if done {
+            let t = crate::ipu::dma_time(bus);
+            complete_at(bus, c, t);
+        }
+    }
+}
+
 /// `Event::Dmac(ch)` fired (transfer completion timing).
 pub fn on_event(bus: &mut Bus, ch: u8) {
     let c = ch as usize;
@@ -341,12 +489,6 @@ fn run_channel(bus: &mut Bus, c: usize) -> u64 {
     let t = bus.gs.prof.start();
 
     match c {
-        // Channels whose data flows towards memory from a device we do not model.
-        CH_FROM_IPU => {
-            total = ch.qwc as u64;
-            ch.madr = ch.madr.wrapping_add(ch.qwc * 16);
-            ch.qwc = 0;
-        }
         CH_VIF1 if ch.chcr & CHCR_DIR == 0 => {
             // GS local->host data through the VIF1 FIFO; the rest waits for more data.
             let n = ch.qwc.min(bus.gs.download_available());
@@ -416,7 +558,7 @@ fn transfer(bus: &mut Bus, c: usize, ch: &mut Chan, qwc: u32, buf: &mut Vec<u8>)
                 f.push_back(u32::from_le_bytes(w.try_into().unwrap()));
             }
         }
-        // toIPU/SIF2: data is consumed (nothing is forwarded yet).
+        // SIF2: data is consumed (nothing is forwarded yet).
         _ => {}
     }
 }

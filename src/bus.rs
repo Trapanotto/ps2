@@ -45,6 +45,7 @@ pub struct Bus {
     pub vif: [vif::Vif; 2],
     pub vu0: crate::vu::Vu,
     pub vu1: crate::vu::Vu,
+    pub ipu: crate::ipu::Ipu,
     /// Bytes written to the EE SIO TX register / HLE stdout.
     pub tty: Vec<u8>,
     /// Digital pad state, active-high, DualShock bit order (bit0 = Select ... bit15 = Square).
@@ -115,6 +116,7 @@ impl Bus {
             vif: [vif::Vif::new(), vif::Vif::new()],
             vu0: crate::vu::Vu::new(0),
             vu1: crate::vu::Vu::new(1),
+            ipu: crate::ipu::Ipu::new(),
             tty: Vec::new(),
             pad_buttons: 0,
             io_misc: HashMap::new(),
@@ -269,6 +271,12 @@ impl Bus {
         if p == 0x1000_5000 {
             return vif::read_fifo(self, 1);
         }
+        if p == crate::ipu::IPU_OUT_FIFO {
+            if self.code.probe {
+                self.code.probe_dirty = true;
+            }
+            return crate::ipu::read_out_fifo(self);
+        }
         self.read_phys64(p) as u128 | (self.read_phys64(p.wrapping_add(8)) as u128) << 64
     }
 
@@ -357,6 +365,7 @@ impl Bus {
         match p {
             0x1000_4000 => vif::write_fifo(self, 0, val),
             0x1000_5000 => vif::write_fifo(self, 1, val),
+            crate::ipu::IPU_IN_FIFO => crate::ipu::write_in_fifo(self, val),
             // GIF FIFO
             0x1000_6000 => {
                 self.gif.write_fifo(&mut self.gs, val);
@@ -421,12 +430,13 @@ impl Bus {
         }
         match p {
             0x1000_0000..=0x1000_1FFF => self.timers.read(p, self.sched.now()),
+            0x1000_2000..=0x1000_203F => crate::ipu::read32(self, p),
             0x1000_3000..=0x1000_37FF => self.gif.read(p),
             0x1000_3800..=0x1000_3BFF => vif::read(self, 0, p),
             0x1000_3C00..=0x1000_3FFF => vif::read(self, 1, p),
             0x1000_F200..=0x1000_F2FF => sif::ee_read(self, p),
             0x1000_8000..=0x1000_EFFF | 0x1000_F520 | 0x1000_F590 => self.dmac.read(p),
-            0x1000_F000 | 0x1000_F010 => self.intc.read(p),
+            0x1000_F000 | 0x1000_F010 => self.intc.read_at(p, self.sched.now()),
             0x1000_F410 | 0x1000_F430 => 0,
             0x1000_F440 => {
                 if (self.mch_ricm >> 6) & 0xF == 0 {
@@ -463,11 +473,24 @@ impl Bus {
         self.iop_epoch = self.iop_epoch.wrapping_add(1);
         match p {
             0x1000_0000..=0x1000_1FFF => self.timers.write(p, val, &mut self.sched),
+            0x1000_2000..=0x1000_203F => crate::ipu::write32(self, p, val),
             0x1000_3000..=0x1000_37FF => self.gif.write(p, val),
             0x1000_3800..=0x1000_3BFF => vif::write(self, 0, p, val),
             0x1000_3C00..=0x1000_3FFF => vif::write(self, 1, p, val),
             0x1000_F200..=0x1000_F2FF => sif::ee_write(self, p, val),
             0x1000_8000..=0x1000_EFFF | 0x1000_F520 | 0x1000_F590 => {
+                if self.ipu.trace && (p == 0x1000_B000 || p == 0x1000_B400) {
+                    let b = p;
+                    println!(
+                        "[ipu] t={} D{} chcr={val:08x} madr={:08x} qwc={:x} tadr={:08x} (block {:08x})",
+                        self.sched.now(),
+                        if p == 0x1000_B000 { 3 } else { 4 },
+                        self.dmac.read(b + 0x10),
+                        self.dmac.read(b + 0x20),
+                        self.dmac.read(b + 0x30),
+                        crate::ee::block::PROF_PC.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
                 self.dmac.write(p, val);
                 dmac::service(self);
             }

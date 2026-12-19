@@ -13,6 +13,7 @@ pub mod gif;
 pub mod gs;
 pub mod hle;
 pub mod intc;
+pub mod ipu;
 pub mod iop;
 pub mod scheduler;
 pub mod system;

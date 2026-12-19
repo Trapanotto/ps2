@@ -418,6 +418,8 @@ pub static RPC_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// Logs a SIF command packet that has just landed at IOP address `p` (SIF1) or EE address
 /// `p` (SIF0): header {psize|dsize<<8, dest, cid, opt} and the RPC fields.
+static LAST_RECV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn trace_packet(bus: &Bus, p: u32, dir: &str) {
     let w: Vec<u32> = (0..14)
         .map(|i| {
@@ -447,10 +449,16 @@ pub fn trace_packet(bus: &Bus, p: u32, dir: &str) {
     let detail = match cid {
         0x8000_0009 => format!("sid {:08x} client {:08x}", w[8], w[7]),
         0x8000_000A => {
+            LAST_RECV.store(w[10], std::sync::atomic::Ordering::Relaxed);
             let data: Vec<u32> = if dir == "EE->IOP" { (0..(w[9].min(32) + 3) / 4).map(|i| bus.iop_peek32(w[1] + 4 * i)).collect() } else { vec![] };
             format!("fno {} send {} recv {:08x}/{} server {:08x} data@{:08x} {:08x?}", w[8] as i32, w[9], w[10], w[11], w[13], w[1], data)
         }
-        0x8000_0008 => format!("for cid {:08x} client {:08x} server {:08x}", w[8], w[7], w[9]),
+        0x8000_0008 => {
+            // The client's receive buffer (SifRpcClientData: rbuf at +0x14 of the header... as
+            // recorded by the last call; diagnostics only).
+            let r = LAST_RECV.load(std::sync::atomic::Ordering::Relaxed);
+            format!("for cid {:08x} client {:08x} server {:08x} recv[0..2] {:08x} {:08x}", w[8], w[7], w[9], bus.peek32(r), bus.peek32(r + 4))
+        }
         _ => format!("{:08x?}", &w[3..8]),
     };
     eprintln!("[sifcmd] t={} {dir} {name} {detail}", bus.sched.now());

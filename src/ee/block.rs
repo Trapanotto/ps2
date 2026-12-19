@@ -1439,6 +1439,12 @@ impl Ee {
         let stop = lim.min(start.saturating_add(budget)).min(start + MAX_SKIP);
         // Polling-loop parking is a Block-mode feature (not in BlockExact).
         let park_ok = idle_cap > 0 && self.idle_skip && !bus.hle.enabled;
+        // Fast-forwards never cover the cycles in which an INTC_STAT load already sees the
+        // next vblank edge (`Intc::read_at`): skipped iterations must read what stepping reads.
+        let idle_cap = match bus.intc.peek_from() {
+            Some(pf) if pf > start => idle_cap.min(pf - start),
+            _ => idle_cap,
+        };
         self.count_base = start;
         let mut arena = std::mem::take(&mut self.blocks.arena);
         let mut now = start;

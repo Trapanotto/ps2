@@ -145,6 +145,20 @@ impl Ee {
 
     #[cold]
     fn exception_vec(&mut self, bus: &mut Bus, code: u32, op: u32, refill: bool) -> u32 {
+        if code == exc::SYS {
+            let from = SYSCALL_TRACE.load(std::sync::atomic::Ordering::Relaxed);
+            if from != 0 && bus.sched.now() >= from {
+                eprintln!(
+                    "[sys] t={} #{} pc={:08x} ra={:08x} a0={:08x} a1={:08x}",
+                    bus.sched.now(),
+                    self.gpr[3] as u32 as i32,
+                    self.cur_pc,
+                    self.gpr[31] as u32,
+                    self.gpr[4] as u32,
+                    self.gpr[5] as u32
+                );
+            }
+        }
         if bus.hle.enabled {
             let what = match code {
                 exc::MOD => "TLB modified (store to a read-only page)",
@@ -372,6 +386,38 @@ impl Ee {
             if bus.mmu.code_flush {
                 super::block::soft_exit(self);
             }
+        }
+    }
+}
+
+/// Diagnostics: print every SYSCALL exception from this EE cycle on (0 = off).
+pub static SYSCALL_TRACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostics (step mode only): print v0/a0..a3/ra whenever the EE reaches one of these pcs.
+pub static WATCH_PCS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// Step-mode hook for `WATCH_PCS`.
+#[inline]
+pub fn watch(ee: &super::Ee, bus: &Bus) {
+    let pc = ee.pc;
+    for w in &WATCH_PCS {
+        let v = w.load(std::sync::atomic::Ordering::Relaxed);
+        if v == 0 {
+            break;
+        }
+        if v == pc {
+            eprintln!(
+                "[watch] t={} pc={pc:08x} v0={:08x} v1={:08x} a0={:08x} a1={:08x} a2={:08x} a3={:08x} s0={:08x} ra={:08x}",
+                bus.sched.now(),
+                ee.gpr[2] as u32,
+                ee.gpr[3] as u32,
+                ee.gpr[4] as u32,
+                ee.gpr[5] as u32,
+                ee.gpr[6] as u32,
+                ee.gpr[7] as u32,
+                ee.gpr[16] as u32,
+                ee.gpr[31] as u32
+            );
         }
     }
 }

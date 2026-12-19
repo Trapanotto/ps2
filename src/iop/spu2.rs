@@ -27,11 +27,13 @@ pub struct Spu2 {
     pub sram: Vec<u8>,
     /// IRQ flag per core (reported in STATX bit 6).
     pub irq_flag: [bool; 2],
+    /// Diagnostics: reads/writes per register (index offset >> 1), and the last value written.
+    pub acc: Vec<[u32; 3]>,
 }
 
 impl Default for Spu2 {
     fn default() -> Self {
-        Self { regs: vec![0; 0x400], sram: vec![0; SRAM_SIZE], irq_flag: [false; 2] }
+        Self { regs: vec![0; 0x400], sram: vec![0; SRAM_SIZE], irq_flag: [false; 2], acc: vec![[0; 3]; 0x400] }
     }
 }
 
@@ -83,6 +85,7 @@ pub fn read16(bus: &mut Bus, addr: u32) -> u16 {
     let Some((core, rel)) = locate(addr) else { return 0 };
     let s = &mut bus.iop.spu2;
     let off = core * 0x400 + rel;
+    s.acc[off >> 1][0] += 1;
     // The shared area (0x760..0x7FF) is plain storage and never collides with these.
     match rel {
         R_STATX => return STATX_READY | if s.irq_flag[core] { STATX_IRQ } else { 0 },
@@ -95,6 +98,11 @@ pub fn read16(bus: &mut Bus, addr: u32) -> u16 {
 pub fn write16(bus: &mut Bus, addr: u32, val: u16) {
     let Some((core, rel)) = locate(addr) else { return };
     let off = core * 0x400 + rel;
+    {
+        let a = &mut bus.iop.spu2.acc[off >> 1];
+        a[1] += 1;
+        a[2] = val as u32;
+    }
     match rel {
         R_XFER => {
             let hit = bus.iop.spu2.write_word(core, val);
@@ -112,6 +120,11 @@ pub fn write16(bus: &mut Bus, addr: u32, val: u16) {
         R_STATX | 0x340 | 0x342 => {}
         _ => bus.iop.spu2.regs[off >> 1] = val,
     }
+}
+
+/// AutoDMA (ADMAS bit 0 for core 0, bit 1 for core 1) is enabled on `core`.
+pub fn adma_active(bus: &Bus, core: usize) -> bool {
+    bus.iop.spu2.reg(core, R_ADMAS) & (1 << core) != 0
 }
 
 /// IOP DMA channel 4 (core 0) / 7 (core 1), RAM -> SPU2.

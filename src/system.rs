@@ -134,7 +134,7 @@ pub struct SysProf {
     /// EE run calls, IOP catch-up calls, events by kind (`Event` discriminant order).
     pub ee_calls: u64,
     pub iop_calls: u64,
-    pub events: [u64; 11],
+    pub events: [u64; 12],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,6 +183,7 @@ fn event_index(ev: Event) -> usize {
         Event::Spu2(_) => 8,
         Event::Sio2(_) => 9,
         Event::Vif(_) => 10,
+        Event::Ipu => 11,
     }
 }
 
@@ -323,7 +324,10 @@ impl System {
             self.phase(PH_EE);
             let mut iop_parked = false;
             let cycles = match mode {
-                EeMode::Step => self.ee.step(&mut self.bus),
+                EeMode::Step => {
+                    crate::ee::cop0::watch(&self.ee, &self.bus);
+                    self.ee.step(&mut self.bus)
+                }
                 EeMode::BlockExact => self.ee.run(&mut self.bus, now + 1, 0, 0),
                 EeMode::Block if iop => {
                     // IOP parked in a verified idle loop: nothing it can observe changes
@@ -458,6 +462,13 @@ impl System {
                 }
                 self.bus.sync_gs_irq();
                 self.bus.sched.schedule_at(Event::HBlank, ts + CYCLES_PER_SCANLINE);
+                // Tell INTC when the next vblank edges arrive (see `Intc::read_at`).
+                let next = ts + CYCLES_PER_SCANLINE;
+                if self.scanline + 1 == VBLANK_START_LINE {
+                    self.bus.intc.vblank_at[0] = next;
+                } else if self.scanline + 1 == SCANLINES_PER_FIELD {
+                    self.bus.intc.vblank_at[1] = next;
+                }
             }
             Event::Timer(i) => self.bus.timers.on_event(i, &mut self.bus.sched, &mut self.bus.intc),
             Event::Dmac(ch) => dmac::on_event(&mut self.bus, ch),
@@ -469,6 +480,7 @@ impl System {
             Event::Spu2(id) => iop::spu2::on_event(&mut self.bus, id),
             Event::Sio2(id) => iop::sio2::on_event(&mut self.bus, id),
             Event::Vif(n) => vif::on_event(&mut self.bus, n),
+            Event::Ipu => crate::ipu::on_event(&mut self.bus),
         }
     }
 }

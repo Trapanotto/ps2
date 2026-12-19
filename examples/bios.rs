@@ -167,7 +167,7 @@ fn print_sys_prof(sys: &System, frames: u32, wall: f64, per_frame: &[(f64, f64)]
     println!("    EE generic by opcode (per frame): {} | chain exits/frame hard/soft/limit/budget {:?} code stores {:.0}", g.join(" "), s.exits.map(|x| (x as f64 / f) as u64), s.code_stores as f64 / f);
     println!("    IOP: runs/frame {:.0} instrs/frame {:.0} idle-skipped cycles/frame {:.0} ns/instr {:.1}",
         sys.iop.runs as f64 / f, sys.iop.insns as f64 / f, sys.iop.idle_cycles as f64 / f, p.ns_iop as f64 / sys.iop.insns.max(1) as f64);
-    const EV: [&str; 11] = ["hblank", "timer", "dmac", "hle", "ioptimer", "iopdma", "sif", "cdvd", "spu2", "sio2", "vif"];
+    const EV: [&str; 12] = ["hblank", "timer", "dmac", "hle", "ioptimer", "iopdma", "sif", "cdvd", "spu2", "sio2", "vif", "ipu"];
     let ev: Vec<String> = EV.iter().zip(p.events.iter()).filter(|e| *e.1 > 0).map(|(n, c)| format!("{n} {:.1}", *c as f64 / f)).collect();
     println!("    events/frame: {} | EE calls/frame {:.0} IOP calls/frame {:.0}", ev.join(", "), p.ee_calls as f64 / f, p.iop_calls as f64 / f);
     // Non-graphics ms per frame: worst 30-frame window.
@@ -296,6 +296,7 @@ fn main() {
     let mut iop_dis: Vec<(u32, u32)> = Vec::new();
     let mut dump_ram: Option<String> = None;
     let mut tlb_dump = false;
+    let mut ipu_trace = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -348,6 +349,17 @@ fn main() {
                 let (a, n) = s.split_once(',').unwrap_or((&s, "32"));
                 iop_dis.push((u32::from_str_radix(a, 16).unwrap_or(0), n.parse().unwrap_or(32)));
             }
+            // --ipu-trace: log every IPU command.
+            "--ipu-trace" => ipu_trace = true,
+            // --watch <pc hex>[,<pc hex>...]: (with --mode step) print registers at these EE pcs.
+            "--watch" => {
+                for (i, s) in args.next().unwrap_or_default().split(',').take(4).enumerate() {
+                    let v = u32::from_str_radix(s, 16).unwrap_or(0);
+                    ps2_core::ee::cop0::WATCH_PCS[i].store(v, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // --sys-trace <ee cycle>: log EE syscalls from that time on.
+            "--sys-trace" => ps2_core::ee::cop0::SYSCALL_TRACE.store(args.next().and_then(|s| s.parse().ok()).unwrap_or(1), std::sync::atomic::Ordering::Relaxed),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
@@ -376,6 +388,7 @@ fn main() {
         }
     }
     sys.boot_bios(&data);
+    sys.bus.ipu.trace = ipu_trace;
     if let Some(p) = &nvram_in {
         let n = std::fs::read(p).expect("read nvram");
         sys.bus.iop.cdvd.nvram[..n.len().min(1024)].copy_from_slice(&n[..n.len().min(1024)]);
@@ -527,6 +540,28 @@ fn main() {
     }
     if let Some(p) = &nvram_out {
         std::fs::write(p, &sys.bus.iop.cdvd.nvram).expect("write nvram");
+    }
+    println!("--- ipu: {}", sys.bus.ipu.describe());
+    println!("--- intc stat {:04x} mask {:04x} | EE pc {:08x} status {:08x} cause {:08x} epc {:08x} | d_stat {:08x}", sys.bus.intc.stat, sys.bus.intc.mask, sys.ee.pc, sys.ee.cop0[12], sys.ee.cop0[13], sys.ee.cop0[14], sys.bus.dmac.stat);
+    if let Ok(l) = ps2_core::iop::dma::LAST.lock() {
+        for (c, s) in ps2_core::iop::dma::STARTS.iter().enumerate() {
+            let n = s.load(std::sync::atomic::Ordering::Relaxed);
+            if n > 0 {
+                println!("--- iop dma ch{c}: starts {n} last t={} madr {:08x} bcr {:08x} chcr {:08x}", l[c].0, l[c].1, l[c].2, l[c].3);
+            }
+        }
+    }
+    if std::env::args().any(|a| a == "--spu-regs") {
+        let s = &sys.bus.iop.spu2;
+        for (i, a) in s.acc.iter().enumerate() {
+            if a[0] + a[1] > 0 {
+                println!("--- spu2 {:08x}: r {} w {} last {:04x} now {:04x}", 0x1F90_0000 + i * 2, a[0], a[1], a[2], s.regs[i]);
+            }
+        }
+    }
+    for (n, base) in [(3, 0x1000_B000u32), (4, 0x1000_B400)] {
+        let r: Vec<String> = [0, 0x10, 0x20, 0x30].iter().map(|o| format!("{:08x}", sys.bus.dmac.read(base + o))).collect();
+        println!("    D{n} chcr/madr/qwc/tadr {}", r.join(" "));
     }
     if let Some(d) = &sys.bus.iop.cdvd.drive {
         let s = &d.stats;

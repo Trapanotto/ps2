@@ -33,6 +33,8 @@ const CHCR_START: u32 = 1 << 24;
 /// EE cycles per transferred word, and the minimum completion delay.
 const CYCLES_PER_WORD: u64 = 8;
 const MIN_DELAY: u64 = 64;
+/// EE cycles per word consumed by SPU2 AutoDMA: one stereo sample per word at 48 kHz.
+const ADMA_CYCLES_PER_WORD: u64 = crate::system::EE_CLOCK / 48_000;
 const RAM_MASK: u32 = (crate::iop::IOP_RAM_SIZE as u32) - 1;
 
 #[derive(Default, Clone, Copy)]
@@ -48,6 +50,25 @@ pub struct Chan {
     /// SIF1: words left in the current packet / packet had END or IRQ.
     pub words_left: u32,
     pub tag_end: bool,
+    /// SPU2 AutoDMA in progress: (start time, start MADR, bytes). The data is moved at the
+    /// start; MADR / BCR as read by the IOP advance as the core plays it (`adma_progress`).
+    pub adma: Option<(u64, u32, u32)>,
+}
+
+/// EE cycles per 1 KiB AutoDMA request: 256 stereo samples (512 bytes per side) at 48 kHz.
+const ADMA_BLOCK_CYCLES: u64 = 256 * ADMA_CYCLES_PER_WORD;
+
+impl Chan {
+    /// Bytes of an AutoDMA transfer the SPU2 core has pulled by `now`: the first 1 KiB block
+    /// at the start, then one block per 256 samples.
+    fn adma_progress(&self, now: u64) -> Option<u32> {
+        let (t0, _, len) = self.adma?;
+        if !self.busy {
+            return None;
+        }
+        let blocks = (now.saturating_sub(t0) / ADMA_BLOCK_CYCLES + 1) as u32;
+        Some(blocks.saturating_mul(1024).min(len))
+    }
 }
 
 #[derive(Default)]
@@ -106,6 +127,16 @@ pub fn read(bus: &mut Bus, addr: u32) -> u32 {
     let addr = addr & !3;
     if let Some((c, off)) = decode(addr) {
         let ch = &d.ch[c];
+        if off <= 0x4 {
+            if let Some(done) = ch.adma_progress(bus.sched.now()) {
+                let (_, madr0, len) = ch.adma.unwrap();
+                if off == 0 {
+                    return madr0.wrapping_add(done) & 0x00FF_FFFF;
+                }
+                let bsize = (ch.bcr & 0xFFFF).max(1) * 4;
+                return (ch.bcr & 0xFFFF) | ((len - done) / bsize) << 16;
+            }
+        }
         return match off {
             0x0 => ch.madr,
             0x4 => ch.bcr,
@@ -217,11 +248,19 @@ fn ram_word(bus: &Bus, addr: u32) -> u32 {
     u32::from_le_bytes(bus.iop.ram[a..a + 4].try_into().unwrap())
 }
 
+/// Diagnostics: starts per channel and the last (time, MADR, BCR, CHCR) of each.
+pub static STARTS: [std::sync::atomic::AtomicU64; NUM_CHANNELS] = [const { std::sync::atomic::AtomicU64::new(0) }; NUM_CHANNELS];
+pub static LAST: std::sync::Mutex<[(u64, u32, u32, u32); NUM_CHANNELS]> = std::sync::Mutex::new([(0, 0, 0, 0); NUM_CHANNELS]);
+
 /// Start channel `c` if it is requested, enabled and idle.
 fn try_start(bus: &mut Bus, c: usize) {
     let ch = bus.iop.dma.ch[c];
     if ch.chcr & CHCR_START == 0 || ch.busy || !bus.iop.dma.enabled(c) {
         return;
+    }
+    STARTS[c].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut l) = LAST.lock() {
+        l[c] = (bus.sched.now(), ch.madr, ch.bcr, ch.chcr);
     }
     if c == CH_SIF1 {
         crate::sif::service(bus);
@@ -231,9 +270,16 @@ fn try_start(bus: &mut Bus, c: usize) {
     if c == CH_CDVD && crate::iop::cdvd::dma_service(bus) {
         return;
     }
+    // SPU2 AutoDMA: the core pulls the stream at its playback rate (48 kHz, 16-bit stereo:
+    // 4 bytes per sample), so the transfer completes when the data has been played.
+    let adma = (c == CH_SPU2_0 || c == CH_SPU2_1)
+        && ch.chcr & CHCR_FROM_RAM != 0
+        && crate::iop::spu2::adma_active(bus, (c == CH_SPU2_1) as usize);
     let words = if c == CH_SIF0 { run_sif0(bus) } else { run_block(bus, c) };
+    bus.iop.dma.ch[c].adma = adma.then(|| (bus.sched.now(), ch.madr, (words * 4) as u32));
     bus.iop.dma.ch[c].busy = true;
-    bus.sched.schedule(Event::IopDma(c as u8), (words * CYCLES_PER_WORD).max(MIN_DELAY));
+    let delay = if adma { words * ADMA_CYCLES_PER_WORD } else { words * CYCLES_PER_WORD };
+    bus.sched.schedule(Event::IopDma(c as u8), delay.max(MIN_DELAY));
     if c == CH_SIF0 {
         crate::sif::service(bus);
     }
@@ -438,6 +484,24 @@ mod tests {
                 on_event(b, c);
             }
         }
+    }
+
+    #[test]
+    fn spu2_autodma_runs_at_playback_rate() {
+        let mut b = Bus::new();
+        b.iop_write32(0x1F80_10F0, 8 << 16);
+        b.iop_write16(0x1F90_01B0, 1); // core 0 ADMAS
+        b.iop_write32(0x1F80_10C0, 0x8000);
+        b.iop_write32(0x1F80_10C4, 0x00C0_0010); // 192 blocks of 16 words = 12 KiB
+        b.iop_write32(0x1F80_10C8, 0x0100_0201);
+        assert_eq!(b.iop_read32(0x1F80_10C0), 0x8000 + 1024);
+        assert_eq!(b.iop_read32(0x1F80_10C4) >> 16, (12288 - 1024) / 64);
+        run_events(&mut b, ADMA_BLOCK_CYCLES);
+        assert_eq!(b.iop_read32(0x1F80_10C0), 0x8000 + 2048);
+        assert_ne!(b.iop_read32(0x1F80_10C8) & CHCR_START, 0);
+        run_events(&mut b, 12 * ADMA_BLOCK_CYCLES);
+        assert_eq!(b.iop_read32(0x1F80_10C8) & CHCR_START, 0, "12 KiB = 3072 samples played");
+        assert_eq!(b.iop_read32(0x1F80_10C0), 0x8000 + 12288);
     }
 
     #[test]
