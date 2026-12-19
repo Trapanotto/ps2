@@ -1190,21 +1190,22 @@ impl Gs {
         g.push_op(&[OP_CLUT, src, dst, ct32 as u32, csm, csa, cbp, eight, cbw, cou, cov, fmt, layout_id(fmt)]);
     }
 
-    /// End of frame: close the batch and record the display op (parameters as in
+    /// End of frame: close the batch and record the display op (same geometry and weaving as
     /// `compose_display`). Returns the picture size.
+    /// Params: [op, w, h, pmode, smode2, dispfb1 lo, hi, dispfb2 lo, hi, bgcolor, flags (bit 0
+    /// weave, bit 1 field parity, bit 2 previous field valid), circuit 1 / 2 line offset].
     pub(super) fn gpu_display(&mut self) -> (u32, u32) {
         let pmode = self.preg[0];
-        let en1 = pmode & 1 != 0;
-        let en2 = pmode & 2 != 0;
-        let (w, h) = if !en1 && !en2 {
-            (640, 448)
-        } else {
-            let disp = if en1 { self.preg[8] } else { self.preg[10] };
-            let dw = ((disp >> 32) & 0xFFF) as u32;
-            let dh = ((disp >> 44) & 0x7FF) as u32;
-            let magh = ((disp >> 23) & 0xF) as u32;
-            let magv = ((disp >> 27) & 3) as u32;
-            (((dw + 1) / (magh + 1)).clamp(1, 640), ((dh + 1) / (magv + 1)).clamp(1, 512))
+        let (w, h, flags, off) = match self.disp_geom() {
+            None => {
+                self.weave_key = None;
+                (640, 448, 0, [0, 0])
+            }
+            Some(geo) => {
+                let (p, valid) = self.weave_step(&geo);
+                let flags = if geo.weave { 1 | (p << 1) | ((valid as u32) << 2) } else { 0 };
+                (geo.w, geo.h, flags, geo.off)
+            }
         };
         let d1 = self.preg[7];
         let d2 = self.preg[9];
@@ -1224,6 +1225,9 @@ impl Gs {
             d2 as u32,
             (d2 >> 32) as u32,
             bg,
+            flags,
+            off[0],
+            off[1],
         ]);
         g.display = true;
         (w, h)

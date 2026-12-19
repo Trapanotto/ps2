@@ -109,8 +109,19 @@ impl Vu {
         self.vi[r] = v;
     }
 
+    /// VI write by a flag-reading instruction (FCxx / FSxx / FMxx / FCGET). Unlike the
+    /// integer ALU / load results, a branch right after it already sees the new value (no
+    /// branch VI delay). The BIOS Browser's VU1 backface culling depends on it:
+    /// `FMAND vi13, vi12` directly followed by `IBNE vi13, vi0, cull`.
+    #[inline]
+    pub(crate) fn set_vi_flag(&mut self, r: usize, v: u16) {
+        if r != 0 {
+            self.vi[r] = v;
+        }
+    }
+
     /// VI read by a branch: a register written by the immediately preceding instruction
-    /// still reads its old value.
+    /// still reads its old value (not after flag-reading instructions, see `set_vi_flag`).
     #[inline]
     fn vi_br(&self, r: usize) -> u16 {
         match self.vi_backup_prev {
@@ -261,18 +272,18 @@ impl Vu {
             }
             0x08 => self.set_vi(it, self.vi[is].wrapping_add(imm15(op))),
             0x09 => self.set_vi(it, self.vi[is].wrapping_sub(imm15(op))),
-            0x10 => self.set_vi(1, ((self.clip & 0xFF_FFFF) == (op & 0xFF_FFFF)) as u16),
+            0x10 => self.set_vi_flag(1, ((self.clip & 0xFF_FFFF) == (op & 0xFF_FFFF)) as u16),
             0x11 => self.clip = op & 0xFF_FFFF,
-            0x12 => self.set_vi(1, (self.clip & op & 0xFF_FFFF != 0) as u16),
-            0x13 => self.set_vi(1, ((self.clip | op) & 0xFF_FFFF == 0xFF_FFFF) as u16),
-            0x14 => self.set_vi(it, ((self.status & 0xFFF) == imm12(op)) as u16),
+            0x12 => self.set_vi_flag(1, (self.clip & op & 0xFF_FFFF != 0) as u16),
+            0x13 => self.set_vi_flag(1, ((self.clip | op) & 0xFF_FFFF == 0xFF_FFFF) as u16),
+            0x14 => self.set_vi_flag(it, ((self.status & 0xFFF) == imm12(op)) as u16),
             0x15 => self.status = (self.status & 0x3F) | (imm12(op) & 0xFC0),
-            0x16 => self.set_vi(it, (self.status & imm12(op)) as u16),
-            0x17 => self.set_vi(it, ((self.status & 0xFFF) | imm12(op)) as u16),
-            0x18 => self.set_vi(it, (self.vi[is] as u32 == self.mac & 0xFFFF) as u16),
-            0x1A => self.set_vi(it, self.vi[is] & self.mac as u16),
-            0x1B => self.set_vi(it, self.vi[is] | self.mac as u16),
-            0x1C => self.set_vi(it, (self.clip & 0xFFF) as u16),
+            0x16 => self.set_vi_flag(it, (self.status & imm12(op)) as u16),
+            0x17 => self.set_vi_flag(it, ((self.status & 0xFFF) | imm12(op)) as u16),
+            0x18 => self.set_vi_flag(it, (self.vi[is] as u32 == self.mac & 0xFFFF) as u16),
+            0x1A => self.set_vi_flag(it, self.vi[is] & self.mac as u16),
+            0x1B => self.set_vi_flag(it, self.vi[is] | self.mac as u16),
+            0x1C => self.set_vi_flag(it, (self.clip & 0xFFF) as u16),
             0x20 => self.next_pc = self.br_target(op, cmask),
             0x21 => {
                 let link = (((self.pc + 8) & cmask) / 8) as u16;
