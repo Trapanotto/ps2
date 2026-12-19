@@ -1043,6 +1043,18 @@ impl Em<'_> {
         self.f.get(v).mem(I32_STORE16, vi(r));
     }
 
+    /// `set_vi` for flag-reading instructions: no branch VI delay (`Vu::set_vi_flag`).
+    fn set_vi_flag(&mut self, r: usize) {
+        if r == 0 {
+            self.f.op(DROP);
+            return;
+        }
+        let v = self.t[3];
+        self.f.set(v);
+        self.vu();
+        self.f.get(v).mem(I32_STORE16, vi(r));
+    }
+
     /// Push VI `r` as a branch reads it (old value if the previous pair wrote it).
     fn vi_br(&mut self, r: usize, pos: usize) {
         if r == 0 {
@@ -1161,7 +1173,7 @@ impl Em<'_> {
                     0x10 => {
                         self.ld_vu(off::CLIP);
                         self.f.u32c(0xFF_FFFF).op(I32_AND).u32c(op & 0xFF_FFFF).op(I32_EQ);
-                        self.set_vi(1, pos);
+                        self.set_vi_flag(1);
                     }
                     0x11 => self.st_vu(off::CLIP, |e| {
                         e.f.u32c(op & 0xFF_FFFF);
@@ -1169,17 +1181,17 @@ impl Em<'_> {
                     0x12 => {
                         self.ld_vu(off::CLIP);
                         self.f.u32c(op & 0xFF_FFFF).op(I32_AND).i32c(0).op(I32_NE);
-                        self.set_vi(1, pos);
+                        self.set_vi_flag(1);
                     }
                     0x13 => {
                         self.ld_vu(off::CLIP);
                         self.f.u32c(op).op(I32_OR).u32c(0xFF_FFFF).op(I32_AND).u32c(0xFF_FFFF).op(I32_EQ);
-                        self.set_vi(1, pos);
+                        self.set_vi_flag(1);
                     }
                     0x14 => {
                         self.ld_vu(off::STATUS);
                         self.f.u32c(0xFFF).op(I32_AND).u32c(imm12).op(I32_EQ);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     0x15 => self.st_vu(off::STATUS, |e| {
                         e.ld_vu(off::STATUS);
@@ -1188,36 +1200,36 @@ impl Em<'_> {
                     0x16 => {
                         self.ld_vu(off::STATUS);
                         self.f.u32c(imm12).op(I32_AND);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     0x17 => {
                         self.ld_vu(off::STATUS);
                         self.f.u32c(0xFFF).op(I32_AND).u32c(imm12).op(I32_OR);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     0x18 => {
                         self.ld_vi(is);
                         self.ld_vu(off::MAC);
                         self.f.u32c(0xFFFF).op(I32_AND).op(I32_EQ);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     0x1A => {
                         self.ld_vi(is);
                         self.ld_vu(off::MAC);
                         self.f.op(I32_AND);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     0x1B => {
                         self.ld_vi(is);
                         self.ld_vu(off::MAC);
                         self.f.op(I32_OR);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                     _ => {
                         // FCGET
                         self.ld_vu(off::CLIP);
                         self.f.u32c(0xFFF).op(I32_AND);
-                        self.set_vi(it, pos);
+                        self.set_vi_flag(it);
                     }
                 }
             }
