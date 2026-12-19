@@ -170,6 +170,15 @@ fn program(rnd: &mut Rng) -> Vec<u32> {
                     0,
                 ]);
             }
+            11 => {
+                // TLB-mapped pages (see `setup`): 0x0060_0000 even read/write, odd read-only
+                // (TLB modified), 0x0062_0000 invalid, 0x0064_0000 unmapped (refill).
+                const O: [u32; 14] = [0x23, 0x2B, 0x37, 0x3F, 0x20, 0x28, 0x1E, 0x1F, 0x22, 0x2E, 0x36, 0x3E, 0x24, 0x29];
+                let page = [0x0060, 0x0060, 0x0060, 0x0062, 0x0064][(r >> 42) as usize % 5];
+                let off = (r >> 48) as i32 & if (r >> 45) % 4 == 0 { 0x1FFF } else { 0x1FF8 };
+                prog.push(i(0x0F, 0, rd, page));
+                prog.push(i(O[(r >> 52) as usize % O.len()], rd, 3 + rt % 29, off));
+            }
             12 | 13 => prog.push(cop2_op(r, rnd.next())),
             14 => prog.push(fpu_op(r)),
             _ => prog.push(0),
@@ -261,7 +270,16 @@ fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
     for (k, w) in prog.iter().enumerate() {
         bus.write32(BASE + 4 * k as u32, *w);
     }
+    // Address space: the kernel's default mapping (kuseg I/O and scratchpad as before) plus
+    // test pages: 0x0060_0000 even -> DATA's page (read / write), odd -> the next page (read
+    // only: TLB modified), 0x0062_0000 invalid (TLB invalid), 0x0064_0000 unmapped (refill).
+    bus.mmu.install_flat();
+    let pfn = |p: u32| (p & 0x1FFF_FFFF) >> 12 << 6;
+    bus.mmu.write(40, 0, 0x0060_0000, pfn(DATA) | 0x1F, pfn(DATA + 0x1000) | 0x1B);
+    bus.mmu.write(41, 0, 0x0062_0000, pfn(DATA) | 0x1D, pfn(DATA) | 0x1D);
+    // The same skip-the-instruction handler at the refill and the common vector.
     for (k, w) in handler.iter().enumerate() {
+        bus.write32(0x8000_0000 + 4 * k as u32, *w);
         bus.write32(0x8000_0180 + 4 * k as u32, *w);
     }
     for k in 0..256 {
@@ -316,6 +334,8 @@ pub struct Report {
     /// `run` calls that started with a polling-loop probe running, and probe skips.
     pub probing: u64,
     pub loop_skips: u64,
+    /// TLB exceptions (refill, invalid, modified) taken by the JIT side.
+    pub tlb_faults: u64,
 }
 
 fn compare(a: &(Box<Ee>, Box<Bus>), b: &(Box<Ee>, Box<Bus>)) -> Option<String> {
@@ -352,11 +372,15 @@ fn compare(a: &(Box<Ee>, Box<Bus>), b: &(Box<Ee>, Box<Bus>)) -> Option<String> {
     if (u.mac, u.status, u.clip, u.cmsar) != (v.mac, v.status, v.clip, v.cmsar) {
         return Some(format!("vu0 mac/status/clip {:x?} vs {:x?}", (u.mac, u.status, u.clip), (v.mac, v.status, v.clip)));
     }
-    if ab.ram[0x1000..0x2_1000] != bb.ram[0x1000..0x2_1000] {
+    if ab.ram[0x1000..0x2_2000] != bb.ram[0x1000..0x2_2000] {
         return Some("ram".into());
     }
     if ab.scratchpad != bb.scratchpad {
         return Some("scratchpad".into());
+    }
+    let (s, t) = (ab.mmu.stats, bb.mmu.stats);
+    if (s.refills, s.invalid, s.modified, s.addr_errors) != (t.refills, t.invalid, t.modified, t.addr_errors) {
+        return Some(format!("TLB exceptions {s:?} vs {t:?}"));
     }
     None
 }
@@ -433,6 +457,8 @@ pub fn run_opts(seed: u64, rounds: u32, cycles: u64, detail: bool) -> Report {
         rep.resumes += st.resumes;
         rep.regions += st.regions;
         rep.loop_skips += b.0.stats.loop_skips;
+        let ts = b.1.mmu.stats;
+        rep.tlb_faults += ts.refills + ts.invalid + ts.modified;
         for k in 0..6 {
             rep.exits[k] += st.exits[k];
         }
@@ -463,6 +489,7 @@ mod tests {
         // translated (the module encoder runs, host compilation then fails).
         let r = super::run(0x5EED, 40, 20_000);
         assert_eq!(r.failures, 0, "{}", r.first);
+        assert!(r.tlb_faults > 0, "the mapped test pages raise TLB exceptions");
     }
 }
 

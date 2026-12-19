@@ -9,7 +9,6 @@ use super::super::block::{Ins, H, F_BRANCH, F_DELAY, F_EXIT, F_MEM, IDLE_GIVE_UP
 use super::super::cop0::exc;
 use super::wasm::{op::*, Func, Label, F64, I32, I64, V128};
 use super::{off, PBlock, Plan};
-use crate::bus::RAM_SIZE;
 
 mod cop2;
 pub use cop2::BREAK_COP2;
@@ -34,6 +33,9 @@ pub const DYN_HASH: usize = 256;
 
 pub const FL_PARK: i32 = 1;
 pub const FL_IDLE: i32 = 2;
+/// Not in kernel mode: kseg0/1 and kseg3 targets are left to the interpreter (which raises
+/// the address error).
+pub const FL_USER: i32 = 4;
 
 /// Function indices of the imported helpers (see `Imports::declare`).
 #[derive(Clone, Copy)]
@@ -54,6 +56,8 @@ pub struct Imports {
     pub aerr: u32,
     pub fpu: u32,
     pub mmi: u32,
+    /// `ps2jit_fault`: raise the TLB / address exception a slow access reported.
+    pub fault: u32,
     /// Type index of region functions (`call_indirect` between regions).
     pub region: u32,
 }
@@ -71,6 +75,7 @@ impl Imports {
         let t_exc = m.sig(&[I32, I32, I32, I32, I64], &[I64]);
         let t_aerr = m.sig(&[I32, I32, I32, I32, I32, I64], &[I64]);
         let t_op = m.sig(&[I32, I32], &[I32]);
+        let t_fault = m.sig(&[I32, I32, I32, I64], &[I64]);
         Self {
             call: m.import("ps2jit_call", t_call),
             rd8: m.import("ps2jit_rd8", t_rd),
@@ -88,6 +93,7 @@ impl Imports {
             aerr: m.import("ps2jit_aerr", t_aerr),
             fpu: m.import("ps2jit_fpu", t_op),
             mmi: m.import("ps2jit_mmi", t_op),
+            fault: m.import("ps2jit_fault", t_fault),
             region: m.sig(&[I32, I32, I64, I64, I64, I32, I32], &[I64]),
         }
     }
@@ -249,6 +255,9 @@ struct Em<'a> {
     /// Scratch for inline FPU code.
     l_u: u32,
     l_w: u32,
+    /// Active virtual-page read / write tables (`tlb::Mmu`), loaded on entry.
+    l_rt: u32,
+    l_wt: u32,
     l_x: u32,
     l_y: u32,
     l_z: u32,
@@ -324,6 +333,8 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
     let l_t = f.local(I32);
     let l_u = f.local(I32);
     let l_w = f.local(I32);
+    let l_rt = f.local(I32);
+    let l_wt = f.local(I32);
     let mut nstash = 0;
     for b in &p.blocks {
         if b.idle_jr {
@@ -357,6 +368,8 @@ pub fn emit(p: &Plan, a: Addrs, im: Imports) -> Vec<u8> {
         l_t,
         l_u,
         l_w,
+        l_rt,
+        l_wt,
         l_x,
         l_y,
         l_z,
@@ -572,6 +585,9 @@ impl Em<'_> {
                 self.load_reg(r);
             }
         }
+        // MMU tables (mode changes always end a region).
+        self.f.get(L_BUS).mem(I32_LOAD, off::BUS_MMU_RT as u32).set(self.l_rt);
+        self.f.get(L_BUS).mem(I32_LOAD, off::BUS_MMU_WT as u32).set(self.l_wt);
         self.f.get(L_ENTRY).set(self.l_state);
         self.count(4);
         // Chain exits already pending (`run` does not require iop_sync / halted clear).
@@ -854,6 +870,10 @@ impl Em<'_> {
         self.bail(bad, 1);
         self.f.get(L_NOW).get(L_STOP).op(I64_GE_U);
         self.bail(bad, 2);
+        if t >= 0x8000_0000 {
+            self.f.get(L_FLAGS).i32c(FL_USER).op(I32_AND);
+            self.bail(bad, 14);
+        }
         if !spin {
             self.chain_checks(t, &hb, h, end, bad);
         } else {
@@ -893,6 +913,7 @@ impl Em<'_> {
         self.bail(bad, 1);
         self.f.get(L_NOW).get(L_STOP).op(I64_GE_U);
         self.bail(bad, 2);
+        self.user_check(bad);
         // Block of the region at this pc?
         self.f.get(t).i32c(2).op(I32_SHR_U).i32c(DYN_HASH as i32 - 1).op(I32_AND).i32c(2).op(I32_SHL);
         self.f.mem(I32_LOAD, table).tee(self.l_c).op(I32_EQZ);
@@ -906,7 +927,7 @@ impl Em<'_> {
         self.f.get(ip).mem(I32_LOAD, info + 12).i32c(1).op(I32_AND);
         self.f.if_();
         {
-            self.f.get(t).u32c(0x1FFF_FFFF).op(I32_AND).i32c(super::super::block::PAGE_SHIFT as i32).op(I32_SHR_U);
+            self.f.get(ip).mem(I32_LOAD, info + 12).i32c(12).op(I32_SHR_U); // physical page
             self.f.i32c(2).op(I32_SHL).mem(I32_LOAD, self.a.gen);
             self.f.get(ip).mem(I32_LOAD, info).op(I32_NE);
             self.bail(bad, 3);
@@ -991,6 +1012,7 @@ impl Em<'_> {
         self.bail(bad, 1);
         self.f.get(L_NOW).get(L_STOP).op(I64_GE_U);
         self.bail(bad, 2);
+        self.user_check(bad);
         self.ee();
         self.f.mem(I32_LOAD, off::JIO_DEPTH as u32).u32c(MAX_HOPS).op(I32_GE_U);
         self.bail(bad, 13);
@@ -1009,7 +1031,7 @@ impl Em<'_> {
         self.f.get(ip).mem(I32_LOAD, 12).i32c(1).op(I32_AND);
         self.f.if_();
         {
-            self.f.get(t).u32c(0x1FFF_FFFF).op(I32_AND).i32c(super::super::block::PAGE_SHIFT as i32).op(I32_SHR_U);
+            self.f.get(ip).mem(I32_LOAD, 12).i32c(12).op(I32_SHR_U); // physical page
             self.f.i32c(2).op(I32_SHL).mem(I32_LOAD, self.a.gen);
             self.f.get(ip).mem(I32_LOAD, 0).op(I32_NE);
             self.bail(bad, 3);
@@ -1086,7 +1108,7 @@ impl Em<'_> {
         let ent = self.a.map + (idx * super::off::ENTRY_SIZE) as u32;
         if hb.ram {
             // Interpreter lookup: page generation unchanged since validation.
-            let page = (t & 0x1FFF_FFFF) >> super::super::block::PAGE_SHIFT;
+            let page = hb.ppage;
             self.f.i32c(0).mem(I32_LOAD, self.a.gen + 4 * page);
             self.f.i32c(0).mem(I32_LOAD, self.a.jgen + 16 * h as u32);
             self.f.op(I32_NE);
@@ -1144,6 +1166,14 @@ impl Em<'_> {
             self.f.end();
         }
         self.f.end();
+    }
+
+    /// Not in kernel mode (`FL_USER`) and the run-time target `l_tgt` is in kseg0..kseg3:
+    /// leave (the interpreter raises the address error or checks the segment).
+    fn user_check(&mut self, bad: Label) {
+        self.f.get(self.l_tgt).i32c(31).op(I32_SHR_U);
+        self.f.get(L_FLAGS).i32c(2).op(I32_SHR_U).op(I32_AND);
+        self.bail(bad, 14);
     }
 
     /// Leave through `bad` if the i32 on the stack is non-zero, noting `reason` in
@@ -1587,16 +1617,30 @@ impl Em<'_> {
         }
     }
 
-    /// `p = a & 0x1FFF_FFFF` into `l_p`; pushes `p < RAM_SIZE`.
-    fn ram_test(&mut self) {
-        self.f.get(self.l_a).u32c(0x1FFF_FFFF).op(I32_AND).tee(self.l_p);
-        self.f.u32c(RAM_SIZE as u32).op(I32_LT_U);
+    /// Virtual-page table word of `l_a` (read or write table) into `l_p`, also pushed:
+    /// non-zero = plain RAM / scratchpad page, `l_a + l_p` is the host address.
+    fn tlb_test(&mut self, write: bool) {
+        self.f.get(self.l_a).i32c(12).op(I32_SHR_U).i32c(2).op(I32_SHL);
+        self.f.get(if write { self.l_wt } else { self.l_rt }).op(I32_ADD);
+        self.f.mem(I32_LOAD, 0).tee(self.l_p);
     }
-    fn spr_test(&mut self) {
-        self.f.get(self.l_a).i32c(14).op(I32_SHR_U).u32c(0x7000_0000 >> 14).op(I32_EQ);
+    /// `l_p = l_a + l_p` (host address after a successful `tlb_test`).
+    fn tlb_host(&mut self) {
+        self.f.get(self.l_p).get(self.l_a).op(I32_ADD).set(self.l_p);
     }
-    fn spr_addr(&mut self) {
-        self.f.get(self.l_a).u32c(0x3FFF).op(I32_AND);
+    /// After a slow-path access helper: if it reported a fault, raise the exception.
+    fn fault_check(&mut self, i: &Ins, gk: usize) {
+        self.ee();
+        self.f.mem(I32_LOAD8_U, off::JIO_FAULT as u32);
+        self.f.if_();
+        self.store_target(i);
+        self.ee();
+        let ip = self.ins_ptr(gk);
+        self.f.get(L_BUS).u32c(ip);
+        self.now_off(0);
+        self.f.call(self.im.fault).set(L_NOW);
+        self.stub_hard();
+        self.f.end();
     }
 
     fn load(&mut self, i: &Ins, gk: usize) {
@@ -1618,37 +1662,26 @@ impl Em<'_> {
             self.f.get(self.l_a).i32c(-16).op(I32_AND).set(self.l_a);
         }
         let lwc1 = i.h == H::h_lwc1;
-        if lwc1 {
-            self.ee(); // address for the fpr store below
-        }
         let rty = if lwc1 { I32 } else { I64 };
         let hi_off = (off::GPR + 16 * rt + 8) as u32;
-        self.ram_test();
+        self.tlb_test(false);
         self.f.if_t(rty);
         {
+            self.tlb_host();
             if lq {
                 self.ee();
-                self.f.get(self.l_p).mem(I64_LOAD, self.a.ram + 8).mem(I64_STORE, hi_off);
+                self.f.get(self.l_p).mem(I64_LOAD, 8).mem(I64_STORE, hi_off);
             }
-            self.f.get(self.l_p).mem(fast, self.a.ram);
+            self.f.get(self.l_p).mem(fast, 0);
         }
         self.f.else_();
         {
-            self.spr_test();
-            self.f.if_t(rty);
-            if lq {
-                self.ee();
-                self.spr_addr();
-                self.f.mem(I64_LOAD, self.a.spr + 8).mem(I64_STORE, hi_off);
-            }
-            self.spr_addr();
-            self.f.mem(fast, self.a.spr);
-            self.f.else_();
             self.ee();
             self.f.get(L_BUS).get(self.l_a);
             self.now_off(0);
             if lq {
                 self.f.u32c(rt as u32).call(slow);
+                self.fault_check(i, gk);
                 self.ee();
                 self.f.mem(I64_LOAD, (off::GPR + 16 * rt) as u32);
             } else {
@@ -1656,14 +1689,16 @@ impl Em<'_> {
                 for &o in ext {
                     self.f.op(o);
                 }
+                self.fault_check(i, gk);
             }
             self.ee();
             self.f.mem(I32_LOAD8_U, off::IOP_SYNC as u32).get(self.l_pend).op(I32_OR).set(self.l_pend);
-            self.f.end();
         }
         self.f.end();
         if lwc1 {
-            self.f.mem(I32_STORE, (off::FPR + 4 * rt) as u32);
+            self.f.set(self.l_t);
+            self.ee();
+            self.f.get(self.l_t).mem(I32_STORE, (off::FPR + 4 * rt) as u32);
         } else {
             self.w64(rt);
         }
@@ -1682,12 +1717,14 @@ impl Em<'_> {
         }
     }
 
-    /// After a RAM store at `l_p`: end the block if the page holds decoded code.
+    /// After a store to host address `l_p`: end the block if it hit a RAM page holding
+    /// decoded code (the flag array covers every `host - RAM base` page; only RAM pages are
+    /// ever flagged).
     fn code_check(&mut self, i: &Ins) {
-        self.f.get(self.l_p).i32c(12).op(I32_SHR_U).mem(I32_LOAD8_U, self.a.flags);
+        self.f.get(self.l_p).u32c(self.a.ram).op(I32_SUB).i32c(12).op(I32_SHR_U).mem(I32_LOAD8_U, self.a.flags);
         self.f.if_();
         self.ee();
-        self.f.get(L_BUS).get(self.l_p).call(self.im.code);
+        self.f.get(L_BUS).get(self.l_p).u32c(self.a.ram).op(I32_SUB).call(self.im.code);
         self.stop_after(i, cost(i));
         self.f.end();
     }
@@ -1716,34 +1753,23 @@ impl Em<'_> {
                 e.f.mem(I64_LOAD, hi_off);
             }
         };
-        self.ram_test();
+        self.tlb_test(true);
         self.f.if_();
         {
-            self.probe_check(i, true);
+            self.tlb_host();
+            self.probe_check(i);
             self.f.get(self.l_p);
             self.store_value(i);
-            self.f.mem(op_, self.a.ram);
+            self.f.mem(op_, 0);
             if sq {
                 self.f.get(self.l_p);
                 push_hi(self);
-                self.f.mem(I64_STORE, self.a.ram + 8);
+                self.f.mem(I64_STORE, 8);
             }
             self.code_check(i);
         }
         self.f.else_();
         {
-            self.spr_test();
-            self.f.if_();
-            self.probe_check(i, false);
-            self.spr_addr();
-            self.store_value(i);
-            self.f.mem(op_, self.a.spr);
-            if sq {
-                self.spr_addr();
-                push_hi(self);
-                self.f.mem(I64_STORE, self.a.spr + 8);
-            }
-            self.f.else_();
             self.ee();
             self.f.get(L_BUS).get(self.l_a);
             self.store_value(i);
@@ -1752,59 +1778,64 @@ impl Em<'_> {
             }
             self.now_off(0);
             self.f.call(slow).tee(self.l_t);
-            self.f.i32c(1).op(I32_AND);
+            self.f.i32c(8).op(I32_AND);
+            self.f.if_();
+            {
+                self.store_target(i);
+                self.ee();
+                let ip = self.ins_ptr(gk);
+                self.f.get(L_BUS).u32c(ip);
+                self.now_off(0);
+                self.f.call(self.im.fault).set(L_NOW);
+                self.stub_hard();
+            }
+            self.f.end();
+            self.f.get(self.l_t).i32c(1).op(I32_AND);
             self.f.if_();
             self.stop_after(i, cost(i));
             self.f.end();
             self.f.get(self.l_t).get(self.l_pend).op(I32_OR).set(self.l_pend);
-            self.f.end();
         }
         self.f.end();
     }
 
     /// While a polling-loop probe runs (`Bus::code.probe`), a store that changes RAM or
-    /// scratchpad marks the probe dirty (as `mem::wr*` / `Bus::probe_store` do). Address in
-    /// `l_p` (RAM) or `l_a` (scratchpad).
-    fn probe_check(&mut self, i: &Ins, ram: bool) {
+    /// scratchpad marks the probe dirty (as `mem::wr*` / `Bus::probe_store` do). Host
+    /// address in `l_p`.
+    fn probe_check(&mut self, i: &Ins) {
         let rt = i.rt as usize & 31;
         self.f.get(L_BUS).mem(I32_LOAD8_U, off::BUS_PROBE as u32);
         self.f.if_();
-        let (base, push_addr): (u32, fn(&mut Self)) = if ram {
-            (self.a.ram, |e: &mut Self| {
-                e.f.get(e.l_p);
-            })
-        } else {
-            (self.a.spr, |e: &mut Self| e.spr_addr())
-        };
-        push_addr(self);
+        let p = self.l_p;
+        self.f.get(p);
         match i.h {
             H::h_sb => {
-                self.f.mem(I32_LOAD8_U, base);
+                self.f.mem(I32_LOAD8_U, 0);
                 self.store_value(i);
                 self.f.u32c(0xFF).op(I32_AND).op(I32_NE);
             }
             H::h_sh => {
-                self.f.mem(I32_LOAD16_U, base);
+                self.f.mem(I32_LOAD16_U, 0);
                 self.store_value(i);
                 self.f.u32c(0xFFFF).op(I32_AND).op(I32_NE);
             }
             H::h_sw | H::h_swc1 => {
-                self.f.mem(I32_LOAD, base);
+                self.f.mem(I32_LOAD, 0);
                 self.store_value(i);
                 self.f.op(I32_NE);
             }
             H::h_sd => {
-                self.f.mem(I64_LOAD, base);
+                self.f.mem(I64_LOAD, 0);
                 self.store_value(i);
                 self.f.op(I64_NE);
             }
             _ => {
                 // sq: both halves
-                self.f.mem(I64_LOAD, base);
+                self.f.mem(I64_LOAD, 0);
                 self.store_value(i);
                 self.f.op(I64_NE);
-                push_addr(self);
-                self.f.mem(I64_LOAD, base + 8);
+                self.f.get(p);
+                self.f.mem(I64_LOAD, 8);
                 if rt == 0 {
                     self.f.i64c(0);
                 } else {
@@ -1971,15 +2002,19 @@ impl Em<'_> {
         self.f.u32c(i.imm).op(I32_ADD).set(self.l_a);
         // shift = (a & 3|7) * 8
         self.f.get(self.l_a).i32c(if dbl { 7 } else { 3 }).op(I32_AND).i32c(3).op(I32_SHL).set(self.l_t);
-        // aligned address
-        self.f.get(self.l_a).i32c(if dbl { -8 } else { -4 }).op(I32_AND).u32c(0x1FFF_FFFF).op(I32_AND).tee(self.l_p);
-        self.f.u32c(RAM_SIZE as u32).op(I32_LT_U);
+        // aligned address (`l_w`), its table word
+        self.f.get(self.l_a).i32c(if dbl { -8 } else { -4 }).op(I32_AND).tee(self.l_w);
+        self.f.i32c(12).op(I32_SHR_U).i32c(2).op(I32_SHL);
+        self.f.get(if store { self.l_wt } else { self.l_rt }).op(I32_ADD);
+        self.f.mem(I32_LOAD, 0).tee(self.l_p);
+        self.f.i32c(0).op(I32_NE);
         if store {
             self.probe_off();
             self.f.op(I32_AND);
         }
         self.f.if_();
         {
+            self.f.get(self.l_p).get(self.l_w).op(I32_ADD).set(self.l_p);
             let (t, p) = (self.l_t, self.l_p);
             match o {
                 0x22 => {
@@ -1987,7 +2022,7 @@ impl Em<'_> {
                     if rt != 0 {
                         self.r32(i.rt);
                         self.f.u32c(0x00FF_FFFF).get(t).op(I32_SHR_U).op(I32_AND);
-                        self.f.get(p).mem(I32_LOAD, self.a.ram).i32c(24).get(t).op(I32_SUB).op(I32_SHL);
+                        self.f.get(p).mem(I32_LOAD, 0).i32c(24).get(t).op(I32_SUB).op(I32_SHL);
                         self.f.op(I32_OR);
                         self.w32(rt);
                     }
@@ -1995,12 +2030,12 @@ impl Em<'_> {
                 0x26 => {
                     // LWR: s == 0 ? sext(w) : (rt & ~0xFFFFFFFF) | ((rt32 & (0xFFFFFF00 << (24 - s))) | (w >> s))
                     if rt != 0 {
-                        self.f.get(p).mem(I64_LOAD32_S, self.a.ram);
+                        self.f.get(p).mem(I64_LOAD32_S, 0);
                         self.r64(i.rt);
                         self.f.i64c(0xFFFF_FFFF_0000_0000u64 as i64).op(I64_AND);
                         self.r32(i.rt);
                         self.f.u32c(0xFFFF_FF00).i32c(24).get(t).op(I32_SUB).op(I32_SHL).op(I32_AND);
-                        self.f.get(p).mem(I32_LOAD, self.a.ram).get(t).op(I32_SHR_U).op(I32_OR);
+                        self.f.get(p).mem(I32_LOAD, 0).get(t).op(I32_SHR_U).op(I32_OR);
                         self.f.op(I64_EXTEND_I32_U).op(I64_OR);
                         self.f.get(t).op(I32_EQZ).op(SELECT);
                         self.w64(rt);
@@ -2011,7 +2046,7 @@ impl Em<'_> {
                     if rt != 0 {
                         self.r64(i.rt);
                         self.f.i64c(0x00FF_FFFF_FFFF_FFFF).get(t).op(I64_EXTEND_I32_U).op(I64_SHR_U).op(I64_AND);
-                        self.f.get(p).mem(I64_LOAD, self.a.ram).i64c(56).get(t).op(I64_EXTEND_I32_U).op(I64_SUB).op(I64_SHL);
+                        self.f.get(p).mem(I64_LOAD, 0).i64c(56).get(t).op(I64_EXTEND_I32_U).op(I64_SUB).op(I64_SHL);
                         self.f.op(I64_OR);
                         self.w64(rt);
                     }
@@ -2022,7 +2057,7 @@ impl Em<'_> {
                         self.r64(i.rt);
                         self.f.i64c(-1).i64c(64).get(t).op(I64_EXTEND_I32_U).op(I64_SUB).op(I64_SHL);
                         self.f.i64c(0).get(t).op(SELECT).op(I64_AND);
-                        self.f.get(p).mem(I64_LOAD, self.a.ram).get(t).op(I64_EXTEND_I32_U).op(I64_SHR_U);
+                        self.f.get(p).mem(I64_LOAD, 0).get(t).op(I64_EXTEND_I32_U).op(I64_SHR_U);
                         self.f.op(I64_OR);
                         self.w64(rt);
                     }
@@ -2032,36 +2067,36 @@ impl Em<'_> {
                     self.f.get(p);
                     self.r32(i.rt);
                     self.f.i32c(24).get(t).op(I32_SUB).op(I32_SHR_U);
-                    self.f.get(p).mem(I32_LOAD, self.a.ram).u32c(0xFFFF_FF00).get(t).op(I32_SHL).op(I32_AND);
-                    self.f.op(I32_OR).mem(I32_STORE, self.a.ram);
+                    self.f.get(p).mem(I32_LOAD, 0).u32c(0xFFFF_FF00).get(t).op(I32_SHL).op(I32_AND);
+                    self.f.op(I32_OR).mem(I32_STORE, 0);
                 }
                 0x2E => {
                     // SWR: (rt32 << s) | (m & (0x00FFFFFF >> (24 - s)))
                     self.f.get(p);
                     self.r32(i.rt);
                     self.f.get(t).op(I32_SHL);
-                    self.f.get(p).mem(I32_LOAD, self.a.ram).u32c(0x00FF_FFFF).i32c(24).get(t).op(I32_SUB).op(I32_SHR_U).op(I32_AND);
-                    self.f.op(I32_OR).mem(I32_STORE, self.a.ram);
+                    self.f.get(p).mem(I32_LOAD, 0).u32c(0x00FF_FFFF).i32c(24).get(t).op(I32_SUB).op(I32_SHR_U).op(I32_AND);
+                    self.f.op(I32_OR).mem(I32_STORE, 0);
                 }
                 0x2C => {
                     // SDL: (rt >> (56 - s)) | (m & (s == 56 ? 0 : MAX << (s + 8)))
                     self.f.get(p);
                     self.r64(i.rt);
                     self.f.i64c(56).get(t).op(I64_EXTEND_I32_U).op(I64_SUB).op(I64_SHR_U);
-                    self.f.get(p).mem(I64_LOAD, self.a.ram);
+                    self.f.get(p).mem(I64_LOAD, 0);
                     self.f.i64c(-1).get(t).i32c(8).op(I32_ADD).op(I64_EXTEND_I32_U).op(I64_SHL);
                     self.f.i64c(0).get(t).i32c(56).op(I32_NE).op(SELECT);
-                    self.f.op(I64_AND).op(I64_OR).mem(I64_STORE, self.a.ram);
+                    self.f.op(I64_AND).op(I64_OR).mem(I64_STORE, 0);
                 }
                 _ => {
                     // SDR: (rt << s) | (m & (s == 0 ? 0 : MAX >> (64 - s)))
                     self.f.get(p);
                     self.r64(i.rt);
                     self.f.get(t).op(I64_EXTEND_I32_U).op(I64_SHL);
-                    self.f.get(p).mem(I64_LOAD, self.a.ram);
+                    self.f.get(p).mem(I64_LOAD, 0);
                     self.f.i64c(-1).i64c(64).get(t).op(I64_EXTEND_I32_U).op(I64_SUB).op(I64_SHR_U);
                     self.f.i64c(0).get(t).op(SELECT);
-                    self.f.op(I64_AND).op(I64_OR).mem(I64_STORE, self.a.ram);
+                    self.f.op(I64_AND).op(I64_OR).mem(I64_STORE, 0);
                 }
             }
             if store {

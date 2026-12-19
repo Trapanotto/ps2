@@ -1,13 +1,23 @@
-//! COP0 (system control coprocessor): MFC0/MTC0, ERET, EI/DI, BC0x, TLB stubs,
-//! Count/Compare, interrupt detection and level-1 exception entry.
+//! COP0 (system control coprocessor): MFC0/MTC0, ERET, EI/DI, BC0x, TLB instructions
+//! (`tlb.rs` holds the TLB itself), Count/Compare, interrupt detection and level-1
+//! exception entry.
 
 use super::interpreter::cost;
+use super::tlb;
 use super::Ee;
 use crate::bus::Bus;
 
 // ---- register indices ---------------------------------------------------------
+pub const INDEX: usize = 0;
+pub const RANDOM: usize = 1;
+pub const ENTRYLO0: usize = 2;
+pub const ENTRYLO1: usize = 3;
+pub const CONTEXT: usize = 4;
+pub const PAGEMASK: usize = 5;
+pub const WIRED: usize = 6;
 pub const BADVADDR: usize = 8;
 pub const COUNT: usize = 9;
+pub const ENTRYHI: usize = 10;
 pub const COMPARE: usize = 11;
 pub const STATUS: usize = 12;
 pub const CAUSE: usize = 13;
@@ -36,6 +46,9 @@ const CAUSE_EXC_MASK: u32 = 0x1F << 2;
 /// Exception codes (Cause.ExcCode).
 pub mod exc {
     pub const INT: u32 = 0;
+    pub const MOD: u32 = 1;
+    pub const TLBL: u32 = 2;
+    pub const TLBS: u32 = 3;
     pub const ADEL: u32 = 4;
     pub const ADES: u32 = 5;
     pub const SYS: u32 = 8;
@@ -54,6 +67,18 @@ impl Ee {
         self.cop0[PRID] = PRID_VALUE;
         // Config: 16K I$/8K D$ sizes, BPE/NBE/DCE/ICE enabled as the BIOS leaves it.
         self.cop0[CONFIG] = 0x0000_0440;
+        self.cop0[RANDOM] = 47;
+    }
+
+    /// Bring the MMU's mode / ERL / ASID in line with Status and EntryHi. Called at the
+    /// start of `step` and `run` (everything that changes them within a block ends it, and
+    /// MTC0 EntryHi applies the ASID itself).
+    #[inline(always)]
+    pub(crate) fn sync_mmu(&self, bus: &mut Bus) {
+        let key = tlb::state_key(self.cop0[STATUS], self.cop0[ENTRYHI]);
+        if key != bus.mmu.key {
+            bus.mmu.set_state(key);
+        }
     }
 
     /// Advance Count by `cycles`; flag Cause.IP7 when Count passes Compare.
@@ -115,8 +140,18 @@ impl Ee {
     /// In HLE mode there are no guest exception handlers: halt with a diagnostic.
     #[cold]
     pub(super) fn exception(&mut self, bus: &mut Bus, code: u32, op: u32) -> u32 {
+        self.exception_vec(bus, code, op, false)
+    }
+
+    #[cold]
+    fn exception_vec(&mut self, bus: &mut Bus, code: u32, op: u32, refill: bool) -> u32 {
         if bus.hle.enabled {
             let what = match code {
+                exc::MOD => "TLB modified (store to a read-only page)",
+                exc::TLBL if refill => "TLB refill (load/fetch: no mapping)",
+                exc::TLBS if refill => "TLB refill (store: no mapping)",
+                exc::TLBL => "TLB invalid (load/fetch)",
+                exc::TLBS => "TLB invalid (store)",
                 exc::ADEL => "address error (load/fetch)",
                 exc::ADES => "address error (store)",
                 exc::SYS => "syscall",
@@ -134,7 +169,7 @@ impl Ee {
             self.halted = true;
             return cost::EXCEPTION;
         }
-        self.enter_exception(code);
+        self.enter_exception_at(code, refill);
         cost::EXCEPTION
     }
 
@@ -142,14 +177,42 @@ impl Ee {
     #[cold]
     pub(super) fn address_error(&mut self, bus: &mut Bus, store: bool, addr: u32, op: u32) -> u32 {
         self.cop0[BADVADDR] = addr;
+        bus.mmu.stats.addr_errors += 1;
         self.exception(bus, if store { exc::ADES } else { exc::ADEL }, op)
+    }
+
+    /// Exception for the memory access (or instruction fetch) that just failed to
+    /// translate (`bus.mmu.fault`): BadVAddr, and for TLB exceptions Context.BadVPN2 and
+    /// EntryHi.VPN2; refills use the TLB refill vector unless EXL is already set.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn mem_fault(&mut self, bus: &mut Bus, op: u32) -> u32 {
+        let f = bus.mmu.fault;
+        self.cop0[BADVADDR] = f.vaddr;
+        let s = &mut bus.mmu.stats;
+        match f.code {
+            tlb::EXC_MOD => s.modified += 1,
+            tlb::EXC_ADEL | tlb::EXC_ADES => s.addr_errors += 1,
+            _ if f.refill => s.refills += 1,
+            _ => s.invalid += 1,
+        }
+        if f.tlb {
+            self.cop0[CONTEXT] = (self.cop0[CONTEXT] & 0xFF80_0000) | ((f.vaddr >> 13) << 4);
+            self.cop0[ENTRYHI] = (f.vaddr & 0xFFFF_E000) | (self.cop0[ENTRYHI] & 0xFF);
+        }
+        self.exception_vec(bus, f.code as u32, op, f.refill)
     }
 
     /// Level-1 exception entry. `cur_pc`/`in_delay_slot` describe the faulting instruction.
     pub(super) fn enter_exception(&mut self, code: u32) {
+        self.enter_exception_at(code, false);
+    }
+
+    fn enter_exception_at(&mut self, code: u32, refill: bool) {
         let mut st = self.cop0[STATUS];
         let mut cause = (self.cop0[CAUSE] & !CAUSE_EXC_MASK) | (code << 2);
-        if st & ST_EXL == 0 {
+        let exl = st & ST_EXL != 0;
+        if !exl {
             if self.in_delay_slot {
                 self.cop0[EPC] = self.cur_pc.wrapping_sub(4);
                 cause |= CAUSE_BD;
@@ -162,8 +225,24 @@ impl Ee {
         self.cop0[CAUSE] = cause;
         self.cop0[STATUS] = st;
         let base = if st & ST_BEV != 0 { 0xBFC0_0200 } else { 0x8000_0000 };
-        let off = if code == exc::INT { 0x200 } else { 0x180 };
+        let off = if code == exc::INT {
+            0x200
+        } else if refill && !exl {
+            0x000
+        } else {
+            0x180
+        };
         self.set_pc(base + off);
+    }
+
+    /// COP0 Random: decrements once per cycle between 47 and Wired; derived from Count
+    /// (deterministic in every execution mode).
+    fn random(&self) -> u32 {
+        let wired = self.cop0[WIRED] & 63;
+        if wired >= 47 {
+            return 47;
+        }
+        47 - self.cop0[COUNT] % (48 - wired)
     }
 
     /// COP0 instruction (primary opcode 0x10).
@@ -186,6 +265,7 @@ impl Ee {
                         self.cop0[CAUSE] = c;
                         c
                     }
+                    RANDOM => self.random(),
                     _ => self.cop0[rd],
                 };
                 self.set32(rt, v);
@@ -195,13 +275,23 @@ impl Ee {
             0x04 => {
                 let v = self.gpr[rt] as u32;
                 match rd {
-                    PRID => {}
+                    PRID | RANDOM | BADVADDR => {}
                     CAUSE => {
                         self.cop0[CAUSE] = (self.cop0[CAUSE] & !0x300) | (v & 0x300);
                     }
                     COMPARE => {
                         self.cop0[COMPARE] = v;
                         self.cop0[CAUSE] &= !CAUSE_IP7;
+                    }
+                    INDEX => self.cop0[INDEX] = (self.cop0[INDEX] & 0x8000_0000) | (v & 0x3F),
+                    ENTRYLO0 => self.cop0[ENTRYLO0] = v & 0x83FF_FFFF,
+                    ENTRYLO1 => self.cop0[ENTRYLO1] = v & 0x03FF_FFFF,
+                    CONTEXT => self.cop0[CONTEXT] = (self.cop0[CONTEXT] & 0x007F_FFF0) | (v & 0xFF80_0000),
+                    PAGEMASK => self.cop0[PAGEMASK] = v & 0x01FF_E000,
+                    WIRED => self.cop0[WIRED] = v & 0x3F,
+                    ENTRYHI => {
+                        self.cop0[ENTRYHI] = v & 0xFFFF_E0FF;
+                        self.apply_asid(bus);
                     }
                     _ => self.cop0[rd] = v,
                 }
@@ -221,7 +311,32 @@ impl Ee {
             }
             // CO
             0x10 => match op & 63 {
-                0x01 | 0x02 | 0x06 | 0x08 => cost::COP0, // TLBR/TLBWI/TLBWR/TLBP: no TLB
+                0x01 => {
+                    // TLBR
+                    if let Some((m, hi, lo0, lo1)) = bus.mmu.read((self.cop0[INDEX] & 63) as usize) {
+                        self.cop0[PAGEMASK] = m;
+                        self.cop0[ENTRYHI] = hi;
+                        self.cop0[ENTRYLO0] = lo0;
+                        self.cop0[ENTRYLO1] = lo1;
+                        self.apply_asid(bus);
+                    }
+                    cost::COP0
+                }
+                0x02 | 0x06 => {
+                    // TLBWI / TLBWR
+                    let i = if op & 63 == 0x02 { self.cop0[INDEX] & 63 } else { self.random() };
+                    let c = &self.cop0;
+                    bus.mmu.write(i as usize, c[PAGEMASK], c[ENTRYHI], c[ENTRYLO0], c[ENTRYLO1]);
+                    cost::COP0
+                }
+                0x08 => {
+                    // TLBP
+                    self.cop0[INDEX] = match bus.mmu.probe(self.cop0[ENTRYHI]) {
+                        Some(i) => i as u32,
+                        None => 0x8000_0000,
+                    };
+                    cost::COP0
+                }
                 0x18 => {
                     // ERET
                     let st = self.cop0[STATUS];
@@ -245,6 +360,18 @@ impl Ee {
                 _ => self.exception(bus, exc::RI, op),
             },
             _ => self.exception(bus, exc::RI, op),
+        }
+    }
+
+    /// EntryHi.ASID changed (MTC0 / TLBR): new translations from the next access on; if
+    /// decoded code is affected, the block ends here.
+    fn apply_asid(&mut self, bus: &mut Bus) {
+        let asid = (self.cop0[ENTRYHI] & 0xFF) as u8;
+        if asid != bus.mmu.asid {
+            bus.mmu.set_asid(asid);
+            if bus.mmu.code_flush {
+                super::block::soft_exit(self);
+            }
         }
     }
 }

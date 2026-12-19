@@ -295,6 +295,7 @@ fn main() {
     let mut iop_find: Vec<u32> = Vec::new();
     let mut iop_dis: Vec<(u32, u32)> = Vec::new();
     let mut dump_ram: Option<String> = None;
+    let mut tlb_dump = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -313,6 +314,7 @@ fn main() {
             "--mode" => mode = args.next().unwrap_or_default(),
             "--quiet" => quiet = true,
             "--fbhash" => fbhash = true,
+            "--tlb" => tlb_dump = true,
             "--prof" => prof = true,
             "--sysprof" => sysprof = true,
             "--gsdump" => gsdump = args.next(),
@@ -475,6 +477,16 @@ fn main() {
     println!("--- EE mode {:?}: blocks {} instrs {} idle_cycles {} runs {}", sys.ee_mode, sys.ee.stats.blocks, sys.ee.stats.instrs, sys.ee.stats.idle_cycles, sys.ee.stats.runs);
     if fbhash {
         println!("--- fbhash {:016x}", fb_hash(sys.fb_width, sys.fb_height, &sys.fb));
+    }
+    if tlb_dump {
+        // EE TLB contents and MMU counters (`ee::tlb`).
+        let s = sys.bus.mmu.stats;
+        print!("--- {}", sys.bus.mmu.dump());
+        println!(
+            "--- TLB stats: writes {} reads {} probes {} | refills {} invalid {} modified {} addr errors {} | rebuilds {} code flushes {} slow {} | BadVAddr {:08x} EntryHi {:08x} Context {:08x}",
+            s.writes, s.reads, s.probes, s.refills, s.invalid, s.modified, s.addr_errors, s.rebuilds, s.code_flushes, s.slow,
+            sys.ee.cop0[8], sys.ee.cop0[10], sys.ee.cop0[4]
+        );
     }
     print_gs_prof(&sys);
     print_sys_prof(&sys, frames, wall, &per_frame, share);

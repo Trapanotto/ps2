@@ -647,36 +647,26 @@ impl Em<'_> {
         self.vu_probe();
         self.r32(i.rs);
         self.f.u32c(i.imm).op(I32_ADD).i32c(-16).op(I32_AND).set(self.l_a);
-        self.ram_test();
+        // RAM / scratchpad (table hit): inline; anything else (I/O, VU memory, faults)
+        // through the handler.
+        self.tlb_test(store);
         self.f.if_();
         {
+            self.tlb_host();
             if store {
                 self.f.get(self.l_p);
                 self.vload(ft);
-                self.f.vmem(V128_STORE, self.a.ram);
+                self.f.vmem(V128_STORE, 0);
                 self.code_check(i);
             } else if ft != 0 {
                 self.vb();
-                self.f.get(self.l_p).vmem(V128_LOAD, self.a.ram).vmem(V128_STORE, vf(ft));
+                self.f.get(self.l_p).vmem(V128_LOAD, 0).vmem(V128_STORE, vf(ft));
             }
         }
         self.f.else_();
         {
-            self.spr_test();
-            self.f.if_();
-            if store {
-                self.spr_addr();
-                self.vload(ft);
-                self.f.vmem(V128_STORE, self.a.spr);
-            } else if ft != 0 {
-                self.vb();
-                self.spr_addr();
-                self.f.vmem(V128_LOAD, self.a.spr).vmem(V128_STORE, vf(ft));
-            }
-            self.f.else_();
             let rs = [i.rs as usize & 31];
             self.call_handler(i, gk, &rs, &[]);
-            self.f.end();
         }
         self.f.end();
     }

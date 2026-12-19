@@ -45,6 +45,10 @@ use crate::bus::{Bus, BIOS_BASE, RAM_SIZE};
 /// Page size of the decoded-code tracking (4 KiB).
 pub const PAGE_SHIFT: u32 = 12;
 pub(crate) const NPAGES: usize = RAM_SIZE >> PAGE_SHIFT;
+/// Size of the code-flag array: indexable by any 32-bit host offset >> 12 (JIT-compiled
+/// stores index it with `host address - RAM base`, which is outside RAM for the scratchpad;
+/// those flags are never set).
+pub(crate) const FLAG_PAGES: usize = 1 << 20;
 
 /// Default maximum block length (instructions, excluding a trailing delay slot).
 pub const DEFAULT_BLOCK_MAX: usize = 64;
@@ -64,7 +68,7 @@ const INVALID_PC: u32 = 1;
 /// decoded from page `p` since its generation last changed; any write to such a page bumps
 /// `gen[p]`, which invalidates (lazily, on block entry) every block decoded from it.
 pub struct CodePages {
-    flags: Box<[u8; NPAGES]>,
+    flags: Box<[u8]>,
     gen: Box<[u32; NPAGES]>,
     /// A polling-loop probe is running (`Ee::run`): stores must report value changes.
     pub probe: bool,
@@ -84,7 +88,7 @@ impl Default for CodePages {
 
 impl CodePages {
     pub fn new() -> Self {
-        Self { flags: Box::new([0; NPAGES]), gen: Box::new([0; NPAGES]), probe: false, probe_dirty: false, probe_ext: false }
+        Self { flags: vec![0; FLAG_PAGES].into_boxed_slice(), gen: Box::new([0; NPAGES]), probe: false, probe_dirty: false, probe_ext: false }
     }
 
     /// A store hit physical RAM address `p` (< RAM_SIZE). Returns true if the page held
@@ -465,20 +469,30 @@ pub(crate) fn addr_err(ee: &mut Ee, bus: &mut Bus, i: &Ins, store: bool, a: u32,
     now + c as u64
 }
 
-#[inline(always)]
-fn is_sif(a: u32) -> bool {
-    (a & 0x1FFF_FF00) == 0x1000_F200
+/// TLB / address fault reported by a memory access of instruction `i` (`bus.mmu.fault`).
+#[cold]
+#[inline(never)]
+pub(crate) fn mem_fault(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
+    setup_state(ee, i);
+    let c = ee.mem_fault(bus, i.op);
+    hard_exit(ee);
+    now + c as u64
 }
 
-/// Bookkeeping before a load that leaves plain RAM.
+#[inline(always)]
+fn is_sif(p: u32) -> bool {
+    (p & 0xFFFF_FF00) == 0x1000_F200
+}
+
+/// Bookkeeping before a load that leaves plain RAM (physical address `p`).
 #[inline(never)]
-pub(crate) fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
+pub(crate) fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, p: u32, now: u64) {
     bus.sched.set_now(now);
-    if mem::is_io(a) {
-        if !mem::io_is_idle_safe(a) {
+    if mem::is_io(p) {
+        if !mem::io_is_idle_safe(p) {
             ee.io_impure = true;
         }
-        if is_sif(a) {
+        if is_sif(p) {
             ee.iop_sync = true;
         }
     }
@@ -486,13 +500,13 @@ pub(crate) fn load_slow_pre(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) {
 
 /// Bookkeeping after a store that left plain RAM: device writes end the block.
 #[inline(never)]
-pub(crate) fn store_slow_post(ee: &mut Ee, a: u32) {
-    if mem::is_io(a) {
+pub(crate) fn store_slow_post(ee: &mut Ee, p: u32) {
+    if mem::is_io(p) {
         soft_exit(ee);
         if let Some(h) = &mut ee.io_hist {
-            *h.entry(a).or_insert(0) += 1;
+            *h.entry(p).or_insert(0) += 1;
         }
-        if is_sif(a) {
+        if is_sif(p) {
             ee.iop_sync = true;
         }
     }
@@ -500,61 +514,74 @@ pub(crate) fn store_slow_post(ee: &mut Ee, a: u32) {
 
 macro_rules! ld_fn {
     ($name:ident, $slow:ident, $t:ty, $n:expr, $read:ident) => {
+        /// `None`: faulted (`bus.mmu.fault`).
         #[inline(always)]
-        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
-            let p = (a & 0x1FFF_FFFF) as usize;
-            match bus.ram.get(p..p + $n) {
-                Some(b) => <$t>::from_le_bytes(b.try_into().unwrap()),
-                None => $slow(ee, bus, a, now),
+        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> Option<$t> {
+            let e = bus.mmu.rlook(a);
+            if e != 0 {
+                // SAFETY: see `mem::rd*` (callers check alignment first).
+                Some(unsafe { ((a as usize).wrapping_add(e) as *const $t).read_unaligned() })
+            } else {
+                $slow(ee, bus, a, now)
             }
         }
         #[inline(never)]
-        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> $t {
-            load_slow_pre(ee, bus, a, now);
-            bus.$read(a)
+        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, now: u64) -> Option<$t> {
+            let p = bus.translate_cpu(a, false)?;
+            load_slow_pre(ee, bus, p, now);
+            Some(bus.$read(p))
         }
     };
 }
-ld_fn!(ld8, ld8_slow, u8, 1, read8);
-ld_fn!(ld16, ld16_slow, u16, 2, read16);
-ld_fn!(ld32, ld32_slow, u32, 4, read32);
-ld_fn!(ld64, ld64_slow, u64, 8, read64);
-ld_fn!(ld128, ld128_slow, u128, 16, read128);
+ld_fn!(ld8, ld8_slow, u8, 1, read_phys8);
+ld_fn!(ld16, ld16_slow, u16, 2, read_phys16);
+ld_fn!(ld32, ld32_slow, u32, 4, read_phys32);
+ld_fn!(ld64, ld64_slow, u64, 8, read_phys64);
+ld_fn!(ld128, ld128_slow, u128, 16, read_phys128);
 
 macro_rules! st_fn {
     ($name:ident, $slow:ident, $t:ty, $n:expr, $write:ident) => {
+        /// `None`: faulted (`bus.mmu.fault`), nothing written.
         #[inline(always)]
-        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
-            let p = (a & 0x1FFF_FFFF) as usize;
-            match bus.ram.get_mut(p..p + $n) {
-                Some(b) => {
-                    if bus.code.probe && b != &v.to_le_bytes()[..] {
+        fn $name(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) -> Option<()> {
+            let e = bus.mmu.wlook(a);
+            if e != 0 {
+                let h = (a as usize).wrapping_add(e);
+                let ptr = h as *mut $t;
+                // SAFETY: see `mem::wr*`.
+                unsafe {
+                    if bus.code.probe && ptr.read_unaligned() != v {
                         bus.code.probe_dirty = true;
                     }
-                    b.copy_from_slice(&v.to_le_bytes());
-                    if bus.code.note_write(p as u32) {
-                        // Self-modifying code: re-dispatch so the next instruction is
-                        // fetched from the (re-validated) cache.
-                        soft_exit(ee);
-                        ee.stats.code_stores += 1;
-                    }
+                    ptr.write_unaligned(v);
                 }
-                None => $slow(ee, bus, a, v, now),
+                let o = h.wrapping_sub(bus.mmu.ram_base());
+                if o < RAM_SIZE && bus.code.note_write(o as u32) {
+                    // Self-modifying code: re-dispatch so the next instruction is
+                    // fetched from the (re-validated) cache.
+                    soft_exit(ee);
+                    ee.stats.code_stores += 1;
+                }
+                Some(())
+            } else {
+                $slow(ee, bus, a, v, now)
             }
         }
         #[inline(never)]
-        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) {
+        pub(crate) fn $slow(ee: &mut Ee, bus: &mut Bus, a: u32, v: $t, now: u64) -> Option<()> {
+            let p = bus.translate_cpu(a, true)?;
             bus.sched.set_now(now);
-            bus.$write(a, v);
-            store_slow_post(ee, a);
+            bus.$write(p, v);
+            store_slow_post(ee, p);
+            Some(())
         }
     };
 }
-st_fn!(st8, st8_slow, u8, 1, write8);
-st_fn!(st16, st16_slow, u16, 2, write16);
-st_fn!(st32, st32_slow, u32, 4, write32);
-st_fn!(st64, st64_slow, u64, 8, write64);
-st_fn!(st128, st128_slow, u128, 16, write128);
+st_fn!(st8, st8_slow, u8, 1, write_phys8);
+st_fn!(st16, st16_slow, u16, 2, write_phys16);
+st_fn!(st32, st32_slow, u32, 4, write_phys32);
+st_fn!(st64, st64_slow, u64, 8, write_phys64);
+st_fn!(st128, st128_slow, u128, 16, write_phys128);
 
 // ---- handlers -----------------------------------------------------------------------------
 
@@ -808,39 +835,39 @@ macro_rules! load {
     };
 }
 load!(h_lb, 0, |ee, bus, i, a, now| {
-    let v = ld8(ee, bus, a, now);
+    let Some(v) = ld8(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v as i8 as i64 as u64)
 });
 load!(h_lbu, 0, |ee, bus, i, a, now| {
-    let v = ld8(ee, bus, a, now);
+    let Some(v) = ld8(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v as u64)
 });
 load!(h_lh, 1, |ee, bus, i, a, now| {
-    let v = ld16(ee, bus, a, now);
+    let Some(v) = ld16(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v as i16 as i64 as u64)
 });
 load!(h_lhu, 1, |ee, bus, i, a, now| {
-    let v = ld16(ee, bus, a, now);
+    let Some(v) = ld16(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v as u64)
 });
 load!(h_lw, 3, |ee, bus, i, a, now| {
-    let v = ld32(ee, bus, a, now);
+    let Some(v) = ld32(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w32(ee, i.rt, v)
 });
 load!(h_lwu, 3, |ee, bus, i, a, now| {
-    let v = ld32(ee, bus, a, now);
+    let Some(v) = ld32(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v as u64)
 });
 load!(h_ld, 7, |ee, bus, i, a, now| {
-    let v = ld64(ee, bus, a, now);
+    let Some(v) = ld64(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     w64(ee, i.rt, v)
 });
 load!(h_lq, 0, |ee, bus, i, a, now| {
-    let v = ld128(ee, bus, a & !15, now);
+    let Some(v) = ld128(ee, bus, a & !15, now) else { return mem_fault(ee, bus, i, now) };
     ee.gpr[(i.rt & 31) as usize] = v
 });
 load!(h_lwc1, 3, |ee, bus, i, a, now| {
-    let v = ld32(ee, bus, a, now);
+    let Some(v) = ld32(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     ee.fpr[(i.rt & 31) as usize] = v
 });
 
@@ -859,27 +886,39 @@ macro_rules! store {
 }
 store!(h_sb, 0, |ee, bus, i, a, now| {
     let v = r32(ee, i.rt) as u8;
-    st8(ee, bus, a, v, now)
+    if st8(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 store!(h_sh, 1, |ee, bus, i, a, now| {
     let v = r32(ee, i.rt) as u16;
-    st16(ee, bus, a, v, now)
+    if st16(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 store!(h_sw, 3, |ee, bus, i, a, now| {
     let v = r32(ee, i.rt);
-    st32(ee, bus, a, v, now)
+    if st32(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 store!(h_sd, 7, |ee, bus, i, a, now| {
     let v = r64(ee, i.rt);
-    st64(ee, bus, a, v, now)
+    if st64(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 store!(h_sq, 0, |ee, bus, i, a, now| {
     let v = ee.gpr[(i.rt & 31) as usize];
-    st128(ee, bus, a & !15, v, now)
+    if st128(ee, bus, a & !15, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 store!(h_swc1, 3, |ee, bus, i, a, now| {
     let v = ee.fpr[(i.rt & 31) as usize];
-    st32(ee, bus, a, v, now)
+    if st32(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
 });
 
 
@@ -921,7 +960,7 @@ fn h_mfc0(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
 fn h_lqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
     bus.code.probe_dirty |= bus.code.probe;
     let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
-    let v = ld128(ee, bus, a, now);
+    let Some(v) = ld128(ee, bus, a, now) else { return mem_fault(ee, bus, i, now) };
     let ft = (i.rt & 31) as usize;
     if ft != 0 {
         bus.vu0.vf[ft] = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
@@ -934,7 +973,9 @@ fn h_sqc2(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
     let a = r32(ee, i.rs).wrapping_add(i.imm) & !15;
     let f = bus.vu0.vf[(i.rt & 31) as usize];
     let v = f[0] as u128 | (f[1] as u128) << 32 | (f[2] as u128) << 64 | (f[3] as u128) << 96;
-    st128(ee, bus, a, v, now);
+    if st128(ee, bus, a, v, now).is_none() {
+        return mem_fault(ee, bus, i, now);
+    }
     now + 1
 }
 /// Everything else: run the reference interpreter with the exact `step` state.
@@ -951,17 +992,19 @@ fn h_generic(ee: &mut Ee, bus: &mut Bus, i: &Ins, now: u64) -> u64 {
     let mut exit = i.flags & F_EXIT != 0;
     if i.flags & F_MEM != 0 {
         let a = r32(ee, i.rs).wrapping_add(i.imm);
-        if mem::is_io(a) {
-            exit |= i.flags & F_STORE != 0;
-            if is_sif(a) {
-                ee.iop_sync = true;
+        // (A faulting access raises its exception in the interpreter.)
+        if let Ok(p) = bus.mmu.translate_cached(a, i.flags & F_STORE != 0) {
+            if mem::is_io(p) {
+                exit |= i.flags & F_STORE != 0;
+                if is_sif(p) {
+                    ee.iop_sync = true;
+                }
+                if !mem::io_is_idle_safe(p) {
+                    ee.io_impure = true;
+                }
+            } else if i.flags & F_STORE != 0 {
+                exit |= (p as usize) < RAM_SIZE && bus.code.has_code(p);
             }
-            if !mem::io_is_idle_safe(a) {
-                ee.io_impure = true;
-            }
-        } else if i.flags & F_STORE != 0 {
-            let p = a & 0x1FFF_FFFF;
-            exit |= (p as usize) < RAM_SIZE && bus.code.has_code(p);
         }
     }
     let pc = setup_state(ee, i);
@@ -1374,6 +1417,7 @@ impl Ee {
     /// exact because every instruction that can change Status or an interrupt line ends the
     /// chain, events only happen at `limit`, and the IOP only runs between calls.
     pub fn run(&mut self, bus: &mut Bus, limit: u64, budget: u64, idle_cap: u64) -> u32 {
+        self.sync_mmu(bus);
         if let Some(c) = self.check_interrupts(bus) {
             self.tick_count(c);
             return c;
@@ -1414,7 +1458,7 @@ impl Ee {
                     }
                     self.stats.stepped += 1;
                     if self.jit.diag {
-                        let w = super::mem::rd32(bus, self.pc);
+                        let w = super::mem::peek_code(bus, self.pc);
                         *self.jit.call_hist.entry(format!("step@{:08x}:{}", self.pc, super::disasm::disassemble(w, self.pc))).or_insert(0) += 1;
                     }
                     return self.step(bus);
@@ -1624,19 +1668,51 @@ impl Ee {
         (now - start) as u32
     }
 
+    /// Physical address of the instruction at `pc` for the block cache: `Some((p, ram))`
+    /// for RAM or BIOS ROM, `None` if the fetch would fault or it is neither (then `step`
+    /// runs it, raising the exception if there is one).
+    #[inline(always)]
+    pub(crate) fn code_phys(bus: &Bus, pc: u32) -> Option<(u32, bool)> {
+        let e = bus.mmu.rlook(pc);
+        if e != 0 {
+            let o = (pc as usize).wrapping_add(e).wrapping_sub(bus.mmu.ram_base());
+            return (o < RAM_SIZE).then_some((o as u32, true)); // (scratchpad: not cached)
+        }
+        let p = bus.mmu.translate(pc, false).ok()?;
+        Self::classify_code(bus, p)
+    }
+
+    fn classify_code(bus: &Bus, p: u32) -> Option<(u32, bool)> {
+        if (p as usize) < RAM_SIZE {
+            return Some((p, true));
+        }
+        (p >= BIOS_BASE && p < crate::ee::tlb::SPR_PHYS && ((p - BIOS_BASE) as usize) < bus.bios.len()).then_some((p, false))
+    }
+
+    /// `code_phys` for the JIT's region planner, which may run in user mode (end of a frame)
+    /// while planning kernel code: kernel segments are translated with the kernel's view.
+    /// (Compiled kernel code never runs in user mode: entries come from `lookup`, and
+    /// transitions to kernel segments check `emit::FL_USER`.)
+    pub(crate) fn code_phys_plan(bus: &Bus, pc: u32) -> Option<(u32, bool)> {
+        Self::code_phys(bus, pc).or_else(|| {
+            if pc < 0x8000_0000 {
+                return None;
+            }
+            let p = bus.mmu.translate_kernel(pc, false).ok()?;
+            Self::classify_code(bus, p)
+        })
+    }
+
     fn lookup(&mut self, bus: &mut Bus, pc: u32, arena: &mut Vec<Ins>) -> Option<Entry> {
-        if pc & 3 != 0 || pc >= 0xFFFF_8000 || self.branch_pending {
+        if pc & 3 != 0 || self.branch_pending {
             return None;
         }
-        let p = pc & 0x1FFF_FFFF;
-        let ram = (p as usize) < RAM_SIZE;
-        let gen = if ram {
-            bus.code.gen(p)
-        } else if p >= BIOS_BASE && ((p - BIOS_BASE) as usize) < bus.bios.len() {
-            0
-        } else {
-            return None;
-        };
+        if bus.mmu.code_flush {
+            // A TLB change gave a page holding decoded code a new translation.
+            self.flush_blocks(bus, arena);
+        }
+        let (p, ram) = Self::code_phys(bus, pc)?;
+        let gen = if ram { bus.code.gen(p) } else { 0 };
         if self.blocks.map.is_empty() {
             self.blocks.map = vec![EMPTY; MAP_MASK + 1];
             *arena = Vec::with_capacity(ARENA_CAP);
@@ -1647,7 +1723,7 @@ impl Ee {
             if e.gen == gen {
                 return (e.len > 0).then_some(e);
             }
-            if e.len > 0 && same_code(bus, &arena[e.start as usize..e.start as usize + e.len as usize]) {
+            if e.len > 0 && same_code(bus, p, &arena[e.start as usize..e.start as usize + e.len as usize]) {
                 let mut e = e;
                 e.gen = bus.code.mark(p);
                 self.blocks.map[idx] = e;
@@ -1656,19 +1732,27 @@ impl Ee {
             }
         }
         if arena.len() + self.block_max + 2 > ARENA_CAP {
-            self.blocks.map.fill(EMPTY);
-            arena.clear();
-            self.stats.flushes += 1;
+            self.flush_blocks(bus, arena);
         }
-        let e = self.build(bus, pc, ram, arena);
+        let e = self.build(bus, pc, p, ram, arena);
         self.blocks.map[idx] = e;
         (e.len > 0).then_some(e)
     }
 
-    fn build(&mut self, bus: &mut Bus, pc: u32, ram: bool, arena: &mut Vec<Ins>) -> Entry {
+    /// Drop every decoded block (the JIT follows: it watches `stats.flushes`).
+    pub(crate) fn flush_blocks(&mut self, bus: &mut Bus, arena: &mut Vec<Ins>) {
+        if !self.blocks.map.is_empty() {
+            self.blocks.map.fill(EMPTY);
+        }
+        arena.clear();
+        self.stats.flushes += 1;
+        bus.mmu.code_flushed();
+    }
+
+    fn build(&mut self, bus: &mut Bus, pc: u32, p: u32, ram: bool, arena: &mut Vec<Ins>) -> Entry {
         self.stats.decoded += 1;
-        let p = pc & 0x1FFF_FFFF;
         let gen = if ram { bus.code.mark(p) } else { 0 };
+        bus.mmu.note_code(pc);
         let start = arena.len();
         let sc = scan(bus, pc, self.block_max, arena);
         let len = arena.len() - start;
@@ -1699,7 +1783,7 @@ pub(crate) fn scan(bus: &mut Bus, pc: u32, block_max: usize, arena: &mut Vec<Ins
             if arena.len() - start >= block_max || a >> PAGE_SHIFT != page {
                 break;
             }
-            let d = decode(mem::rd32(bus, a), a);
+            let d = decode(mem::peek_code(bus, a), a);
             match d.kind {
                 Kind::Plain => {
                     arena.push(d.ins);
@@ -1717,7 +1801,7 @@ pub(crate) fn scan(bus: &mut Bus, pc: u32, block_max: usize, arena: &mut Vec<Ins
                     if ds >> PAGE_SHIFT != page {
                         break;
                     }
-                    let mut slot = decode(mem::rd32(bus, ds), ds);
+                    let mut slot = decode(mem::peek_code(bus, ds), ds);
                     // BREAK / SYSCALL in a delay slot (compilers' `beql divisor, zero, 1f;
                     // break 7` division checks) ends the block after the slot.
                     let trap_slot = slot.kind == Kind::Term && slot.ins.op >> 26 == 0 && matches!(slot.ins.op & 0x3F, 0x0C | 0x0D);
@@ -1879,9 +1963,11 @@ pub(crate) fn idle_candidate(pc: u32, pure_: bool, plen: usize, ins: &[Ins]) -> 
     }
 }
 
-pub(crate) fn same_code(bus: &Bus, ins: &[Ins]) -> bool {
+/// The block's instruction words are still in RAM at physical page `p` (of the block).
+pub(crate) fn same_code(bus: &Bus, p: u32, ins: &[Ins]) -> bool {
+    let base = (p & !0xFFF) as usize;
     ins.iter().all(|i| {
-        let p = (i.pc & 0x1FFF_FFFF) as usize;
+        let p = base + (i.pc & 0xFFF) as usize;
         bus.ram.get(p..p + 4).is_some_and(|b| u32::from_le_bytes(b.try_into().unwrap()) == i.op)
     })
 }
@@ -1908,6 +1994,7 @@ mod tests {
     fn setup(prog: &[u32]) -> (Ee, Bus) {
         let mut ee = Ee::new();
         let mut bus = Bus::new();
+        bus.mmu.install_flat();
         for (k, w) in prog.iter().enumerate() {
             bus.write32(BASE + 4 * k as u32, *w);
         }

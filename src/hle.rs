@@ -255,6 +255,8 @@ fn read_text(bus: &mut Bus, addr: u32) -> Option<String> {
 pub fn boot(ee: &mut Ee, bus: &mut Bus, entry: u32) {
     *ee = Ee::new();
     bus.hle = HleState::default();
+    // The address space the real kernel sets up (ELFs rely on its kuseg mapping).
+    bus.mmu.install_default();
     let k = &mut bus.hle;
     k.enabled = true;
     k.next_sema = 1;

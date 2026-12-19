@@ -668,6 +668,7 @@ mod tests {
     #[test]
     fn spr_copy() {
         let mut b = Bus::new();
+        b.mmu.install_flat();
         b.write32(D_CTRL, 1);
         for i in 0..8u32 {
             b.write32(0x2000 + i * 4, 0xA0 + i);

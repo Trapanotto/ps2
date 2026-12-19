@@ -11,7 +11,7 @@ const seed = Number(seedArg || 1);
 const cycles = Number(cyclesArg || 20000);
 
 const jit = createJitHost();
-const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), { env: { ...jit.env } });
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), { env: { ...jit.env, disc_read: () => -1 } });
 const x = instance.exports;
 jit.attach(x);
 

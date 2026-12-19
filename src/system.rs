@@ -519,6 +519,7 @@ mod tests {
     /// 20, then parks in `j self; nop` (an idle loop).
     fn timer_guest(mode: EeMode, count_iters: bool) -> System {
         let mut sys = System::new();
+        sys.bus.mmu.install_flat();
         sys.ee_mode = mode;
         let (t0, t1, t2, t3, t4, t5, s0, k0, k1) = (8, 9, 10, 11, 12, 13, 16, 26, 27);
         let handler = [

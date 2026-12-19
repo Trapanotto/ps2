@@ -1,12 +1,17 @@
 //! EE memory bus: RAM, scratchpad, BIOS ROM and I/O dispatch.
 //!
-//! All accessors take *virtual* addresses. There is no TLB: kseg0/kseg1 and the
-//! kuseg mirrors (0x2000_0000, 0x3000_0000) are folded by masking with
-//! 0x1FFF_FFFF; the scratchpad lives at 0x7000_0000..0x7000_4000.
+//! Two kinds of accessors:
+//! * `read_phys*` / `write_phys*` take *physical* addresses (`tlb::SPR_PHYS + off` is the
+//!   scratchpad); they implement memory and device registers.
+//! * `read*` / `write*` take *virtual* addresses and translate them with the current MMU
+//!   state (`ee::tlb`). They never raise exceptions (a failed translation reads 0 and drops
+//!   writes) and are meant for the HLE kernel, loaders, diagnostics and tests. The CPU uses
+//!   `ee::mem`, which goes through the virtual-page tables and reports faults.
 
 use std::collections::HashMap;
 
 use crate::dmac::{self, Dmac};
+use crate::ee::tlb::{Fault, Mmu};
 use crate::gif::Gif;
 use crate::gs::Gs;
 use crate::hle::HleState;
@@ -58,20 +63,8 @@ pub struct Bus {
     /// change state the IOP can observe. The IOP's lazy idle mode is valid only while this
     /// is unchanged (see `IopCpu::run`).
     pub iop_epoch: u64,
-}
-
-#[inline]
-fn phys(addr: u32) -> u32 {
-    // The EE kernel maps 0xFFFF8000..0xFFFFFFFF to the top 32 KiB of RAM through a wired TLB
-    // entry (kernel context save area). There is no general TLB yet, so special-case it.
-    if addr >= 0xFFFF_8000 {
-        return 0x01FF_8000 + (addr - 0xFFFF_8000);
-    }
-    if (0x7000_0000..0x7000_4000).contains(&addr) {
-        addr
-    } else {
-        addr & 0x1FFF_FFFF
-    }
+    /// EE TLB and virtual-page tables (`ee::tlb`).
+    pub mmu: Mmu,
 }
 
 impl Default for Bus {
@@ -81,12 +74,11 @@ impl Default for Bus {
 }
 
 impl Bus {
-    /// Side-effect-free read of a word of EE RAM/ROM for diagnostics (0 elsewhere).
+    /// Side-effect-free read of a word of EE RAM/ROM/scratchpad at a virtual address for
+    /// diagnostics (0 elsewhere or when unmapped).
     pub fn peek32(&self, addr: u32) -> u32 {
-        let p = phys(addr) as usize;
-        let b = if p < RAM_SIZE { &self.ram[..] } else if p >= BIOS_BASE as usize { &self.bios[..] } else { return 0 };
-        let i = if p < RAM_SIZE { p } else { p - BIOS_BASE as usize };
-        b.get(i..i + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        let Ok(p) = self.mmu.translate(addr, false) else { return 0 };
+        self.mem(p, 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     /// Side-effect-free read of a word of IOP RAM/ROM for diagnostics (0 elsewhere).
@@ -104,9 +96,12 @@ impl Bus {
     }
 
     pub fn new() -> Self {
+        let ram = vec![0; RAM_SIZE];
+        let scratchpad = vec![0; SCRATCHPAD_SIZE];
+        let mmu = Mmu::new(ram.as_ptr() as usize, scratchpad.as_ptr() as usize);
         Self {
-            ram: vec![0; RAM_SIZE],
-            scratchpad: vec![0; SCRATCHPAD_SIZE],
+            ram,
+            scratchpad,
             bios: Vec::new(),
             sched: Scheduler::new(),
             intc: Intc::new(),
@@ -129,6 +124,7 @@ impl Bus {
             io_unknown: HashMap::new(),
             code: crate::ee::block::CodePages::new(),
             iop_epoch: 0,
+            mmu,
         }
     }
 
@@ -153,6 +149,24 @@ impl Bus {
         vif::gs_download_event(self);
     }
 
+    /// Translate a CPU access; on failure the fault is recorded in `mmu.fault` (for the
+    /// exception entry) and `None` is returned.
+    #[inline(never)]
+    pub fn translate_cpu(&mut self, va: u32, write: bool) -> Option<u32> {
+        match self.mmu.translate_cached(va, write) {
+            Ok(p) => Some(p),
+            Err(f) => {
+                self.mmu.fault = f;
+                None
+            }
+        }
+    }
+
+    /// Record a fault found elsewhere (e.g. by a block lookup).
+    pub fn set_fault(&mut self, f: Fault) {
+        self.mmu.fault = f;
+    }
+
     /// VU0 code 0x11000000 (4K, mirrored), VU0 data 0x11004000, VU1 code 0x11008000 (16K),
     /// VU1 data 0x1100C000.
     fn vu_mem(&self, p: u32) -> (&[u8], usize) {
@@ -167,7 +181,7 @@ impl Bus {
     }
 
     #[inline]
-    fn mem(&self, p: u32, len: usize) -> Option<&[u8]> {
+    pub(crate) fn mem(&self, p: u32, len: usize) -> Option<&[u8]> {
         let i = p as usize;
         if i + len <= RAM_SIZE {
             Some(&self.ram[i..i + len])
@@ -207,10 +221,9 @@ impl Bus {
         }
     }
 
-    // ---- reads -------------------------------------------------------------
+    // ---- reads (physical) -----------------------------------------------------
 
-    pub fn read8(&mut self, addr: u32) -> u8 {
-        let p = phys(addr);
+    pub fn read_phys8(&mut self, p: u32) -> u8 {
         if let Some(m) = self.mem(p, 1) {
             return m[0];
         }
@@ -225,24 +238,21 @@ impl Bus {
         (self.io_read32(p & !3) >> ((p & 3) * 8)) as u8
     }
 
-    pub fn read16(&mut self, addr: u32) -> u16 {
-        let p = phys(addr);
+    pub fn read_phys16(&mut self, p: u32) -> u16 {
         if let Some(m) = self.mem(p, 2) {
             return u16::from_le_bytes([m[0], m[1]]);
         }
         (self.io_read32(p & !3) >> ((p & 2) * 8)) as u16
     }
 
-    pub fn read32(&mut self, addr: u32) -> u32 {
-        let p = phys(addr);
+    pub fn read_phys32(&mut self, p: u32) -> u32 {
         if let Some(m) = self.mem(p, 4) {
             return u32::from_le_bytes(m.try_into().unwrap());
         }
         self.io_read32(p)
     }
 
-    pub fn read64(&mut self, addr: u32) -> u64 {
-        let p = phys(addr);
+    pub fn read_phys64(&mut self, p: u32) -> u64 {
         if let Some(m) = self.mem(p, 8) {
             return u64::from_le_bytes(m.try_into().unwrap());
         }
@@ -252,18 +262,17 @@ impl Bus {
         self.io_read32(p) as u64 | (self.io_read32(p + 4) as u64) << 32
     }
 
-    pub fn read128(&mut self, addr: u32) -> u128 {
-        let p = phys(addr);
+    pub fn read_phys128(&mut self, p: u32) -> u128 {
         if let Some(m) = self.mem(p, 16) {
             return u128::from_le_bytes(m.try_into().unwrap());
         }
         if p == 0x1000_5000 {
             return vif::read_fifo(self, 1);
         }
-        self.read64(addr) as u128 | (self.read64(addr.wrapping_add(8)) as u128) << 64
+        self.read_phys64(p) as u128 | (self.read_phys64(p.wrapping_add(8)) as u128) << 64
     }
 
-    // ---- writes ------------------------------------------------------------
+    // ---- writes (physical) ----------------------------------------------------
 
     /// Polling-loop probe (`ee::block`): note a store that changes memory or hits a device.
     #[inline(always)]
@@ -287,8 +296,7 @@ impl Bus {
         }
     }
 
-    pub fn write8(&mut self, addr: u32, val: u8) {
-        let p = phys(addr);
+    pub fn write_phys8(&mut self, p: u32, val: u8) {
         self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 1);
         if let Some(m) = self.mem_mut(p, 1) {
@@ -304,8 +312,7 @@ impl Bus {
         self.io_write32(p, val as u32);
     }
 
-    pub fn write16(&mut self, addr: u32, val: u16) {
-        let p = phys(addr);
+    pub fn write_phys16(&mut self, p: u32, val: u16) {
         self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 2);
         if let Some(m) = self.mem_mut(p, 2) {
@@ -315,8 +322,7 @@ impl Bus {
         self.io_write32(p, val as u32);
     }
 
-    pub fn write32(&mut self, addr: u32, val: u32) {
-        let p = phys(addr);
+    pub fn write_phys32(&mut self, p: u32, val: u32) {
         self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 4);
         if let Some(m) = self.mem_mut(p, 4) {
@@ -326,8 +332,7 @@ impl Bus {
         self.io_write32(p, val);
     }
 
-    pub fn write64(&mut self, addr: u32, val: u64) {
-        let p = phys(addr);
+    pub fn write_phys64(&mut self, p: u32, val: u64) {
         self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 8);
         if let Some(m) = self.mem_mut(p, 8) {
@@ -342,8 +347,7 @@ impl Bus {
         self.io_write32(p, val as u32);
     }
 
-    pub fn write128(&mut self, addr: u32, val: u128) {
-        let p = phys(addr);
+    pub fn write_phys128(&mut self, p: u32, val: u128) {
         self.probe_store(p, &val.to_le_bytes());
         self.note_ram_write(p, 16);
         if let Some(m) = self.mem_mut(p, 16) {
@@ -358,7 +362,54 @@ impl Bus {
                 self.gif.write_fifo(&mut self.gs, val);
                 self.sync_gs_irq();
             }
-            _ => self.write64(addr, val as u64),
+            _ => self.write_phys64(p, val as u64),
+        }
+    }
+
+    // ---- virtual accessors (no exceptions) --------------------------------------
+
+    #[inline]
+    fn tr(&self, va: u32, write: bool) -> Option<u32> {
+        self.mmu.translate(va, write).ok()
+    }
+    pub fn read8(&mut self, addr: u32) -> u8 {
+        self.tr(addr, false).map_or(0, |p| self.read_phys8(p))
+    }
+    pub fn read16(&mut self, addr: u32) -> u16 {
+        self.tr(addr, false).map_or(0, |p| self.read_phys16(p))
+    }
+    pub fn read32(&mut self, addr: u32) -> u32 {
+        self.tr(addr, false).map_or(0, |p| self.read_phys32(p))
+    }
+    pub fn read64(&mut self, addr: u32) -> u64 {
+        self.tr(addr, false).map_or(0, |p| self.read_phys64(p))
+    }
+    pub fn read128(&mut self, addr: u32) -> u128 {
+        self.tr(addr, false).map_or(0, |p| self.read_phys128(p))
+    }
+    pub fn write8(&mut self, addr: u32, val: u8) {
+        if let Some(p) = self.tr(addr, true) {
+            self.write_phys8(p, val)
+        }
+    }
+    pub fn write16(&mut self, addr: u32, val: u16) {
+        if let Some(p) = self.tr(addr, true) {
+            self.write_phys16(p, val)
+        }
+    }
+    pub fn write32(&mut self, addr: u32, val: u32) {
+        if let Some(p) = self.tr(addr, true) {
+            self.write_phys32(p, val)
+        }
+    }
+    pub fn write64(&mut self, addr: u32, val: u64) {
+        if let Some(p) = self.tr(addr, true) {
+            self.write_phys64(p, val)
+        }
+    }
+    pub fn write128(&mut self, addr: u32, val: u128) {
+        if let Some(p) = self.tr(addr, true) {
+            self.write_phys128(p, val)
         }
     }
 
@@ -453,6 +504,7 @@ mod tests {
     #[test]
     fn ram_mirrors_and_scratchpad() {
         let mut b = Bus::new();
+        b.mmu.install_flat();
         b.write32(0x0010_0000, 0xDEAD_BEEF);
         assert_eq!(b.read32(0x8010_0000), 0xDEAD_BEEF);
         assert_eq!(b.read32(0xA010_0000), 0xDEAD_BEEF);

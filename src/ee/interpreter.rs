@@ -41,6 +41,16 @@ pub mod cost {
     pub const COP2: u32 = 1;
 }
 
+/// Value of a memory access, or raise the exception for the fault it reported.
+macro_rules! m {
+    ($self:ident, $bus:ident, $op:ident, $e:expr) => {
+        match $e {
+            Some(v) => v,
+            None => return $self.mem_fault($bus, $op),
+        }
+    };
+}
+
 const LO64: u128 = u64::MAX as u128;
 const HI64: u128 = !LO64;
 
@@ -121,19 +131,14 @@ impl Ee {
     }
 
     #[inline(always)]
-    fn fetch(bus: &mut Bus, pc: u32) -> u32 {
-        // Same folding as `Bus::read32`: 0x7000_xxxx (scratchpad) and 0xFFFF_8000.. fold to
-        // >= 32 MiB with this mask and take the slow path.
-        let p = (pc & 0x1FFF_FFFF) as usize;
-        match bus.ram.get(p..p + 4) {
-            Some(b) => u32::from_le_bytes(b.try_into().unwrap()),
-            None => bus.read32(pc),
-        }
+    fn fetch(bus: &mut Bus, pc: u32) -> Option<u32> {
+        mem::rd32(bus, pc)
     }
 
     /// Execute one instruction (including interrupt/exception entry) and return the
     /// number of EE cycles it consumed.
     pub fn step(&mut self, bus: &mut Bus) -> u32 {
+        self.sync_mmu(bus);
         let cycles = match self.check_interrupts(bus) {
             Some(c) => c,
             None => {
@@ -143,13 +148,15 @@ impl Ee {
                 self.branch_pending = false;
                 if pc & 3 != 0 {
                     self.address_error(bus, false, pc, 0)
-                } else {
-                    let op = Self::fetch(bus, pc);
+                } else if let Some(op) = Self::fetch(bus, pc) {
                     self.pc = self.next_pc;
                     self.next_pc = self.pc.wrapping_add(4);
                     let c = self.execute(bus, op);
                     self.gpr[0] = 0;
                     c
+                } else {
+                    // Instruction fetch through an unmapped / invalid page.
+                    self.mem_fault(bus, 0)
                 }
             }
         };
@@ -280,7 +287,7 @@ impl Ee {
                 // LDL
                 let a = self.ea(op);
                 let s = (a & 7) * 8;
-                let d = mem::rd64(bus, a & !7);
+                let d = m!(self, bus, op, mem::rd64(bus, a & !7));
                 let mask = 0x00FF_FFFF_FFFF_FFFFu64 >> s;
                 self.set64(rt, (self.r64(rt) & mask) | (d << (56 - s)));
                 cost::LOAD
@@ -289,7 +296,7 @@ impl Ee {
                 // LDR
                 let a = self.ea(op);
                 let s = (a & 7) * 8;
-                let d = mem::rd64(bus, a & !7);
+                let d = m!(self, bus, op, mem::rd64(bus, a & !7));
                 let mask = if s == 0 { 0 } else { u64::MAX << (64 - s) };
                 self.set64(rt, (self.r64(rt) & mask) | (d >> s));
                 cost::LOAD
@@ -298,18 +305,19 @@ impl Ee {
             0x1E => {
                 // LQ
                 let a = self.ea(op) & !15;
-                self.gpr[rt] = mem::rd128(bus, a);
+                self.gpr[rt] = m!(self, bus, op, mem::rd128(bus, a));
                 cost::LOAD
             }
             0x1F => {
                 // SQ
                 let a = self.ea(op) & !15;
-                mem::wr128(bus, a, self.gpr[rt]);
+                m!(self, bus, op, mem::wr128(bus, a, self.gpr[rt]));
                 cost::STORE
             }
             0x20 => {
                 let a = self.ea(op);
-                self.set64(rt, mem::rd8(bus, a) as i8 as i64 as u64);
+                let v = m!(self, bus, op, mem::rd8(bus, a));
+                self.set64(rt, v as i8 as i64 as u64);
                 cost::LOAD
             }
             0x21 => {
@@ -317,14 +325,15 @@ impl Ee {
                 if a & 1 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                self.set64(rt, mem::rd16(bus, a) as i16 as i64 as u64);
+                let v = m!(self, bus, op, mem::rd16(bus, a));
+                self.set64(rt, v as i16 as i64 as u64);
                 cost::LOAD
             }
             0x22 => {
                 // LWL
                 let a = self.ea(op);
                 let s = (a & 3) * 8;
-                let w = mem::rd32(bus, a & !3);
+                let w = m!(self, bus, op, mem::rd32(bus, a & !3));
                 let v = (self.r32(rt) & (0x00FF_FFFFu32 >> s)) | (w << (24 - s));
                 self.set32(rt, v);
                 cost::LOAD
@@ -334,13 +343,14 @@ impl Ee {
                 if a & 3 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                let v = mem::rd32(bus, a);
+                let v = m!(self, bus, op, mem::rd32(bus, a));
                 self.set32(rt, v);
                 cost::LOAD
             }
             0x24 => {
                 let a = self.ea(op);
-                self.set64(rt, mem::rd8(bus, a) as u64);
+                let v = m!(self, bus, op, mem::rd8(bus, a));
+                self.set64(rt, v as u64);
                 cost::LOAD
             }
             0x25 => {
@@ -348,14 +358,15 @@ impl Ee {
                 if a & 1 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                self.set64(rt, mem::rd16(bus, a) as u64);
+                let v = m!(self, bus, op, mem::rd16(bus, a));
+                self.set64(rt, v as u64);
                 cost::LOAD
             }
             0x26 => {
                 // LWR
                 let a = self.ea(op);
                 let s = (a & 3) * 8;
-                let w = mem::rd32(bus, a & !3);
+                let w = m!(self, bus, op, mem::rd32(bus, a & !3));
                 if s == 0 {
                     self.set32(rt, w);
                 } else {
@@ -371,12 +382,13 @@ impl Ee {
                 if a & 3 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                self.set64(rt, mem::rd32(bus, a) as u64);
+                let v = m!(self, bus, op, mem::rd32(bus, a));
+                self.set64(rt, v as u64);
                 cost::LOAD
             }
             0x28 => {
                 let a = self.ea(op);
-                mem::wr8(bus, a, self.r32(rt) as u8);
+                m!(self, bus, op, mem::wr8(bus, a, self.r32(rt) as u8));
                 cost::STORE
             }
             0x29 => {
@@ -384,7 +396,7 @@ impl Ee {
                 if a & 1 != 0 {
                     return self.address_error(bus, true, a, op);
                 }
-                mem::wr16(bus, a, self.r32(rt) as u16);
+                m!(self, bus, op, mem::wr16(bus, a, self.r32(rt) as u16));
                 cost::STORE
             }
             0x2A => {
@@ -392,9 +404,9 @@ impl Ee {
                 let a = self.ea(op);
                 let s = (a & 3) * 8;
                 let al = a & !3;
-                let m = mem::rd32(bus, al);
+                let m = m!(self, bus, op, mem::rd32_w(bus, al));
                 let v = (self.r32(rt) >> (24 - s)) | (m & (0xFFFF_FF00u32 << s));
-                mem::wr32(bus, al, v);
+                m!(self, bus, op, mem::wr32(bus, al, v));
                 cost::STORE
             }
             0x2B => {
@@ -402,7 +414,7 @@ impl Ee {
                 if a & 3 != 0 {
                     return self.address_error(bus, true, a, op);
                 }
-                mem::wr32(bus, a, self.r32(rt));
+                m!(self, bus, op, mem::wr32(bus, a, self.r32(rt)));
                 cost::STORE
             }
             0x2C => {
@@ -410,9 +422,9 @@ impl Ee {
                 let a = self.ea(op);
                 let s = (a & 7) * 8;
                 let al = a & !7;
-                let m = mem::rd64(bus, al);
+                let m = m!(self, bus, op, mem::rd64_w(bus, al));
                 let keep = if s == 56 { 0 } else { u64::MAX << (s + 8) };
-                mem::wr64(bus, al, (self.r64(rt) >> (56 - s)) | (m & keep));
+                m!(self, bus, op, mem::wr64(bus, al, (self.r64(rt) >> (56 - s)) | (m & keep)));
                 cost::STORE
             }
             0x2D => {
@@ -420,9 +432,9 @@ impl Ee {
                 let a = self.ea(op);
                 let s = (a & 7) * 8;
                 let al = a & !7;
-                let m = mem::rd64(bus, al);
+                let m = m!(self, bus, op, mem::rd64_w(bus, al));
                 let keep = if s == 0 { 0 } else { u64::MAX >> (64 - s) };
-                mem::wr64(bus, al, (self.r64(rt) << s) | (m & keep));
+                m!(self, bus, op, mem::wr64(bus, al, (self.r64(rt) << s) | (m & keep)));
                 cost::STORE
             }
             0x2E => {
@@ -430,9 +442,9 @@ impl Ee {
                 let a = self.ea(op);
                 let s = (a & 3) * 8;
                 let al = a & !3;
-                let m = mem::rd32(bus, al);
+                let m = m!(self, bus, op, mem::rd32_w(bus, al));
                 let v = (self.r32(rt) << s) | (m & (0x00FF_FFFFu32 >> (24 - s)));
-                mem::wr32(bus, al, v);
+                m!(self, bus, op, mem::wr32(bus, al, v));
                 cost::STORE
             }
             0x2F => cost::ALU, // CACHE
@@ -442,7 +454,7 @@ impl Ee {
                 if a & 3 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                self.fpr[rt] = mem::rd32(bus, a);
+                self.fpr[rt] = m!(self, bus, op, mem::rd32(bus, a));
                 cost::LOAD
             }
             0x33 => cost::ALU, // PREF
@@ -453,7 +465,8 @@ impl Ee {
                 if a & 7 != 0 {
                     return self.address_error(bus, false, a, op);
                 }
-                self.set64(rt, mem::rd64(bus, a));
+                let v = m!(self, bus, op, mem::rd64(bus, a));
+                self.set64(rt, v);
                 cost::LOAD
             }
             0x39 => {
@@ -462,7 +475,7 @@ impl Ee {
                 if a & 3 != 0 {
                     return self.address_error(bus, true, a, op);
                 }
-                mem::wr32(bus, a, self.fpr[rt]);
+                m!(self, bus, op, mem::wr32(bus, a, self.fpr[rt]));
                 cost::STORE
             }
             0x3E => crate::vu::sqc2(self, bus, op),
@@ -472,7 +485,7 @@ impl Ee {
                 if a & 7 != 0 {
                     return self.address_error(bus, true, a, op);
                 }
-                mem::wr64(bus, a, self.r64(rt));
+                m!(self, bus, op, mem::wr64(bus, a, self.r64(rt)));
                 cost::STORE
             }
             _ => self.exception(bus, exc::RI, op),
@@ -728,6 +741,7 @@ mod tests {
     fn setup(prog: &[u32]) -> (Ee, Bus) {
         let mut ee = Ee::new();
         let mut bus = Bus::new();
+        bus.mmu.install_flat();
         for (k, w) in prog.iter().enumerate() {
             bus.write32(BASE + 4 * k as u32, *w);
         }

@@ -18,6 +18,7 @@ pub mod scheduler;
 pub mod system;
 pub mod sif;
 pub mod timers;
+pub mod tlbtest;
 pub mod vif;
 pub mod vu;
 pub mod wasm_api;

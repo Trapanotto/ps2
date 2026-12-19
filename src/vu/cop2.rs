@@ -175,7 +175,7 @@ pub fn lqc2(ee: &mut Ee, bus: &mut Bus, op: u32) -> u32 {
     let base = ((op >> 21) & 31) as usize;
     let ft = ((op >> 16) & 31) as usize;
     let a = (ee.gpr[base] as u32).wrapping_add(op as i16 as i32 as u32) & !15;
-    let v = bus.read128(a);
+    let Some(v) = crate::ee::mem::rd128(bus, a) else { return ee.mem_fault(bus, op) };
     if ft != 0 {
         bus.vu0.vf[ft] = from_u128(v);
     }
@@ -187,6 +187,9 @@ pub fn sqc2(ee: &mut Ee, bus: &mut Bus, op: u32) -> u32 {
     let base = ((op >> 21) & 31) as usize;
     let ft = ((op >> 16) & 31) as usize;
     let a = (ee.gpr[base] as u32).wrapping_add(op as i16 as i32 as u32) & !15;
-    bus.write128(a, to_u128(bus.vu0.vf[ft]));
+    let v = to_u128(bus.vu0.vf[ft]);
+    if crate::ee::mem::wr128(bus, a, v).is_none() {
+        return ee.mem_fault(bus, op);
+    }
     1
 }

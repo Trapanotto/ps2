@@ -68,7 +68,7 @@ use std::collections::HashMap;
 
 use super::block::{self, Entry, Ins, IDLE_GIVE_UP, MAP_MASK, PAGE_SHIFT};
 use super::Ee;
-use crate::bus::{Bus, BIOS_BASE, RAM_SIZE};
+use crate::bus::Bus;
 use emit::{Addrs, Imports};
 
 /// Values the generated code writes for `Ee::run` (field offsets in `off`).
@@ -92,6 +92,9 @@ pub struct JitIo {
     pub reason: u32,
     /// Region-to-region calls in the current chain (`emit::MAX_HOPS`).
     pub depth: u32,
+    /// A slow-path access helper hit a TLB / address fault (`bus.mmu.fault`); the generated
+    /// code raises it through `ps2jit_fault`.
+    pub fault: u8,
 }
 
 /// Field offsets used by generated code.
@@ -125,6 +128,7 @@ pub(crate) mod off {
     pub const JIO_RES_K: usize = JIO + offset_of!(JitIo, res_k);
     pub const JIO_REASON: usize = JIO + offset_of!(JitIo, reason);
     pub const JIO_DEPTH: usize = JIO + offset_of!(JitIo, depth);
+    pub const JIO_FAULT: usize = JIO + offset_of!(JitIo, fault);
     pub const JIO_PROBE_PC: usize = JIO + offset_of!(JitIo, probe_pc);
     pub const JIO_PROBE_START: usize = JIO + offset_of!(JitIo, probe_start);
     pub const JIO_PROBE_EPOCH: usize = JIO + offset_of!(JitIo, probe_epoch);
@@ -135,6 +139,10 @@ pub(crate) mod off {
     pub const BUS_PROBE_EXT: usize = CODE + offset_of!(CodePages, probe_ext);
     pub const BUS_PROBE_DIRTY: usize = CODE + offset_of!(CodePages, probe_dirty);
     pub const BUS_IOP_EPOCH: usize = offset_of!(Bus, iop_epoch);
+    /// `Bus::mmu.rt` / `.wt`: active virtual-page tables (`tlb::Mmu`).
+    const MMU: usize = offset_of!(Bus, mmu);
+    pub const BUS_MMU_RT: usize = MMU + offset_of!(crate::ee::tlb::Mmu, rt);
+    pub const BUS_MMU_WT: usize = MMU + offset_of!(crate::ee::tlb::Mmu, wt);
     /// VU0 registers (relative to the bus pointer).
     const VU0: usize = offset_of!(Bus, vu0);
     pub const VU_VF: usize = VU0 + offset_of!(Vu, vf);
@@ -174,6 +182,8 @@ pub(crate) struct PBlock {
     /// An idle candidate the generated code handles itself (`emit::idle_handled`).
     pub idle_jr: bool,
     pub ram: bool,
+    /// Physical page (`addr >> PAGE_SHIFT`) the block was decoded from (RAM blocks).
+    pub ppage: u32,
 }
 
 /// A region to translate: blocks in layout order and their instructions.
@@ -362,6 +372,8 @@ impl JitState {
         self.free.clear();
         self.emap.iter_mut().for_each(|e| *e = EEnt::NONE);
         self.queue.clear();
+        // Blocks that were already hot (queued or compiled) must be able to seed again.
+        self.hits.clear();
         self.live_bytes = 0;
         self.stats.flushes += 1;
         self.stats.live_regions = 0;
@@ -573,7 +585,8 @@ impl Ee {
             let p = self.probe.as_ref().unwrap();
             (self.jio.probe_pc, self.jio.probe_start, self.jio.probe_epoch) = (p.pc, p.start, p.epoch);
         }
-        let flags = (park_ok as u32 * emit::FL_PARK as u32) | (self.idle_skip as u32 * emit::FL_IDLE as u32);
+        let user = bus.mmu.mode != crate::ee::tlb::Mode::Kernel;
+        let flags = (park_ok as u32 * emit::FL_PARK as u32) | (self.idle_skip as u32 * emit::FL_IDLE as u32) | (user as u32 * emit::FL_USER as u32);
         self.blk_limit = lim;
         self.blk_hard = false;
         self.jit.stats.calls += 1;
@@ -627,13 +640,13 @@ impl Ee {
             let mut jgen = vec![0u32; 4 * nb + emit::DYN_HASH].into_boxed_slice();
             for (k, b) in plan.blocks.iter().enumerate() {
                 jgen[4 * k + 2] = b.pc;
-                jgen[4 * k + 3] = b.ram as u32 | (b.idle_cand as u32) << 1;
+                jgen[4 * k + 3] = b.ram as u32 | (b.idle_cand as u32) << 1 | b.ppage << 12;
                 let slot = 4 * nb + (b.pc as usize >> 2) % emit::DYN_HASH;
                 if jgen[slot] == 0 {
                     jgen[slot] = k as u32 + 1;
                 }
                 if b.ram {
-                    let g = bus.code.gen(b.pc & 0x1FFF_FFFF);
+                    let g = bus.code.gen(b.ppage << super::block::PAGE_SHIFT);
                     let e = self.blocks.map[map_index(b.pc)];
                     let same = e.pc == b.pc && e.gen == g && same_block(&plan.ins[b.start..b.start + b.len], &self.blocks.arena, &e);
                     (jgen[4 * k], jgen[4 * k + 1]) = if same { (g, e.start) } else { (g ^ DEAD, u32::MAX) };
@@ -720,14 +733,12 @@ impl Ee {
                     }
                 }
             }
-            if pc & 3 != 0 || pc >= 0xFFFF_8000 {
+            if pc & 3 != 0 {
                 continue;
             }
-            let phys = pc & 0x1FFF_FFFF;
-            let ram = (phys as usize) < RAM_SIZE;
-            if !ram && !(phys >= BIOS_BASE && ((phys - BIOS_BASE) as usize) < bus.bios.len()) {
-                continue;
-            }
+            // Translated now: valid until the next decoded-code flush (any TLB change that
+            // affects a page holding code flushes everything, see `tlb.rs`).
+            let Some((phys, ram)) = Ee::code_phys_plan(bus, pc) else { continue };
             let start = p.ins.len();
             let sc = block::scan(bus, pc, self.block_max, &mut p.ins);
             let len = p.ins.len() - start;
@@ -752,7 +763,10 @@ impl Ee {
                 q.push_back(s);
             }
             p.index.insert(pc, p.blocks.len());
-            p.blocks.push(PBlock { pc, start, len, plen: sc.plen, idle_cand, idle_jr: idle_jr && sc.pure_, ram });
+            if ram {
+                bus.mmu.note_code(pc);
+            }
+            p.blocks.push(PBlock { pc, start, len, plen: sc.plen, idle_cand, idle_jr: idle_jr && sc.pure_, ram, ppage: phys >> PAGE_SHIFT });
         }
         if p.blocks.is_empty() {
             return None;
@@ -812,11 +826,20 @@ pub unsafe extern "C" fn ps2jit_call(ee: *mut Ee, bus: *mut Bus, ins: *const Ins
 
 macro_rules! rd_helper {
     ($name:ident, $slow:ident, $t:ty) => {
+        /// Slow-path load; on a TLB / address fault returns 0 and sets `JitIo::fault`.
+        ///
         /// # Safety
         /// Called only by generated code with valid pointers.
         #[no_mangle]
         pub unsafe extern "C" fn $name(ee: *mut Ee, bus: *mut Bus, a: u32, now: u64) -> $t {
-            block::$slow(&mut *ee, &mut *bus, a, now) as $t
+            let ee = &mut *ee;
+            match block::$slow(ee, &mut *bus, a, now) {
+                Some(v) => v as $t,
+                None => {
+                    ee.jio.fault = 1;
+                    0
+                }
+            }
         }
     };
 }
@@ -830,9 +853,14 @@ rd_helper!(ps2jit_rd64, ld64_slow, u64);
 #[no_mangle]
 pub unsafe extern "C" fn ps2jit_rd128(ee: *mut Ee, bus: *mut Bus, a: u32, now: u64, rt: u32) {
     let ee = &mut *ee;
-    let v = block::ld128_slow(ee, &mut *bus, a, now);
-    ee.gpr[(rt & 31) as usize] = v;
+    match block::ld128_slow(ee, &mut *bus, a, now) {
+        Some(v) => ee.gpr[(rt & 31) as usize] = v,
+        None => ee.jio.fault = 1,
+    }
 }
+
+/// `status` bit of a store helper that faulted (nothing was written).
+const ST_FAULT: u32 = 8;
 
 macro_rules! wr_helper {
     ($name:ident, $slow:ident, $t:ty, $arg:ty) => {
@@ -841,8 +869,10 @@ macro_rules! wr_helper {
         #[no_mangle]
         pub unsafe extern "C" fn $name(ee: *mut Ee, bus: *mut Bus, a: u32, v: $arg, now: u64) -> u32 {
             let ee = &mut *ee;
-            block::$slow(ee, &mut *bus, a, v as $t, now);
-            status(ee)
+            match block::$slow(ee, &mut *bus, a, v as $t, now) {
+                Some(()) => status(ee),
+                None => ST_FAULT,
+            }
         }
     };
 }
@@ -856,8 +886,22 @@ wr_helper!(ps2jit_wr64, st64_slow, u64, u64);
 #[no_mangle]
 pub unsafe extern "C" fn ps2jit_wr128(ee: *mut Ee, bus: *mut Bus, a: u32, lo: u64, hi: u64, now: u64) -> u32 {
     let ee = &mut *ee;
-    block::st128_slow(ee, &mut *bus, a, lo as u128 | (hi as u128) << 64, now);
-    status(ee)
+    match block::st128_slow(ee, &mut *bus, a, lo as u128 | (hi as u128) << 64, now) {
+        Some(()) => status(ee),
+        None => ST_FAULT,
+    }
+}
+
+/// Raise the exception of the access of `ins` that a slow-path helper reported as faulting
+/// (`bus.mmu.fault`); the generated code leaves with a hard exit.
+///
+/// # Safety
+/// Called only by generated code with valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn ps2jit_fault(ee: *mut Ee, bus: *mut Bus, ins: *const Ins, now: u64) -> u64 {
+    let ee = &mut *ee;
+    ee.jio.fault = 0;
+    block::mem_fault(ee, &mut *bus, &*ins, now)
 }
 
 /// A RAM store hit a page holding decoded code (the generated code checked the flag).

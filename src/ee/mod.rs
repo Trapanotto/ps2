@@ -13,6 +13,7 @@ pub mod interpreter;
 pub mod jit;
 pub(crate) mod mem;
 pub mod mmi;
+pub mod tlb;
 
 pub struct Ee {
     /// 128-bit general purpose registers. gpr[0] must always read 0.

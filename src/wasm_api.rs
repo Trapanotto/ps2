@@ -298,8 +298,8 @@ pub extern "C" fn ps2_jit_fuzz(seed: u32, rounds: u32, cycles: u32, broken: i32)
     crate::ee::jit::emit::BREAK_XOR.store(false, Ordering::Relaxed);
     crate::ee::jit::emit::BREAK_COP2.store(false, Ordering::Relaxed);
     *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
-        "{} rounds, {} failing | region calls {} resumes {} regions {} exits {:?} | runs while probing {} probe skips {} | {}",
-        r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.first
+        "{} rounds, {} failing | region calls {} resumes {} regions {} exits {:?} | runs while probing {} probe skips {} | TLB exceptions {} | {}",
+        r.rounds, r.failures, r.calls, r.resumes, r.regions, r.exits, r.probing, r.loop_skips, r.tlb_faults, r.first
     );
     r.failures
 }
