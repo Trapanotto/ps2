@@ -394,6 +394,20 @@ mod tests {
     }
     const BTN_TEST: u16 = 1 << 14; // Cross
 
+    /// 0x41 reports the reply-byte mask only in analog mode; 0x40 answers there too.
+    #[test]
+    fn query_mask_depends_on_mode() {
+        let mut bus = Bus::new();
+        run(&mut bus, 0, &[0x01, 0x43, 0, 1, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x41, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0, 0, 0, 0, 0, 0]);
+        run(&mut bus, 0, &[0x01, 0x44, 0, 1, 3, 0, 0, 0, 0]);
+        let r = run(&mut bus, 0, &[0x01, 0x41, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A]);
+        let r = run(&mut bus, 0, &[0x01, 0x40, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(r, vec![0xFF, 0xF3, 0x5A, 0x00, 0x00, 0x02, 0x00, 0x00, 0x5A]);
+    }
+
     #[test]
     fn config_mode() {
         let mut bus = Bus::new();
