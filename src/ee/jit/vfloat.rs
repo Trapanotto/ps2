@@ -128,13 +128,15 @@ pub fn vadd(f: &mut Func, a: u32, b: u32, sub: bool, lo: u32, hi: u32, t: [u32; 
         f.set(pa);
         push(f, b);
         f.set(pb);
-        f.get(pa).vconst(EXP64).v(V128_AND).get(pb).vconst(EXP64).v(V128_AND).v(F64X2_MAX);
+        f.get(pa).vconst(EXP64).v(V128_AND).get(pb).vconst(EXP64).v(V128_AND).v(F64X2_PMAX);
         f.vconst(P2M24).v(F64X2_MUL).set(q);
         f.vconst(EXPSUM).get(q).v(I64X2_SUB).set(inv);
+        // trunc(a / q) +- trunc(b / q) is an exact integer below 2^27; one scaling by q
+        // (a power of two) gives the exact aligned sum.
         for x in [pa, pb] {
-            f.get(x).get(inv).v(F64X2_MUL).v(F64X2_TRUNC).get(q).v(F64X2_MUL);
+            f.get(x).get(inv).v(F64X2_MUL).v(F64X2_TRUNC);
         }
-        f.v(if sub { F64X2_SUB } else { F64X2_ADD }).set(out);
+        f.v(if sub { F64X2_SUB } else { F64X2_ADD }).get(q).v(F64X2_MUL).set(out);
     }
 }
 

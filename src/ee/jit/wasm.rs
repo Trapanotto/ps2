@@ -180,7 +180,7 @@ pub mod simd {
     pub const I32X4_GE_S: u32 = 0x3F;
     pub const F64X2_TRUNC: u32 = 0x7A;
     pub const I64X2_SUB: u32 = 0xD1;
-    pub const F64X2_MAX: u32 = 0xF5;
+    pub const F64X2_PMAX: u32 = 0xF7;
     pub const F64X2_CONVERT_LOW_I32X4_S: u32 = 0xFE;
     pub const F32X4_EQ: u32 = 0x41;
     pub const F32X4_LT: u32 = 0x43;

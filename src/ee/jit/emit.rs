@@ -1933,17 +1933,18 @@ impl Em<'_> {
                     exp(self, la);
                     exp(self, lb);
                     self.f.op(I32_SUB).set(d);
-                    // x &= d < 25 ? -1 << (d - 1) : SIGN (for d >= 1)
+                    // x &= d < 25 ? -1 << (d - 1) : SIGN, only for d >= 2 (d = 1 keeps every
+                    // bit). Branches: a branch-free version is slower on dependent FPU chains.
                     let cut = |e: &mut Self, x: u32| {
                         e.f.get(x).i32c(-1).get(d).i32c(1).op(I32_SUB).op(I32_SHL).op(I32_AND);
                         e.f.get(x).u32c(0x8000_0000).op(I32_AND);
                         e.f.get(d).i32c(25).op(I32_LT_S).op(SELECT).set(x);
                     };
-                    self.f.get(d).i32c(0).op(I32_GT_S);
+                    self.f.get(d).i32c(1).op(I32_GT_S);
                     self.f.if_();
                     cut(self, lb);
                     self.f.else_();
-                    self.f.get(d).i32c(0).op(I32_LT_S);
+                    self.f.get(d).i32c(-1).op(I32_LT_S);
                     self.f.if_();
                     self.f.i32c(0).get(d).op(I32_SUB).set(d);
                     cut(self, la);
