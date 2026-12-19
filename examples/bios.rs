@@ -296,6 +296,11 @@ fn main() {
     let mut iop_dis: Vec<(u32, u32)> = Vec::new();
     let mut dump_ram: Option<String> = None;
     let mut tlb_dump = false;
+    // --mc <file> / --mc1 <file>: memory card image for slot 0 / 1 (created formatted when the
+    // file does not exist, or blank with --mc-blank; written back at the end if modified).
+    let mut mc_files: [Option<String>; 2] = [None, None];
+    let mut mc_blank = false;
+    let mut mc_trace: Option<usize> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -348,6 +353,11 @@ fn main() {
                 let (a, n) = s.split_once(',').unwrap_or((&s, "32"));
                 iop_dis.push((u32::from_str_radix(a, 16).unwrap_or(0), n.parse().unwrap_or(32)));
             }
+            "--mc" => mc_files[0] = args.next(),
+            "--mc1" => mc_files[1] = args.next(),
+            "--mc-blank" => mc_blank = true,
+            // --mc-trace <n>: print the first n SIO2 transfers (pad / card) at the end.
+            "--mc-trace" => mc_trace = args.next().and_then(|s| s.parse().ok()),
             "--fbhash-every" => fbhash_every = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             _ if path.is_none() => path = Some(a),
             _ => frames = a.parse().unwrap_or(frames),
@@ -376,6 +386,17 @@ fn main() {
         }
     }
     sys.boot_bios(&data);
+    for (slot, f) in mc_files.iter().enumerate() {
+        if let Some(f) = f {
+            let card = match std::fs::read(f) {
+                Ok(img) => ps2_core::iop::mcd::MemCard::from_image(&img).unwrap_or_else(|| panic!("{f}: not a memory card image")),
+                Err(_) if mc_blank => ps2_core::iop::mcd::MemCard::new_blank(),
+                Err(_) => ps2_core::iop::mcd::MemCard::new_formatted(),
+            };
+            sys.bus.iop.sio2.cards[slot] = Some(Box::new(card));
+        }
+    }
+    sys.bus.iop.sio2.trace_on = mc_trace.is_some();
     if let Some(p) = &nvram_in {
         let n = std::fs::read(p).expect("read nvram");
         sys.bus.iop.cdvd.nvram[..n.len().min(1024)].copy_from_slice(&n[..n.len().min(1024)]);
@@ -588,6 +609,22 @@ fn main() {
         let p = out_dir.join("vram.png");
         std::fs::write(&p, encode_png(w, h, &sys.bus.gs.dump_rect(fb, w, h))).ok();
         println!("wrote {}", p.display());
+    }
+    for (slot, f) in mc_files.iter().enumerate() {
+        if let (Some(f), Some(c)) = (f, sys.bus.iop.sio2.cards[slot].as_ref()) {
+            if c.dirty || !std::path::Path::new(f).exists() {
+                std::fs::write(f, &c.raw).expect("write memory card");
+                println!("--- memory card {slot} written to {f} (dirty pages: {})", c.dirty_bits.iter().map(|b| b.count_ones()).sum::<u32>());
+            }
+            if !c.unknown.is_empty() {
+                println!("--- card {slot} unknown commands: {:02x?}", c.unknown);
+            }
+        }
+    }
+    if let Some(n) = mc_trace {
+        for l in sys.bus.iop.sio2.trace.iter().take(n) {
+            println!("sio2: {l}");
+        }
     }
     if let Some(p) = png {
         write_png(std::path::Path::new(&p), &sys);
