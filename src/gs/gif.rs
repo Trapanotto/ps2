@@ -22,6 +22,47 @@ impl Default for GifPath {
 }
 
 impl Gs {
+    /// Decode a whole number of quadwords. IMAGE data goes to the transfer code as one slice
+    /// per run, PACKED A+D (the common register-write packet) is decoded in a tight loop.
+    pub(super) fn gif_run(&mut self, data: &[u8]) {
+        let qw = |o: usize| {
+            (
+                u64::from_le_bytes(data[o..o + 8].try_into().unwrap()),
+                u64::from_le_bytes(data[o + 8..o + 16].try_into().unwrap()),
+            )
+        };
+        let mut off = 0;
+        while off < data.len() {
+            let g = self.gif;
+            if g.nloop == 0 {
+                let (lo, hi) = qw(off);
+                self.gif_qword(lo, hi);
+                off += 16;
+            } else if g.flg >= 2 {
+                // IMAGE: nloop quadwords of pixel data.
+                let n = (g.nloop as usize).min((data.len() - off) / 16);
+                let t = self.prof.start();
+                self.trx_data(&data[off..off + n * 16]);
+                self.prof.stop(super::prof::P_XFER, t);
+                self.gif.nloop -= n as u32;
+                off += n * 16;
+            } else if g.flg == 0 && g.nreg == 1 && g.regs & 0xF == 0xE {
+                // A+D: the register address is in the high half of every quadword.
+                let n = (g.nloop as usize).min((data.len() - off) / 16);
+                for _ in 0..n {
+                    let (lo, hi) = qw(off);
+                    self.write_reg((hi & 0xFF) as u8, lo);
+                    off += 16;
+                }
+                self.gif.nloop -= n as u32;
+            } else {
+                let (lo, hi) = qw(off);
+                self.gif_qword(lo, hi);
+                off += 16;
+            }
+        }
+    }
+
     pub(super) fn gif_qword(&mut self, lo: u64, hi: u64) {
         if self.gif.nloop == 0 {
             let nloop = (lo & 0x7FFF) as u32;
@@ -62,9 +103,15 @@ impl Gs {
                 }
             }
             _ => {
+                #[cfg(test)]
+                if self.use_ref {
+                    self.trx_write_ref(lo);
+                    self.trx_write_ref(hi);
+                    self.gif.nloop -= 1;
+                    return;
+                }
                 let t = self.prof.start();
-                self.trx_write(lo);
-                self.trx_write(hi);
+                self.trx_data(&[lo.to_le_bytes(), hi.to_le_bytes()].concat());
                 self.gif.nloop -= 1;
                 self.prof.stop(super::prof::P_XFER, t);
             }

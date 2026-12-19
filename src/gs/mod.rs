@@ -143,6 +143,9 @@ pub struct Gs {
     pub rec: Option<Vec<u8>>,
     /// Diagnostics / tests: always use the generic per-pixel pipeline.
     pub generic_only: bool,
+    /// Tests: use the per-word reference GIF / image transfer code.
+    #[cfg(test)]
+    pub(crate) use_ref: bool,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -166,6 +169,8 @@ impl Gs {
             prof: prof::Prof::default(),
             rec: None,
             generic_only: false,
+            #[cfg(test)]
+            use_ref: false,
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,
@@ -356,11 +361,17 @@ impl Gs {
             self.gif_path = path;
         }
         let t = self.prof.start();
-        for qw in data.chunks_exact(16) {
-            let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
-            let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
-            self.gif_qword(lo, hi);
+        #[cfg(test)]
+        if self.use_ref {
+            for qw in data.chunks_exact(16) {
+                let lo = u64::from_le_bytes(qw[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(qw[8..16].try_into().unwrap());
+                self.gif_qword(lo, hi);
+            }
+            self.prof.stop(prof::P_GIF, t);
+            return;
         }
+        self.gif_run(&data[..data.len() & !15]);
         self.prof.stop(prof::P_GIF, t);
     }
 

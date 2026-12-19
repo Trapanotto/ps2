@@ -1039,8 +1039,24 @@ impl Gs {
         g.up = Upload { active: t.active, psm: t.psm, bp: t.bp, bw: t.bw, sx: t.sx, sy: t.sy, w: t.w, h: t.h, done: 0, byte: len };
     }
 
-    /// 64 bits of host->local transfer data.
-    pub(super) fn gpu_trx_write(&mut self, d: u64) {
+    /// Host->local transfer data (whole 64-bit words, never past the end of the transfer).
+    pub(super) fn gpu_trx_data(&mut self, data: &[u8]) {
+        let g = self.gpu.as_mut().unwrap();
+        if !g.up.active {
+            return;
+        }
+        g.upload.extend_from_slice(data);
+        let bpp = bits_per_pixel(g.up.psm);
+        let total = g.up.w * g.up.h;
+        let received = g.up.done + ((g.upload.len() as u32 - g.up.byte) * 8) / bpp;
+        if received >= total {
+            g.sync_upload();
+        }
+    }
+
+    /// Reference for `gpu_trx_data`: one 64-bit word.
+    #[cfg(test)]
+    pub(super) fn gpu_trx_write_ref(&mut self, d: u64) {
         let g = self.gpu.as_mut().unwrap();
         if !g.up.active {
             self.trx.active = false;
