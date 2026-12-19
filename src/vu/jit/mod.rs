@@ -29,6 +29,7 @@
 //! and out of the same address), keyed by a hash of their words.
 
 pub(crate) mod emit;
+pub(crate) mod ftable;
 pub(crate) mod fuzz;
 pub(crate) mod plan;
 

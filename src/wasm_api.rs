@@ -487,6 +487,19 @@ pub extern "C" fn ps2_vu1_jit_selftest(runs: u32) -> u32 {
     f
 }
 
+/// PS2 float rule table (`vu::jit::ftable`) on every path: EE interpreter, block
+/// interpreter, EE JIT, VU1 interpreter, VU1 JIT. Returns the number of failing checks; the
+/// message holds the counts and the first failures.
+#[no_mangle]
+pub extern "C" fn ps2_float_table() -> u32 {
+    let r = crate::vu::jit::ftable::run();
+    *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
+        "{} checks, {} failing | EE JIT region calls {} | VU1 JIT pairs {} | {}",
+        r.checks, r.failures, r.ee_jit_calls, r.vu1_jit_pairs, r.first
+    );
+    r.failures
+}
+
 /// VU1 benchmark: `runs` runs of a transform loop over `verts` vertices with the recompiler
 /// on (`jit` 1) or off. Returns the number of instruction pairs executed; the message holds
 /// the resulting state hash.
