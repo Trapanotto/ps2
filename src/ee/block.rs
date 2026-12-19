@@ -1309,6 +1309,7 @@ pub(crate) const PROBE_GIVE_UP: u8 = 4;
 // iteration is a fixed point: further iterations up to the stop point are skipped like a
 /// single-block idle loop. The probe can span `run` calls (polling loops that make syscalls
 /// end the chain at SYSCALL and ERET); `Bus::iop_epoch` (events, IOP I/O writes) restarts it.
+#[derive(Default)]
 pub(crate) struct Probe {
     pub(crate) pc: u32,
     pub(crate) start: u64,
@@ -2401,3 +2402,7 @@ mod tests {
         assert!(total_blocks > 10_000, "{total_blocks}");
     }
 }
+
+// ---- save states (`crate::savestate`) ----
+crate::savestate::snap_struct!(Probe { pc, start, epoch, gpr, hi, lo, sa, facc, fcr31, fpr, cop0 });
+crate::savestate::snap_struct!(CodePages { probe, probe_dirty, probe_ext } skip { flags, gen });

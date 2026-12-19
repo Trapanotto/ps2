@@ -644,3 +644,5 @@ mod tests {
         assert_eq!(blk.state_hash(), step.state_hash());
     }
 }
+
+crate::savestate::snap_struct!(System { ee, iop, iop_debt, iop_enabled, bus, scanline, frame, fb, fb_width, fb_height, frame_done, fast_boot } skip { ee_mode, prof });

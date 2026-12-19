@@ -58,3 +58,5 @@ mod tests {
         b.write128(0x1000_6000, 0x1234);
     }
 }
+
+crate::savestate::snap_struct!(Gif { ctrl, mode });

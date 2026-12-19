@@ -955,3 +955,6 @@ pub fn on_event(bus: &mut Bus) {
 pub(crate) fn dma_time(bus: &Bus) -> u64 {
     bus.ipu.clock.max(bus.sched.now()) + 1
 }
+
+crate::savestate::snap_struct!(Ipu { ctrl, cmd_data, busy, cmd, inbuf, rd, outq, iq, vqclut, th, dc_pred, clock, done_at } skip { stats, trace });
+crate::savestate::snap_struct!(Active { word, units, qsc, done });

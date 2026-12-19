@@ -284,3 +284,5 @@ impl Gs {
         std::mem::take(&mut self.dl.event)
     }
 }
+
+crate::savestate::snap_struct!(Download { data, pos, waiting, event });

@@ -325,3 +325,6 @@ mod tests {
         assert_ne!(b.intc.stat & (1 << 9), 0);
     }
 }
+
+crate::savestate::snap_struct!(Timers { t, deferred });
+crate::savestate::snap_struct!(Timer { count, mode, comp, hold, ts });

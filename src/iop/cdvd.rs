@@ -1536,3 +1536,10 @@ mod tests {
         assert_eq!(read8(&mut bus, 0x1F40_200B), ST_PAUSE);
     }
 }
+
+crate::savestate::snap_struct!(Cdvd { n_cmd, n_params, n_busy, error, intr_stat, status, tray_state, disc_type, s_cmd, s_params, s_result, nvram, regs, drive, timing, unknown_seen, cfg_write, cfg_area, cfg_index } skip { disc });
+impl Default for Drive {
+    fn default() -> Self {
+        Self::new(Timing::Fast)
+    }
+}

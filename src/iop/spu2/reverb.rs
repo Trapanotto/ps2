@@ -158,3 +158,5 @@ impl Reverb {
         ((self.prev.0 + self.out.0) >> 1, (self.prev.1 + self.out.1) >> 1)
     }
 }
+
+crate::savestate::snap_struct!(Reverb { cur, odd, in_l, in_r, prev, out });

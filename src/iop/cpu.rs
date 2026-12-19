@@ -1253,3 +1253,5 @@ mod tests {
         assert_eq!(ram.tty, b"hello");
     }
 }
+
+crate::savestate::snap_struct!(IopCpu { gpr, pc, next_pc, hi, lo, cop0, delay_slot, taint, idle } skip { idle_cycles, insns, runs, hot, lazy_idle });

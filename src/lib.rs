@@ -15,6 +15,7 @@ pub mod hle;
 pub mod intc;
 pub mod ipu;
 pub mod iop;
+pub mod savestate;
 pub mod scheduler;
 pub mod system;
 pub mod sif;

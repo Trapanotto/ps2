@@ -937,3 +937,39 @@ mod tests {
         assert_eq!(bus.read128(0x1000_5000) as u32, 0x5000_0000 + 44);
     }
 }
+
+// ---- save states (`crate::savestate`) ----
+crate::savestate::snap_struct!(Vif {
+    stat, err, mark, cl, wl, mode, num, mask, code, itops, base, ofst, tops, itop, top, row, col, mskpath3,
+    st, up, pend_irq, stalled, queue, ubuf, ublen, dl_service
+});
+crate::savestate::snap_struct!(Unpack { addr, vn, vl, usn, m, unit, left, pos, cl, wl, filling, pad_left });
+impl crate::savestate::Snap for St {
+    fn save(&self, w: &mut crate::savestate::Writer) {
+        let t: (u8, u32, u32) = match *self {
+            St::Cmd => (0, 0, 0),
+            St::Mask => (1, 0, 0),
+            St::Row(n) => (2, n as u32, 0),
+            St::Col(n) => (3, n as u32, 0),
+            St::Mpg { left, pos } => (4, left, pos),
+            St::Direct { left } => (5, left, 0),
+            St::Unpack => (6, 0, 0),
+        };
+        crate::savestate::Snap::save(&t, w);
+    }
+    fn load(&mut self, r: &mut crate::savestate::Reader) -> crate::savestate::Res {
+        let mut t = (0u8, 0u32, 0u32);
+        crate::savestate::Snap::load(&mut t, r)?;
+        *self = match t {
+            (0, ..) => St::Cmd,
+            (1, ..) => St::Mask,
+            (2, n, _) => St::Row(n as u8),
+            (3, n, _) => St::Col(n as u8),
+            (4, left, pos) => St::Mpg { left, pos },
+            (5, left, _) => St::Direct { left },
+            (6, ..) => St::Unpack,
+            _ => return Err("save state: bad VIF state tag".into()),
+        };
+        Ok(())
+    }
+}

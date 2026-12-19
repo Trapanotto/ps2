@@ -125,3 +125,5 @@ mod tests {
         assert_eq!(s.next_timestamp(), u64::MAX);
     }
 }
+
+crate::savestate::snap_struct!(Scheduler { now, events, next });

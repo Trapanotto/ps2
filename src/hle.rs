@@ -47,8 +47,9 @@ const E_SEMA_ZERO: i64 = -419;
 const E_SEMA_OVF: i64 = -420;
 const E_NOT_WAIT: i64 = -415;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TState {
+    #[default]
     Dormant,
     Ready,
     Running,
@@ -57,8 +58,9 @@ pub enum TState {
     WaitSuspend,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Wait {
+    #[default]
     None,
     Sleep,
     Sema(u32),
@@ -133,6 +135,7 @@ impl Context {
     }
 }
 
+#[derive(Default)]
 struct Thread {
     state: TState,
     wait: Wait,
@@ -148,6 +151,7 @@ struct Thread {
     ctx: Context,
 }
 
+#[derive(Default)]
 struct Sema {
     count: i32,
     max: i32,
@@ -157,7 +161,7 @@ struct Sema {
     waiters: Vec<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Handler {
     id: u32,
     cause: u32,
@@ -165,19 +169,20 @@ struct Handler {
     arg: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Alarm {
     time: u32,
     handler: u32,
     arg: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Call {
     pc: u32,
     args: [u32; 4],
 }
 
+#[derive(Default)]
 struct Frame {
     ctx: Context,
     pending: VecDeque<Call>,
@@ -1384,5 +1389,46 @@ mod tests {
         let entry = crate::elf::load(&data, &mut bus).expect("demo.elf loads");
         assert_eq!(entry, 0x0010_0000);
         assert!(bus.ram[0x10_0000..0x10_0100].iter().any(|&b| b != 0));
+    }
+}
+
+// ---- save states (`crate::savestate`) ----
+crate::savestate::snap_struct!(HleState {
+    enabled, idle, threads, current, ready, semas, next_sema, intc_handlers, dmac_handlers, next_handler,
+    alarms, next_alarm, frames, vsync_flag, vsync_field, heap_end, stack_base, sif_regs, sif_dma_id,
+    custom_syscalls, warned
+});
+crate::savestate::snap_struct!(Thread { state, wait, func, stack, stack_size, gp, init_prio, prio, attr, option, wakeups, ctx });
+crate::savestate::snap_struct!(Sema { count, max, init, attr, option, waiters });
+crate::savestate::snap_struct!(Handler { id, cause, addr, arg });
+crate::savestate::snap_struct!(Alarm { time, handler, arg });
+crate::savestate::snap_struct!(Call { pc, args });
+crate::savestate::snap_struct!(Frame { ctx, pending });
+crate::savestate::snap_struct!(Context { gpr, hi, lo, sa, fpr, facc, fcr31, status, pc, next_pc, in_delay_slot, branch_pending });
+crate::savestate::snap_enum!(TState { Dormant, Ready, Running, Wait, Suspend, WaitSuspend });
+impl Default for Context {
+    fn default() -> Self {
+        Self::blank()
+    }
+}
+impl crate::savestate::Snap for Wait {
+    fn save(&self, w: &mut crate::savestate::Writer) {
+        let (tag, v): (u8, u32) = match *self {
+            Wait::None => (0, 0),
+            Wait::Sleep => (1, 0),
+            Wait::Sema(s) => (2, s),
+        };
+        crate::savestate::Snap::save(&(tag, v), w);
+    }
+    fn load(&mut self, r: &mut crate::savestate::Reader) -> crate::savestate::Res {
+        let mut t = (0u8, 0u32);
+        crate::savestate::Snap::load(&mut t, r)?;
+        *self = match t {
+            (0, _) => Wait::None,
+            (1, _) => Wait::Sleep,
+            (2, s) => Wait::Sema(s),
+            _ => return Err("save state: bad HLE wait tag".into()),
+        };
+        Ok(())
     }
 }

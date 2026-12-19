@@ -646,3 +646,9 @@ pub fn adma_push(s: &mut super::Spu2, core: usize, data: &[u8]) -> bool {
     a.fill(core, sram, &mut mix.irq);
     a.queued() > 0
 }
+
+crate::savestate::snap_struct!(Mixer { cores, samples, irq, irqinfo, irq_count, adma_done, hash } skip { audio });
+crate::savestate::snap_struct!(CoreMix { voices, endx, kon, koff, noise, mvol, reverb, adma, out, keyons, active_mask });
+crate::savestate::snap_struct!(Voice { nax, lsa_manual, block, flags, dec, pos, hist, interp, counter, adsr, vol, out, active });
+crate::savestate::snap_struct!(Noise { level, timer });
+crate::savestate::snap_struct!(Adma { queue, rd, pos, free, half_w, on, blocks, underruns });

@@ -355,3 +355,6 @@ mod tests {
         assert_eq!(b.iop.intc.stat, 1 << intc::INT_TIMER1);
     }
 }
+
+crate::savestate::snap_struct!(Timers { t });
+crate::savestate::snap_struct!(Timer { count, mode, target, ts, wide, idx });
