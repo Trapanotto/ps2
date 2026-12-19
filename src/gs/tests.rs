@@ -616,6 +616,102 @@ fn interlaced_field_mode_is_not_doubled() {
     assert_eq!(out_px(&out, w, 0, 256), black);
 }
 
+/// One displayed field: vertical blank start (FIELD toggles), then the picture.
+fn show_field(gs: &mut Gs) -> (u32, u32, Vec<u8>) {
+    gs.on_vblank(true);
+    let mut out = Vec::new();
+    let (w, h) = gs.render_display(&mut out);
+    (w, h, out)
+}
+
+/// FRAME-read interlace: each field renders a 256-line picture; the output weaves the field
+/// just scanned out with the previous one (parity from CSR.FIELD before the toggle).
+#[test]
+fn interlaced_frame_mode_weaves_fields() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 3); // SMODE2: INT | FFMD
+    let a = [0x10, 0x20, 0x30, 0xFF];
+    let b = [0x40, 0x50, 0x60, 0xFF];
+    let c = [0x70, 0x80, 0x90, 0xFF];
+    let d = [0x11, 0x22, 0x33, 0xFF];
+    let e = [0x44, 0x55, 0x66, 0xFF];
+    // First field (FIELD 0 -> 1 at this vblank: field 0 was shown): no previous field yet,
+    // so every line is doubled.
+    let field0 = gs.read_priv(0x1200_1000) >> 13 & 1;
+    assert_eq!(field0, 0);
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 512));
+    assert_eq!([out_px(&out, w, 5, 0), out_px(&out, w, 5, 1), out_px(&out, w, 5, 2)], [a, a, b]);
+    // Second field (odd): new content in lines 0 / 1; it fills the odd output rows, the even
+    // rows keep the first field.
+    sprite(&mut gs, 6, rgba(0x11, 0x22, 0x33, 0x80), 0, 0, 640, 1, 0);
+    sprite(&mut gs, 6, rgba(0x44, 0x55, 0x66, 0x80), 0, 1, 640, 2, 0);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
+    assert_eq!(col, [a, d, b, e]);
+    assert_eq!([out_px(&out, w, 5, 510), out_px(&out, w, 5, 511)], [c, c]);
+    // Third field (even again): even rows now show the current lines, odd rows the second
+    // field.
+    sprite(&mut gs, 6, rgba(0x70, 0x80, 0x90, 0x80), 0, 0, 640, 1, 0);
+    let (w, _, out) = show_field(&mut gs);
+    let col: Vec<[u8; 4]> = (0..4).map(|y| out_px(&out, w, 5, y)).collect();
+    assert_eq!(col, [c, d, e, e]);
+    // A geometry change (here: progressive) drops the stored field.
+    gs.write_priv(0x1200_0020, 0);
+    show_field(&mut gs);
+    gs.write_priv(0x1200_0020, 3);
+    let (w, _, out) = show_field(&mut gs);
+    assert_eq!([out_px(&out, w, 5, 0), out_px(&out, w, 5, 1)], [c, c]);
+}
+
+/// Two read circuits blended with a fixed alpha, circuit 2 reading the same buffer one line
+/// lower (DISPFB2.DBY = 1, as GTA III's loading screens do for a flicker filter).
+#[test]
+fn two_circuits_fixed_alpha_with_dby_offset() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 1); // SMODE2: INT, FIELD read
+    // PMODE: EN1 | EN2 | MMOD, ALP = 0x80.
+    gs.write_priv(0x1200_0000, 3 | 1 << 5 | 0x80 << 8);
+    gs.write_priv(0x1200_0070, 10 << 9); // DISPFB1
+    gs.write_priv(0x1200_0090, 10 << 9 | 1u64 << 43); // DISPFB2: DBY = 1
+    let disp = |dy: u64, dh: u64| 2559u64 << 32 | dh << 44 | 3 << 23 | dy << 12 | 0x27C;
+    gs.write_priv(0x1200_0080, disp(50, 447)); // DISPLAY1
+    gs.write_priv(0x1200_00A0, disp(50, 446)); // DISPLAY2
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 448));
+    let mix = |s: [u8; 3], d: [u8; 3]| -> [u8; 4] {
+        let m = |s: u8, d: u8| ((s as u32 * 0x80 + d as u32 * (255 - 0x80)) / 255) as u8;
+        [m(s[0], d[0]), m(s[1], d[1]), m(s[2], d[2]), 0xFF]
+    };
+    let (a, b, c, k) = ([0x10, 0x20, 0x30], [0x40, 0x50, 0x60], [0x70, 0x80, 0x90], [0, 0, 0]);
+    assert_eq!(out_px(&out, w, 9, 0), mix(a, b)); // line 0 over line 1
+    assert_eq!(out_px(&out, w, 9, 1), mix(b, k)); // line 1 over line 2
+    assert_eq!(out_px(&out, w, 9, 254), mix(k, c)); // line 254 over line 255
+    assert_eq!(out_px(&out, w, 9, 255), mix(c, k));
+}
+
+/// DISPLAYn.DY: a circuit starting lower on the screen is shifted down against the other.
+#[test]
+fn two_circuits_dy_offset_shifts_circuit() {
+    let mut gs = display_lines_fixture();
+    gs.write_priv(0x1200_0020, 0); // progressive
+    gs.write_priv(0x1200_0000, 3 | 1 << 5 | 0xFF << 8); // EN1 | EN2 | MMOD, ALP = 1.0
+    gs.write_priv(0x1200_0070, 10 << 9);
+    let disp = |dy: u64| 2559u64 << 32 | 255 << 44 | 3 << 23 | dy << 12;
+    gs.write_priv(0x1200_0080, disp(27)); // circuit 1 starts 2 lines below circuit 2
+    gs.write_priv(0x1200_00A0, disp(25));
+    gs.write_priv(0x1200_00E0, 0x0A0B0C); // BGCOLOR
+    let (w, h, out) = show_field(&mut gs);
+    assert_eq!((w, h), (640, 256));
+    // Rows 0 / 1: circuit 1 not yet started, circuit 2 (lines 0, 1) shows through.
+    assert_eq!(out_px(&out, w, 3, 0), [0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 1), [0x40, 0x50, 0x60, 0xFF]);
+    // Row 2: circuit 1 line 0 (alpha 1.0).
+    assert_eq!(out_px(&out, w, 3, 2), [0x10, 0x20, 0x30, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 3), [0x40, 0x50, 0x60, 0xFF]);
+    assert_eq!(out_px(&out, w, 3, 4), [0, 0, 0, 0xFF]);
+}
+
 // ---- fast pipeline vs generic pipeline ----------------------------------------------------
 
 struct Rng(u64);

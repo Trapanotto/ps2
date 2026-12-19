@@ -79,6 +79,10 @@ pub struct Gs {
     /// CSR event flags (bits 0..4).
     csr: u32,
     field: bool,
+    /// Display weaving (see the display module): last two field pictures (by parity) and
+    /// the geometry / parity of the last one.
+    weave_buf: [Vec<u8>; 2],
+    weave_key: Option<((u32, u32, bool), u32)>,
     imr: u32,
     busdir: u64,
     siglblid: u64,
@@ -161,6 +165,8 @@ impl Gs {
             preg: [0; 16],
             csr: 0,
             field: false,
+            weave_buf: [Vec::new(), Vec::new()],
+            weave_key: None,
             imr: 0x7F00,
             stats: [0; STAT_COUNT],
             prof: prof::Prof::default(),

@@ -641,7 +641,8 @@ fn copy(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 // ---- display (src/gs/display.rs compose_display) ----------------------------------------
-// Params: [op, w, h, pmode, smode2, dispfb1 lo, hi, dispfb2 lo, hi, bgcolor].
+// Params: [op, w, h, pmode, smode2, dispfb1 lo, hi, dispfb2 lo, hi, bgcolor, flags (bit 0
+// weave, bit 1 field parity, bit 2 previous field valid), circuit 1 / 2 line offset].
 export const DISPLAY_WGSL = ADDR + /* wgsl */ `
 struct Params { w: array<vec4<u32>, 16> }
 @group(0) @binding(0) var<uniform> P: Params;
@@ -673,34 +674,55 @@ fn circuit(lo: u32, hi: u32, x: u32, y: u32) -> u32 {
   return w;
 }
 
+// Field pictures for weaving (two halves by field parity, 640 x 256 each).
+@group(0) @binding(2) var<storage, read_write> fields: array<u32>;
+const FIELD_HALF: u32 = 163840u;
+
+// Merged colour of framebuffer line sy (circuit n reads its line sy - offset n).
+fn merge(x: u32, sy: u32) -> u32 {
+  let pmode = pw(3u);
+  var back = pw(9u);
+  let o1 = pw(11u);
+  let o2 = pw(12u);
+  if ((pmode & 2u) != 0u && ((pmode >> 7u) & 1u) == 0u && sy >= o2) { back = circuit(pw(7u), pw(8u), x, sy - o2); }
+  if ((pmode & 1u) == 0u || sy < o1) { return back; }
+  let c1 = circuit(pw(5u), pw(6u), x, sy - o1);
+  var a = min((c1 >> 24u) * 2u, 255u);
+  if (((pmode >> 5u) & 1u) != 0u) { a = (pmode >> 8u) & 0xFFu; }
+  if (a == 255u) { return c1; }
+  var c = 0u;
+  for (var sh = 0u; sh < 24u; sh += 8u) {
+    let s = (c1 >> sh) & 0xFFu;
+    let d = (back >> sh) & 0xFFu;
+    c = c | (((s * a + d * (255u - a)) / 255u) << sh);
+  }
+  return c;
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let x = u32(pos.x);
   let y = u32(pos.y);
   let pmode = pw(3u);
-  let en1 = (pmode & 1u) != 0u;
-  let en2 = (pmode & 2u) != 0u;
+  let flags = pw(10u);
   var c = 0u;
-  if (en1 || en2) {
-    var sy = y;
-    if ((pw(4u) & 3u) == 3u) { sy = y / 2u; }
-    var back = pw(9u);
-    if (en2 && ((pmode >> 7u) & 1u) == 0u) { back = circuit(pw(7u), pw(8u), x, sy); }
-    if (en1) {
-      let c1 = circuit(pw(5u), pw(6u), x, sy);
-      var a = min((c1 >> 24u) * 2u, 255u);
-      if (((pmode >> 5u) & 1u) != 0u) { a = (pmode >> 8u) & 0xFFu; }
-      if (a == 255u) {
-        c = c1;
+  if ((pmode & 3u) != 0u) {
+    if ((flags & 1u) != 0u) {
+      // Weave: rows of this field's parity come from VRAM and are kept for the next field,
+      // the other rows show the previous field (or this one again while there is none).
+      let p = (flags >> 1u) & 1u;
+      let sy = y >> 1u;
+      let i = sy * pw(1u) + x;
+      if ((y & 1u) == p) {
+        c = merge(x, sy);
+        fields[p * FIELD_HALF + i] = c;
+      } else if ((flags & 4u) != 0u) {
+        c = fields[(p ^ 1u) * FIELD_HALF + i];
       } else {
-        for (var sh = 0u; sh < 24u; sh += 8u) {
-          let s = (c1 >> sh) & 0xFFu;
-          let d = (back >> sh) & 0xFFu;
-          c = c | (((s * a + d * (255u - a)) / 255u) << sh);
-        }
+        c = merge(x, sy);
       }
     } else {
-      c = back;
+      c = merge(x, y);
     }
   }
   return vec4<f32>(f32(c & 0xFFu), f32((c >> 8u) & 0xFFu), f32((c >> 16u) & 0xFFu), 255.0) / 255.0;
