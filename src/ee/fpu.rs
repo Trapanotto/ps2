@@ -5,7 +5,14 @@
 //! * Results that overflow clamp to +-FLT_MAX and set O / SO; results that underflow
 //!   become signed zero and set U / SU.
 //! * DIV by zero sets D/SD (or I/SI for 0/0) and yields +-FLT_MAX; SQRT / RSQRT of a
-//!   negative operand use its absolute value and set I/SI.
+//!   negative operand use its absolute value and set I/SI; SQRT(-0) = -0 without I.
+//!   DIV / SQRT / RSQRT only report I and D (they clamp without touching O / U) and round
+//!   to nearest.
+//! * ADD/SUB/MUL, the accumulator forms and CVT.S.W round toward zero; ADD/SUB align the
+//!   smaller operand with a single guard bit (`crate::vu::float::align`). MADD/MSUB truncate
+//!   and clamp the product (its O/U count) before accumulating.
+//! * MAX.S / MIN.S compare the raw words as sign-magnitude integers (-0 < +0) and return
+//!   one of them unchanged.
 //!
 //! FCR31 bits: C=23, I=17, D=16, O=15, U=14, SI=6, SD=5, SO=4, SU=3.
 //!
@@ -19,6 +26,7 @@
 //! | RSQRT                                         | 13     |
 
 use super::Ee;
+use crate::vu::float;
 
 const FLAG_C: u32 = 1 << 23;
 const FLAG_I: u32 = 1 << 17;
@@ -45,22 +53,30 @@ fn cv(x: u32) -> f32 {
     }
 }
 
-/// Convert an arithmetic result to PS2 bits, clamping and raising O/U flags.
+/// Convert an exact FMAC result (ADD/SUB/MUL family) to PS2 bits: round toward zero,
+/// clamp, and raise O/SO or U/SU.
 #[inline]
-fn mk(ee: &mut Ee, r: f32) -> u32 {
+fn mk(ee: &mut Ee, r: f64) -> u32 {
+    let (bits, f) = float::clamp_rz(r);
+    if f & float::FO != 0 {
+        ee.fcr31 |= FLAG_O | FLAG_SO;
+    }
+    if f & float::FU != 0 {
+        ee.fcr31 |= FLAG_U | FLAG_SU;
+    }
+    bits
+}
+
+/// Clamp a DIV/SQRT/RSQRT result (already rounded to nearest by the host) to PS2 bits. These
+/// instructions only report I and D: overflow / underflow clamp silently.
+#[inline]
+fn clamp_quiet(r: f32) -> u32 {
     let bits = r.to_bits();
     let sign = bits & 0x8000_0000;
-    let exp = (bits >> 23) & 0xFF;
-    if exp == 255 {
-        ee.fcr31 |= FLAG_O | FLAG_SO;
-        sign | MAX_BITS
-    } else if exp == 0 {
-        if bits & 0x007F_FFFF != 0 {
-            ee.fcr31 |= FLAG_U | FLAG_SU;
-        }
-        sign
-    } else {
-        bits
+    match (bits >> 23) & 0xFF {
+        255 => sign | MAX_BITS,
+        0 => sign,
+        _ => bits,
     }
 }
 
@@ -91,17 +107,21 @@ fn div_op(ee: &mut Ee, a: u32, b: u32) -> u32 {
         }
         ((a ^ b) & 0x8000_0000) | MAX_BITS
     } else {
-        mk(ee, fa / fb)
+        clamp_quiet(fa / fb)
     }
 }
 
 fn sqrt_op(ee: &mut Ee, b: u32) -> u32 {
     clear_id(ee);
     let fb = cv(b);
-    if fb.is_sign_negative() && fb != 0.0 {
+    if fb == 0.0 {
+        // The square root of a (signed) zero keeps its sign; a negative denormal reads as -0.
+        return fb.to_bits();
+    }
+    if fb.is_sign_negative() {
         ee.fcr31 |= FLAG_I | FLAG_SI;
     }
-    mk(ee, fb.abs().sqrt())
+    clamp_quiet(fb.abs().sqrt())
 }
 
 fn rsqrt_op(ee: &mut Ee, a: u32, b: u32) -> u32 {
@@ -118,7 +138,7 @@ fn rsqrt_op(ee: &mut Ee, a: u32, b: u32) -> u32 {
     if fb.is_sign_negative() {
         ee.fcr31 |= FLAG_I | FLAG_SI;
     }
-    mk(ee, fa / fb.abs().sqrt())
+    clamp_quiet(fa / fb.abs().sqrt())
 }
 
 /// Execute a COP1 instruction (primary opcode 0x11), including MFC1/MTC1/CFC1/CTC1,
@@ -168,7 +188,8 @@ pub fn execute(ee: &mut Ee, op: u32) -> u32 {
         0x10 => single(ee, op, rt, fs, fd),
         0x14 => {
             if op & 0x3F == 0x20 {
-                ee.fpr[fd] = ((ee.fpr[fs] as i32) as f32).to_bits();
+                // CVT.S.W rounds toward zero like the other FPU conversions/arithmetic.
+                ee.fpr[fd] = (float::rz(ee.fpr[fs] as i32 as f64) as f32).to_bits();
             }
             1
         }
@@ -182,20 +203,23 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
     let a = cv(sb);
     let b = cv(tb);
     let acc = cv(ee.facc);
+    // ADD/SUB-type results: aligned with one guard bit, exact in f64, truncated by `mk`
+    // (see `crate::vu::float::align`). Products are exact in f64.
+    let mul = a as f64 * b as f64;
     match op & 0x3F {
         0x00 => {
             clear_ou(ee);
-            ee.fpr[fd] = mk(ee, a + b);
+            ee.fpr[fd] = mk(ee, float::add_exact(a, b, false));
             4
         }
         0x01 => {
             clear_ou(ee);
-            ee.fpr[fd] = mk(ee, a - b);
+            ee.fpr[fd] = mk(ee, float::add_exact(a, b, true));
             4
         }
         0x02 => {
             clear_ou(ee);
-            ee.fpr[fd] = mk(ee, a * b);
+            ee.fpr[fd] = mk(ee, mul);
             4
         }
         0x03 => {
@@ -226,24 +250,24 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
         }
         0x18 => {
             clear_ou(ee);
-            ee.facc = mk(ee, a + b);
+            ee.facc = mk(ee, float::add_exact(a, b, false));
             4
         }
         0x19 => {
             clear_ou(ee);
-            ee.facc = mk(ee, a - b);
+            ee.facc = mk(ee, float::add_exact(a, b, true));
             4
         }
         0x1A => {
             clear_ou(ee);
-            ee.facc = mk(ee, a * b);
+            ee.facc = mk(ee, mul);
             4
         }
         0x1C | 0x1D | 0x1E | 0x1F => {
             clear_ou(ee);
-            let p = f32::from_bits(mk(ee, a * b));
-            let r = if op & 1 == 0 { acc + p } else { acc - p };
-            let bits = mk(ee, r);
+            // The product is truncated and clamped first (its O/U count), then accumulated.
+            let p = f32::from_bits(mk(ee, mul));
+            let bits = mk(ee, float::add_exact(acc, p, op & 1 != 0));
             if op & 2 == 0 {
                 ee.fpr[fd] = bits;
             } else {
@@ -255,14 +279,15 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
             ee.fpr[fd] = (a as i32) as u32;
             1
         }
+        // MAX.S / MIN.S: raw words compared as sign-magnitude integers, returned unchanged.
         0x28 => {
             clear_ou(ee);
-            ee.fpr[fd] = if a >= b { a.to_bits() } else { b.to_bits() };
+            ee.fpr[fd] = if float::smkey(sb) >= float::smkey(tb) { sb } else { tb };
             1
         }
         0x29 => {
             clear_ou(ee);
-            ee.fpr[fd] = if a <= b { a.to_bits() } else { b.to_bits() };
+            ee.fpr[fd] = if float::smkey(sb) <= float::smkey(tb) { sb } else { tb };
             1
         }
         0x30 | 0x32 | 0x34 | 0x36 => {

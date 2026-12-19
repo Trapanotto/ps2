@@ -8,7 +8,7 @@
 //! [`UpperOut`] that the caller writes back after the lower instruction of the pair has read
 //! its operands.
 
-use super::float::{clamp64, cv, fix64, mac_bits};
+use super::float::{add_exact, clamp_rz, cv, fix_rz, mac_bits, rz, smkey};
 use super::Vu;
 
 /// Destination index used for the accumulator.
@@ -162,29 +162,37 @@ impl Vu {
             if !has(d, i) {
                 continue;
             }
-            let a = cv(fs[i]);
-            let b = match src {
-                Src::Bc(k) => cv(ft[k]),
-                Src::Q => cv(self.q),
-                Src::I => cv(self.i),
-                Src::Vec => cv(ft[i]),
+            let rb = match src {
+                Src::Bc(k) => ft[k],
+                Src::Q => self.q,
+                Src::I => self.i,
+                Src::Vec => ft[i],
             };
-            let r = match kind {
+            // MAX / MINI compare the raw words as sign-magnitude integers and return one of
+            // them unchanged (no cv, no flags).
+            match kind {
                 Kind::Max => {
-                    out[i] = if a >= b { a } else { b }.to_bits();
+                    out[i] = if smkey(fs[i]) >= smkey(rb) { fs[i] } else { rb };
                     continue;
                 }
                 Kind::Min => {
-                    out[i] = if a < b { a } else { b }.to_bits();
+                    out[i] = if smkey(fs[i]) < smkey(rb) { fs[i] } else { rb };
                     continue;
                 }
-                Kind::Add => a as f64 + b as f64,
-                Kind::Sub => a as f64 - b as f64,
+                _ => {}
+            }
+            let a = cv(fs[i]);
+            let b = cv(rb);
+            // Exact results, truncated by `clamp_rz`. MADD / MSUB truncate and clamp the
+            // product first, then add it to ACC like ADD / SUB.
+            let r = match kind {
+                Kind::Add => add_exact(a, b, false),
+                Kind::Sub => add_exact(a, b, true),
                 Kind::Mul => a as f64 * b as f64,
-                Kind::Madd => cv(self.acc[i]) as f64 + fix64(a as f64 * b as f64),
-                Kind::Msub => cv(self.acc[i]) as f64 - fix64(a as f64 * b as f64),
+                Kind::Madd => add_exact(cv(self.acc[i]), fix_rz(a as f64 * b as f64), false),
+                _ => add_exact(cv(self.acc[i]), fix_rz(a as f64 * b as f64), true),
             };
-            let (bits, f) = clamp64(r);
+            let (bits, f) = clamp_rz(r);
             out[i] = bits;
             mac |= mac_bits(f, i);
         }
@@ -206,8 +214,8 @@ impl Vu {
                 continue;
             }
             let p = cv(fs[a]) as f64 * cv(ft[b]) as f64;
-            let r = if sub { cv(self.acc[i]) as f64 - fix64(p) } else { p };
-            let (bits, f) = clamp64(r);
+            let r = if sub { add_exact(cv(self.acc[i]), fix_rz(p), true) } else { p };
+            let (bits, f) = clamp_rz(r);
             out[i] = bits;
             mac |= mac_bits(f, i);
         }
@@ -237,7 +245,8 @@ impl Vu {
         let scale = (1u32 << shift) as f64;
         for i in 0..4 {
             if has(d, i) {
-                out[i] = ((fs[i] as i32 as f64 / scale) as f32).to_bits();
+                // Exact in f64, then truncated like every FMAC result.
+                out[i] = (rz(fs[i] as i32 as f64 / scale) as f32).to_bits();
             }
         }
         UpperOut { write: Some((ft, d, out)), ..Default::default() }

@@ -885,17 +885,25 @@ impl Em<'_> {
         match udecode(op) {
             U::Nop => UpInfo::default(),
             U::Arith(k, src, dst) => {
+                // MAX / MINI work on the raw words, everything else on `cv` values.
+                let raw = matches!(k, Ar::Max | Ar::Min);
                 self.vload(fs);
-                self.cvv();
+                if !raw {
+                    self.cvv();
+                }
                 self.f.set(a);
                 match src {
                     Src::Vec => {
                         self.vload(ft);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                     }
                     Src::Bc(l) => {
                         self.vload(ft);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                         self.f.tee(b).get(b).shuffle(bcast(l));
                     }
                     Src::Q | Src::I => {
@@ -905,26 +913,22 @@ impl Em<'_> {
                         let o = if src == Src::Q { off::Q } else { off::I };
                         self.ld_vu(o);
                         self.f.v(I32X4_SPLAT);
-                        self.cvv();
+                        if !raw {
+                            self.cvv();
+                        }
                     }
                 }
                 self.f.set(b);
                 let k = if k == Ar::Madd && brk(1) { Ar::Msub } else { k };
+                let tmp = [self.lv[0], self.lv[1], self.lv[2], self.lv[9]];
                 match k {
                     Ar::Max | Ar::Min => {
-                        self.f.get(a).get(b).get(a).get(b);
-                        self.f.v(if k == Ar::Max { F32X4_GE } else { F32X4_LT });
-                        self.f.v(V128_BITSELECT).set(ur);
+                        vfloat::vminmax(&mut self.f, a, b, k == Ar::Max);
+                        self.f.set(ur);
                         return UpInfo { dst: Some(dst), d, bm: d, mac: false, clip: false };
                     }
-                    Ar::Add | Ar::Sub | Ar::Mul => {
-                        let o = match k {
-                            Ar::Add => F64X2_ADD,
-                            Ar::Sub => F64X2_SUB,
-                            _ => F64X2_MUL,
-                        };
-                        self.f2(a, b, o, lo, hi);
-                    }
+                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp),
+                    Ar::Mul => self.f2(a, b, F64X2_MUL, lo, hi),
                     Ar::Madd | Ar::Msub => {
                         self.f2(a, b, F64X2_MUL, lo, hi);
                         self.vclamp(lo, hi, None, s.mac, s.zsuo);
@@ -933,8 +937,7 @@ impl Em<'_> {
                         self.f.vmem(V128_LOAD, off::ACC as u32);
                         self.cvv();
                         self.f.set(a);
-                        let o = if k == Ar::Madd { F64X2_ADD } else { F64X2_SUB };
-                        self.f2(a, c, o, lo, hi);
+                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp);
                     }
                 }
                 self.vclamp(lo, hi, Some(d), s.mac, s.zsuo);
@@ -960,7 +963,8 @@ impl Em<'_> {
                     self.f.vmem(V128_LOAD, off::ACC as u32);
                     self.cvv();
                     self.f.set(a);
-                    self.f2(a, c, F64X2_SUB, lo, hi);
+                    let tmp = [self.lv[0], self.lv[1], self.lv[2], self.lv[9]];
+                    vfloat::vadd(&mut self.f, a, c, true, lo, hi, tmp);
                 }
                 self.vclamp(lo, hi, Some(dm), s.mac, s.zsuo);
                 self.f.set(ur);
@@ -977,7 +981,7 @@ impl Em<'_> {
             }
             U::Itof(sh) => {
                 self.vload(fs);
-                self.f.v(F32X4_CONVERT_I32X4_S);
+                vfloat::itof_rz(&mut self.f, self.lv[0]);
                 if sh != 0 {
                     self.f.vconst([(127 - sh) << 23; 4]).v(F32X4_MUL);
                 }

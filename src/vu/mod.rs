@@ -25,7 +25,7 @@
 //! results immediately.
 
 mod cop2;
-mod float;
+pub(crate) mod float;
 pub mod jit;
 mod lower;
 mod micro;
