@@ -298,7 +298,7 @@ impl Vu {
         let mut m = crate::ee::jit::wasm::Module::new();
         let im = emit::Imports::declare(&mut m);
         let t = m.sig(&[crate::ee::jit::wasm::I32; 5], &[crate::ee::jit::wasm::I32]);
-        let body = emit::emit(&plan, im);
+        let body = emit::emit(&plan, im, self.float_accurate);
         m.func(t, body);
         let bin = m.encode();
         let mut idx = [0u32; 1];

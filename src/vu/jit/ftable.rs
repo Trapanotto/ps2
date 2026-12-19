@@ -6,7 +6,8 @@
 //!   execute compiled code) — COP1 cases and COP2 macro cases (VU0);
 //! * the VU1 interpreter and the VU1 JIT (micro program, three runs) — VU cases;
 //!
-//! and every path must produce exactly the expected bits and flags. Natively the JITs do not
+//! and every path must produce exactly the expected bits and flags, in each float mode
+//! (`run(accurate)`; cases marked `acc` / `fast` apply to one mode only). Natively the JITs do not
 //! execute (their runs fall back to the interpreters); in wasm (`ps2_float_table`, run by
 //! `tools/jit-fuzz.mjs`) they do, and the report counts their activity.
 //!
@@ -66,6 +67,10 @@ const FPU: u8 = 1;
 const VU: u8 = 2;
 const BOTH: u8 = 3;
 
+/// Float modes (`System::set_float_accurate`): accurate, fast.
+const ACC: u8 = 1;
+const FAST: u8 = 2;
+
 pub(crate) struct Case {
     op: Op,
     /// fs, ft (for SQRT only ft) and ACC (MADD / MSUB).
@@ -76,14 +81,26 @@ pub(crate) struct Case {
     r: u32,
     fl: u8,
     units: u8,
+    /// Float modes the case applies to (`ACC` / `FAST`).
+    modes: u8,
     why: &'static str,
 }
 
 const fn c(op: Op, a: u32, b: u32, r: u32, fl: u8, units: u8, why: &'static str) -> Case {
-    Case { op, a, b, acc: 0, r, fl, units, why }
+    Case { op, a, b, acc: 0, r, fl, units, modes: ACC | FAST, why }
 }
 const fn m(op: Op, acc: u32, a: u32, b: u32, r: u32, fl: u8, units: u8, why: &'static str) -> Case {
-    Case { op, a, b, acc, r, fl, units, why }
+    Case { op, a, b, acc, r, fl, units, modes: ACC | FAST, why }
+}
+/// The case applies to the accurate float mode only.
+const fn acc(mut k: Case) -> Case {
+    k.modes = ACC;
+    k
+}
+/// The case applies to the fast float mode only.
+const fn fast(mut k: Case) -> Case {
+    k.modes = FAST;
+    k
 }
 
 const ONE: u32 = 0x3F80_0000;
@@ -99,33 +116,44 @@ use Op::*;
 #[rustfmt::skip]
 pub(crate) const CASES: &[Case] = &[
     // ---- ADD / SUB: guard-bit alignment [HW] + truncation [EE] ----
-    c(Add, ONE, 0x33C0_0000, ONE, 0, BOTH, "1 + 0.75 ulp: the guard bit keeps 2^-24, truncation drops it (nearest gave 1 + ulp)"),
-    c(Add, ONE, 0xB340_0000, ONE, 0, BOTH, "1 - 0.375 ulp: exponent difference 25 leaves only the sign of the small operand"),
+    acc(c(Add, ONE, 0x33C0_0000, ONE, 0, BOTH, "1 + 0.75 ulp: the guard bit keeps 2^-24, truncation drops it")),
+    fast(c(Add, ONE, 0x33C0_0000, 0x3F80_0001, 0, BOTH, "fast: 1 + 0.75 ulp rounds to nearest (1 + ulp)")),
+    acc(c(Add, ONE, 0xB340_0000, ONE, 0, BOTH, "1 - 0.375 ulp: exponent difference 25 leaves only the sign of the small operand")),
+    fast(c(Add, ONE, 0xB340_0000, 0x3F7F_FFFF, 0, BOTH, "fast: 1 - 0.375 ulp(1) rounds to 1 - 2^-24")),
     c(Add, ONE, 0xB380_0000, 0x3F7F_FFFF, 0, BOTH, "1 - 2^-24 is exact"),
-    c(Add, ONE, 0xB3C0_0000, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24: only -2^-24 survives the alignment (nearest gave 0x3F7FFFFE)"),
+    acc(c(Add, ONE, 0xB3C0_0000, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24: only -2^-24 survives the alignment")),
+    fast(c(Add, ONE, 0xB3C0_0000, 0x3F7F_FFFE, 0, BOTH, "fast: 1 - 1.5*2^-24 rounds to nearest")),
     c(Add, MAX, MAX, MAX, O, BOTH, "overflow clamps to +MAX with O [EE]"),
     c(Add, NMAX, NMAX, NMAX, O, BOTH, "overflow clamps to -MAX with O [EE]"),
-    c(Add, MAX, 0x7300_0000, MAX, 0, BOTH, "MAX + half an ulp stays below 2^128: truncates to MAX, no overflow (nearest overflowed)"),
+    acc(c(Add, MAX, 0x7300_0000, MAX, 0, BOTH, "MAX + half an ulp stays below 2^128: truncates to MAX, no overflow")),
+    fast(c(Add, MAX, 0x7300_0000, MAX, O, BOTH, "fast: MAX + half an ulp rounds (ties to even) to 2^128: overflow")),
     c(Add, 0x0100_0000, 0x80C0_0000, 0, U, BOTH, "2^-125 - 1.5*2^-126 = 2^-127 underflows to +0 with U [EE]"),
     c(Add, 0x0000_0001, ONE, ONE, 0, BOTH, "a denormal operand reads as zero [EE]"),
     c(Add, INF, 0, MAX, 0, BOTH, "an exponent-255 operand reads as MAX; the result MAX is not an overflow [EE]"),
     c(Add, NAN, NMAX, 0, 0, BOTH, "0x7FFFFFFF is +MAX, not a NaN [EE]"),
     c(Add, ONE, 0xBF80_0000, 0, 0, BOTH, "x + -x = +0"),
     c(Add, NZ, NZ, NZ, 0, BOTH, "-0 + -0 = -0"),
-    c(Sub, ONE, 0x33C0_0000, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24 as SUB"),
+    acc(c(Sub, ONE, 0x33C0_0000, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24 as SUB")),
+    fast(c(Sub, ONE, 0x33C0_0000, 0x3F7F_FFFE, 0, BOTH, "fast: 1 - 1.5*2^-24 as SUB")),
     c(Sub, 0x4000_0000, 0x3F80_0001, 0x3F7F_FFFE, 0, BOTH, "2 - (1 + 2^-23): exponent difference 1, exact"),
     c(Sub, MAX, NMAX, MAX, O, BOTH, "MAX - -MAX overflows"),
     // ---- MUL: truncation [EE] ----
-    c(Mul, 0x3F80_0001, 0x3FE0_0000, 0x3FE0_0001, 0, BOTH, "(1 + 2^-23) * 1.75 = 1.75 + 1.75 ulp truncates to 1.75 + ulp (nearest gave + 2 ulp)"),
+    acc(c(Mul, 0x3F80_0001, 0x3FE0_0000, 0x3FE0_0001, 0, BOTH, "(1 + 2^-23) * 1.75 = 1.75 + 1.75 ulp truncates to 1.75 + ulp")),
+    fast(c(Mul, 0x3F80_0001, 0x3FE0_0000, 0x3FE0_0002, 0, BOTH, "fast: (1 + 2^-23) * 1.75 rounds to 1.75 + 2 ulp")),
     c(Mul, MAX, 0x4000_0000, MAX, O, BOTH, "MAX * 2 overflows"),
     c(Mul, 0x3FFF_FFFF, 0x7F00_0000, MAX, 0, BOTH, "(2 - 2^-23) * 2^127 is exactly MAX: no overflow"),
-    c(Mul, 0x0D80_0000, 0x0D80_0000, 0, U, BOTH, "2^-100 * 2^-100 underflows"),
+    c(Mul, 0x0D80_0000, 0x0D80_0000, 0, U, BOTH, "2^-100 * 2^-100 underflows (both modes; the FPU used to miss U when the f32 product was 0)"),
+    acc(c(Mul, 0x3F7F_FFFF, 0x0080_0000, 0, U, BOTH, "(1 - 2^-24) * 2^-126 is below 2^-126: truncated, it underflows")),
+    fast(c(Mul, 0x3F7F_FFFF, 0x0080_0000, 0x0080_0000, 0, FPU, "fast FPU: (1 - 2^-24) * 2^-126 rounds to 2^-126, a normal result (tininess after rounding)")),
+    fast(c(Mul, 0x3F7F_FFFF, 0x0080_0000, 0, U, VU, "fast VU: (1 - 2^-24) * 2^-126 underflows (tininess judged on the exact product, as before)")),
     c(Mul, 0x8D80_0000, 0x0D80_0000, NZ, U, BOTH, "negative underflow gives -0"),
     c(Mul, MAX, 0, 0, 0, BOTH, "MAX * 0 = 0"),
     // ---- MADD / MSUB: product truncated and clamped, then accumulated like ADD ----
-    m(Madd, ONE, 0x3FE0_0000, 0x3F80_0001, 0x4030_0000, 0, BOTH, "1 + trunc(1.75 * (1 + 2^-23)) = 2.75 + 2^-23 truncates to 2.75 (nearest twice gave 2.75 + 2^-22)"),
+    acc(m(Madd, ONE, 0x3FE0_0000, 0x3F80_0001, 0x4030_0000, 0, BOTH, "1 + trunc(1.75 * (1 + 2^-23)) = 2.75 + 2^-23 truncates to 2.75")),
+    fast(m(Madd, ONE, 0x3FE0_0000, 0x3F80_0001, 0x4030_0001, 0, BOTH, "fast: 1 + round(1.75 * (1 + 2^-23)) rounds to 2.75 + 2^-22")),
     m(Madd, MAX, MAX, ONE, MAX, O, BOTH, "ACC + product overflows"),
-    m(Msub, ONE, 0x33C0_0000, ONE, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24 through the accumulator"),
+    acc(m(Msub, ONE, 0x33C0_0000, ONE, 0x3F7F_FFFF, 0, BOTH, "1 - 1.5*2^-24 through the accumulator")),
+    fast(m(Msub, ONE, 0x33C0_0000, ONE, 0x3F7F_FFFE, 0, BOTH, "fast: 1 - 1.5*2^-24 through the accumulator")),
     m(Madd, 0, MAX, 0x4000_0000, MAX, O, FPU, "[KEPT] FPU: an overflowing product sets O even when the sum does not overflow"),
     m(Madd, 0, MAX, 0x4000_0000, MAX, 0, VU, "[KEPT] VU: only the final sum sets MAC flags"),
     // ---- DIV: nearest [HW], D / I flags [EE][VU] ----
@@ -159,9 +187,12 @@ pub(crate) const CASES: &[Case] = &[
     c(Min, 0xBF80_0000, 0xC000_0000, 0xC000_0000, 0, BOTH, "min(-1, -2) = -2"),
     c(Min, NINF, NMAX, NINF, 0, BOTH, "min(-exp255, -MAX) = the exp-255 word"),
     // ---- FPU conversions ----
-    c(CvtSW, 0x7FFF_FFFF, 0, 0x4EFF_FFFF, 0, FPU, "2^31 - 1 truncates to 2^31 - 128 (nearest gave 2^31)"),
-    c(CvtSW, 0x0100_0003, 0, 0x4B80_0001, 0, FPU, "16777219 truncates to 16777218 (nearest gave 16777220)"),
-    c(CvtSW, 0xFEFF_FFFD, 0, 0xCB80_0001, 0, FPU, "-16777219 truncates toward zero"),
+    acc(c(CvtSW, 0x7FFF_FFFF, 0, 0x4EFF_FFFF, 0, FPU, "2^31 - 1 truncates to 2^31 - 128")),
+    fast(c(CvtSW, 0x7FFF_FFFF, 0, 0x4F00_0000, 0, FPU, "fast: 2^31 - 1 rounds to 2^31")),
+    acc(c(CvtSW, 0x0100_0003, 0, 0x4B80_0001, 0, FPU, "16777219 truncates to 16777218")),
+    fast(c(CvtSW, 0x0100_0003, 0, 0x4B80_0002, 0, FPU, "fast: 16777219 rounds (ties to even) to 16777220")),
+    acc(c(CvtSW, 0xFEFF_FFFD, 0, 0xCB80_0001, 0, FPU, "-16777219 truncates toward zero")),
+    fast(c(CvtSW, 0xFEFF_FFFD, 0, 0xCB80_0002, 0, FPU, "fast: -16777219 rounds to -16777220")),
     c(CvtSW, 0x8000_0000, 0, 0xCF00_0000, 0, FPU, "-2^31 is exact"),
     c(CvtWS, 0x4F00_0000, 0, 0x7FFF_FFFF, 0, FPU, "2^31 saturates [EE]"),
     c(CvtWS, 0xCF00_0000, 0, 0x8000_0000, 0, FPU, "-2^31"),
@@ -180,10 +211,13 @@ pub(crate) const CASES: &[Case] = &[
     c(Abs, NINF, 0, INF, 0, FPU, "ABS clears the sign bit only"),
     c(Neg, 0, 0, NZ, 0, FPU, "NEG flips the sign bit only"),
     // ---- VU ITOF / FTOI ----
-    c(Itof(0), 0x7FFF_FFFF, 0, 0x4EFF_FFFF, 0, VU, "ITOF0 truncates like the FMAC (nearest gave 2^31)"),
-    c(Itof(0), 0x0100_0003, 0, 0x4B80_0001, 0, VU, "ITOF0 16777219"),
+    acc(c(Itof(0), 0x7FFF_FFFF, 0, 0x4EFF_FFFF, 0, VU, "ITOF0 truncates like the FMAC")),
+    fast(c(Itof(0), 0x7FFF_FFFF, 0, 0x4F00_0000, 0, VU, "fast: ITOF0 rounds to nearest")),
+    acc(c(Itof(0), 0x0100_0003, 0, 0x4B80_0001, 0, VU, "ITOF0 16777219")),
+    fast(c(Itof(0), 0x0100_0003, 0, 0x4B80_0002, 0, VU, "fast: ITOF0 16777219")),
     c(Itof(0), 0x8000_0000, 0, 0xCF00_0000, 0, VU, "ITOF0 -2^31"),
-    c(Itof(1), 0x7FFF_FFFF, 0, 0x4CFF_FFFF, 0, VU, "ITOF4 of 2^31 - 1"),
+    acc(c(Itof(1), 0x7FFF_FFFF, 0, 0x4CFF_FFFF, 0, VU, "ITOF4 of 2^31 - 1")),
+    fast(c(Itof(1), 0x7FFF_FFFF, 0, 0x4D00_0000, 0, VU, "fast: ITOF4 of 2^31 - 1")),
     c(Itof(3), 0x0000_8000, 0, ONE, 0, VU, "ITOF15 of 2^15 = 1"),
     c(Ftoi(0), MAX, 0, 0x7FFF_FFFF, 0, VU, "FTOI0 saturates [VU]"),
     c(Ftoi(0), NMAX, 0, 0x8000_0000, 0, VU, "FTOI0 saturates negative"),
@@ -246,7 +280,7 @@ fn vu_word(op: Op) -> (u32, bool) {
 
 type Machine = (Box<Ee>, Box<Bus>);
 
-fn machine(word: u32, jit: bool) -> Machine {
+fn machine(word: u32, jit: bool, fa: bool) -> Machine {
     let mut ee = Box::new(Ee::new());
     let mut bus = Box::new(Bus::new());
     bus.mmu.install_flat();
@@ -257,6 +291,8 @@ fn machine(word: u32, jit: bool) -> Machine {
     ee.jit.enabled = jit;
     ee.jit.threshold = 1;
     ee.jit.batch = 1;
+    ee.float_accurate = fa;
+    bus.vu0.float_accurate = fa;
     (ee, bus)
 }
 
@@ -373,12 +409,12 @@ impl TableReport {
 
 const PATHS: [&str; 3] = ["Ee::step", "block interpreter", "EE JIT"];
 
-fn run_ee(rep: &mut TableReport, k: &Case, n: usize) {
+fn run_ee(rep: &mut TableReport, k: &Case, n: usize, fa: bool) {
     // COP1
     if k.units & FPU != 0 {
         let word = fpu_word(k.op).unwrap();
         for (p, name) in PATHS.iter().enumerate() {
-            let mut mc = machine(word, p == 2);
+            let mut mc = machine(word, p == 2, fa);
             // Once with clean flags, once with every non-sticky flag of the other group
             // set (shows which flags an instruction clears).
             for (run, init) in [0u32, 0x0003_C000, 0, 0x0003_C000, 0].into_iter().enumerate() {
@@ -402,7 +438,7 @@ fn run_ee(rep: &mut TableReport, k: &Case, n: usize) {
         let word = (0x12 << 26) | (1 << 25) | w;
         let (want_r, want_mac, want_st) = vu_expect(k, fdiv);
         for (p, name) in PATHS.iter().enumerate() {
-            let mut mc = machine(word, p == 2);
+            let mut mc = machine(word, p == 2, fa);
             for run in 0..if p == 2 { 3 } else { 1 } {
                 ee_inputs(&mut mc, k, 0);
                 ee_exec(&mut mc, p == 0);
@@ -424,7 +460,7 @@ const NOP_U: u32 = 0x2FF;
 const NOP_L: u32 = 0x8000_033C;
 const EBIT: u32 = 1 << 30;
 
-fn run_vu1(rep: &mut TableReport, k: &Case, n: usize) {
+fn run_vu1(rep: &mut TableReport, k: &Case, n: usize, fa: bool) {
     if k.units & VU == 0 {
         return;
     }
@@ -436,6 +472,7 @@ fn run_vu1(rep: &mut TableReport, k: &Case, n: usize) {
         let mut bus = Box::new(Bus::new());
         bus.vu1.jit.enabled = jit;
         bus.vu1.jit.threshold = 1;
+        bus.vu1.float_accurate = fa;
         for (i, &(u, l)) in prog.iter().enumerate() {
             bus.vu1.code[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
             bus.vu1.code[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
@@ -465,12 +502,13 @@ fn run_vu1(rep: &mut TableReport, k: &Case, n: usize) {
     }
 }
 
-/// Run every case on every path.
-pub fn run() -> TableReport {
+/// Run every case of the float mode (`fa`: accurate) on every path.
+pub fn run(fa: bool) -> TableReport {
     let mut rep = TableReport::default();
-    for (n, k) in CASES.iter().enumerate() {
-        run_ee(&mut rep, k, n);
-        run_vu1(&mut rep, k, n);
+    let mode = if fa { ACC } else { FAST };
+    for (n, k) in CASES.iter().enumerate().filter(|(_, k)| k.modes & mode != 0) {
+        run_ee(&mut rep, k, n, fa);
+        run_vu1(&mut rep, k, n, fa);
     }
     rep
 }
@@ -479,8 +517,10 @@ pub fn run() -> TableReport {
 mod tests {
     #[test]
     fn float_table_all_paths() {
-        let r = super::run();
-        assert!(r.checks > 400, "{} checks", r.checks);
-        assert_eq!(r.failures, 0, "{} of {} checks failed: {}", r.failures, r.checks, r.first);
+        for fa in [false, true] {
+            let r = super::run(fa);
+            assert!(r.checks > 400, "{} checks", r.checks);
+            assert_eq!(r.failures, 0, "accurate={fa}: {} of {} checks failed: {}", r.failures, r.checks, r.first);
+        }
     }
 }

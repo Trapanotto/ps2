@@ -31,6 +31,9 @@ pub struct Ee {
     pub fpr: [u32; 32],
     /// FPU accumulator (raw bits).
     pub facc: u32,
+    /// Float mode (`System::set_float_accurate`): false = fast (round to nearest), true =
+    /// accurate (FMAC truncation and guard-bit alignment, see `crate::vu::float`).
+    pub float_accurate: bool,
     /// FPU control/status register (FCR31).
     pub fcr31: u32,
     /// True while the instruction being executed sits in a branch delay slot.
@@ -111,6 +114,7 @@ impl Ee {
             fpr: [0; 32],
             facc: 0,
             fcr31: 0,
+            float_accurate: false,
             in_delay_slot: false,
             branch_pending: false,
             halted: false,

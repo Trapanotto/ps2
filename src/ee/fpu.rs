@@ -8,9 +8,13 @@
 //!   negative operand use its absolute value and set I/SI; SQRT(-0) = -0 without I.
 //!   DIV / SQRT / RSQRT only report I and D (they clamp without touching O / U) and round
 //!   to nearest.
-//! * ADD/SUB/MUL, the accumulator forms and CVT.S.W round toward zero; ADD/SUB align the
+//! * Float mode (`Ee::float_accurate`, `System::set_float_accurate`). Accurate: ADD/SUB/MUL,
+//!   the accumulator forms and CVT.S.W round toward zero; ADD/SUB align the
 //!   smaller operand with a single guard bit (`crate::vu::float::align`). MADD/MSUB truncate
-//!   and clamp the product (its O/U count) before accumulating.
+//!   and clamp the product (its O/U count) before accumulating. Fast (default): the same
+//!   operations round to nearest without alignment (the results of the host's f32
+//!   arithmetic); underflow still sets U/SU for every non-zero exact result that rounds to
+//!   zero or a denormal (products too).
 //! * MAX.S / MIN.S compare the raw words as sign-magnitude integers (-0 < +0) and return
 //!   one of them unchanged.
 //!
@@ -53,10 +57,15 @@ fn cv(x: u32) -> f32 {
     }
 }
 
-/// Convert an exact FMAC result (ADD/SUB/MUL family) to PS2 bits: round toward zero,
-/// clamp, and raise O/SO or U/SU.
+/// Convert an exact FMAC result (ADD/SUB/MUL family) to PS2 bits in the float mode: round
+/// toward zero (accurate) or to nearest (fast), clamp, and raise O/SO or U/SU. Underflow is
+/// judged on the exact value in both modes (fast mode: a product that rounds to the smallest
+/// normal is still a normal result, see `mk_fast`).
 #[inline]
 fn mk(ee: &mut Ee, r: f64) -> u32 {
+    if !ee.float_accurate {
+        return mk_fast(ee, r);
+    }
     let (bits, f) = float::clamp_rz(r);
     if f & float::FO != 0 {
         ee.fcr31 |= FLAG_O | FLAG_SO;
@@ -65,6 +74,27 @@ fn mk(ee: &mut Ee, r: f64) -> u32 {
         ee.fcr31 |= FLAG_U | FLAG_SU;
     }
     bits
+}
+
+/// Fast mode: the result rounded to nearest by the host; a zero or denormal f32 result of a
+/// non-zero exact value underflows (the generated code tests the rounded f32 the same way).
+#[inline]
+fn mk_fast(ee: &mut Ee, r: f64) -> u32 {
+    let bits = (r as f32).to_bits();
+    let sign = bits & 0x8000_0000;
+    match (bits >> 23) & 0xFF {
+        255 => {
+            ee.fcr31 |= FLAG_O | FLAG_SO;
+            sign | MAX_BITS
+        }
+        0 => {
+            if r != 0.0 {
+                ee.fcr31 |= FLAG_U | FLAG_SU;
+            }
+            sign
+        }
+        _ => bits,
+    }
 }
 
 /// Clamp a DIV/SQRT/RSQRT result (already rounded to nearest by the host) to PS2 bits. These
@@ -188,8 +218,8 @@ pub fn execute(ee: &mut Ee, op: u32) -> u32 {
         0x10 => single(ee, op, rt, fs, fd),
         0x14 => {
             if op & 0x3F == 0x20 {
-                // CVT.S.W rounds toward zero like the other FPU conversions/arithmetic.
-                ee.fpr[fd] = (float::rz(ee.fpr[fs] as i32 as f64) as f32).to_bits();
+                // CVT.S.W rounds like the FMAC results (toward zero when accurate).
+                ee.fpr[fd] = float::to_f32(ee.fpr[fs] as i32 as f64, ee.float_accurate).to_bits();
             }
             1
         }
@@ -203,18 +233,20 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
     let a = cv(sb);
     let b = cv(tb);
     let acc = cv(ee.facc);
-    // ADD/SUB-type results: aligned with one guard bit, exact in f64, truncated by `mk`
-    // (see `crate::vu::float::align`). Products are exact in f64.
+    // ADD/SUB-type results (accurate: aligned with one guard bit and exact in f64; fast: f64
+    // sums, which round to the same f32 as f32 sums) are rounded by `mk`
+    // (see `crate::vu::float`). Products are exact in f64.
     let mul = a as f64 * b as f64;
+    let fa = ee.float_accurate;
     match op & 0x3F {
         0x00 => {
             clear_ou(ee);
-            ee.fpr[fd] = mk(ee, float::add_exact(a, b, false));
+            ee.fpr[fd] = mk(ee, float::add(a, b, false, fa));
             4
         }
         0x01 => {
             clear_ou(ee);
-            ee.fpr[fd] = mk(ee, float::add_exact(a, b, true));
+            ee.fpr[fd] = mk(ee, float::add(a, b, true, fa));
             4
         }
         0x02 => {
@@ -250,12 +282,12 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
         }
         0x18 => {
             clear_ou(ee);
-            ee.facc = mk(ee, float::add_exact(a, b, false));
+            ee.facc = mk(ee, float::add(a, b, false, fa));
             4
         }
         0x19 => {
             clear_ou(ee);
-            ee.facc = mk(ee, float::add_exact(a, b, true));
+            ee.facc = mk(ee, float::add(a, b, true, fa));
             4
         }
         0x1A => {
@@ -265,9 +297,9 @@ fn single(ee: &mut Ee, op: u32, ft: usize, fs: usize, fd: usize) -> u32 {
         }
         0x1C | 0x1D | 0x1E | 0x1F => {
             clear_ou(ee);
-            // The product is truncated and clamped first (its O/U count), then accumulated.
+            // The product is rounded and clamped first (its O/U count), then accumulated.
             let p = f32::from_bits(mk(ee, mul));
-            let bits = mk(ee, float::add_exact(acc, p, op & 1 != 0));
+            let bits = mk(ee, float::add(acc, p, op & 1 != 0, fa));
             if op & 2 == 0 {
                 ee.fpr[fd] = bits;
             } else {

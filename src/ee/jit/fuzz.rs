@@ -267,6 +267,10 @@ fn special_float(r: u64) -> u32 {
 fn setup(prog: &[u32], round: u64) -> (Box<Ee>, Box<Bus>) {
     let mut ee = Box::new(Ee::new());
     let mut bus = Box::new(Bus::new());
+    let fa = crate::vu::jit::fuzz::FLOAT_ACCURATE.load(core::sync::atomic::Ordering::Relaxed);
+    ee.float_accurate = fa;
+    bus.vu0.float_accurate = fa;
+    bus.vu1.float_accurate = fa;
     let handler = [
         (0x10 << 26) | (26 << 16) | (14 << 11),             // mfc0 k0, EPC
         addiu(26, 26, 4),                                   // skip the faulting instruction

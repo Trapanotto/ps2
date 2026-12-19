@@ -218,6 +218,8 @@ struct Em<'a> {
     f: Func,
     p: &'a Plan,
     im: Imports,
+    /// Accurate float mode (`crate::vu::float`).
+    fa: bool,
     cyc: u32,
     cnt: u32,
     max: u32,
@@ -241,7 +243,8 @@ struct Em<'a> {
 }
 
 /// Translate a region; returns the function body.
-pub fn emit(p: &Plan, im: Imports) -> Vec<u8> {
+/// `fa`: accurate float mode (`Vu::float_accurate`).
+pub fn emit(p: &Plan, im: Imports, fa: bool) -> Vec<u8> {
     let mut f = Func::new(5);
     let cyc = f.local(I64);
     let t64 = f.local(I64);
@@ -265,6 +268,7 @@ pub fn emit(p: &Plan, im: Imports) -> Vec<u8> {
         f,
         p,
         im,
+        fa,
         cyc,
         cnt,
         max,
@@ -337,7 +341,7 @@ impl Em<'_> {
     }
     fn vclamp(&mut self, lo: u32, hi: u32, dm: Option<u8>, mac: u32, zsuo: u32) {
         let c = ClampLocals { t: [self.lv[0], self.lv[1]], s: [self.lv[9], self.lv[10], self.lv[11], self.lv[12], self.lv[13]], mac, zsuo };
-        vfloat::vclamp(&mut self.f, lo, hi, dm, c);
+        vfloat::vclamp(&mut self.f, lo, hi, dm, c, self.fa);
     }
     /// Push VI `r` (u16).
     fn ld_vi(&mut self, r: usize) {
@@ -927,7 +931,7 @@ impl Em<'_> {
                         self.f.set(ur);
                         return UpInfo { dst: Some(dst), d, bm: d, mac: false, clip: false };
                     }
-                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp),
+                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp, self.fa),
                     Ar::Mul => self.f2(a, b, F64X2_MUL, lo, hi),
                     Ar::Madd | Ar::Msub => {
                         self.f2(a, b, F64X2_MUL, lo, hi);
@@ -937,7 +941,7 @@ impl Em<'_> {
                         self.f.vmem(V128_LOAD, off::ACC as u32);
                         self.cvv();
                         self.f.set(a);
-                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp);
+                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp, self.fa);
                     }
                 }
                 self.vclamp(lo, hi, Some(d), s.mac, s.zsuo);
@@ -964,7 +968,7 @@ impl Em<'_> {
                     self.cvv();
                     self.f.set(a);
                     let tmp = [self.lv[0], self.lv[1], self.lv[2], self.lv[9]];
-                    vfloat::vadd(&mut self.f, a, c, true, lo, hi, tmp);
+                    vfloat::vadd(&mut self.f, a, c, true, lo, hi, tmp, self.fa);
                 }
                 self.vclamp(lo, hi, Some(dm), s.mac, s.zsuo);
                 self.f.set(ur);
@@ -981,7 +985,7 @@ impl Em<'_> {
             }
             U::Itof(sh) => {
                 self.vload(fs);
-                vfloat::itof_rz(&mut self.f, self.lv[0]);
+                vfloat::itof(&mut self.f, self.lv[0], self.fa);
                 if sh != 0 {
                     self.f.vconst([(127 - sh) << 23; 4]).v(F32X4_MUL);
                 }

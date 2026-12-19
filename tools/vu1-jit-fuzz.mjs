@@ -2,6 +2,7 @@
 // 1. random micro programs, interpreter vs JIT (`ps2_vu1_jit_fuzz`), `runs` VU1 runs each;
 // 2. the hand-written transform / lighting programs (`ps2_vu1_jit_selftest`);
 // 3. every deliberate mistranslation (`vu::jit::emit::BREAK` bits) must be detected.
+// FLOAT=accurate selects the accurate float mode (`ps2_jit_config` key 9; default fast).
 import { readFileSync } from 'node:fs';
 import { createJitHost } from '../web/jit.js';
 
@@ -14,6 +15,9 @@ const jit = createJitHost();
 const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), { env: { ...jit.env, disc_read: () => -1 } });
 const x = instance.exports;
 jit.attach(x);
+const accurate = process.env.FLOAT === 'accurate';
+x.ps2_jit_config(9, accurate ? 1 : 0);
+console.log(`float mode ${accurate ? 'accurate' : 'fast'}`);
 const msg = () => new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.ps2_jit_msg_ptr(), x.ps2_jit_msg_len()));
 
 let fails = 0;

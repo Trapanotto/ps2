@@ -6,7 +6,8 @@
 //! `target/bios-frames/frame_NNNNN.png` and prints the non-black pixel count of each sample.
 //! `--hash` prints `System::state_hash()` after the run (determinism check), `--quiet` skips
 //! the diagnostic dumps, `--mode step|exact|block` selects the EE run mode (`EeMode`;
-//! `exact` must reproduce the `step` hash bit for bit, `block` is the default).
+//! `exact` must reproduce the `step` hash bit for bit, `block` is the default). `--float
+//! accurate|fast` selects the float mode (`System::set_float_accurate`; fast is the default).
 
 use ps2_core::ee::disasm::disassemble;
 use ps2_core::gs;
@@ -303,6 +304,8 @@ fn main() {
     // file does not exist, or blank with --mc-blank; written back at the end if modified).
     let mut mc_files: [Option<String>; 2] = [None, None];
     let mut mc_blank = false;
+    // --float accurate|fast: float mode of the EE FPU and the VUs (`System::set_float_accurate`).
+    let mut float_accurate = false;
     let mut mc_trace: Option<usize> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -341,6 +344,13 @@ fn main() {
             // --ee-break <pc hex>: diagnostics, see FastBoot::debug_break.
             "--ee-break" => ee_break = args.next().and_then(|s| u32::from_str_radix(&s, 16).ok()),
             "--cdvd-accurate" => cdvd_accurate = true,
+            "--float" => {
+                float_accurate = match args.next().as_deref() {
+                    Some("accurate") => true,
+                    Some("fast") => false,
+                    o => panic!("--float accurate|fast, got {o:?}"),
+                }
+            }
             "--live" => live = true,
             "--rpc-trace" => ps2_core::sif::RPC_TRACE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--cdvd-trace" => ps2_core::iop::cdvd::TRACE.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -392,6 +402,7 @@ fn main() {
     }
     sys.fast_boot.enabled = fastboot;
     sys.fast_boot.debug_break = ee_break;
+    sys.set_float_accurate(float_accurate);
     let disc = disc_path.as_ref().map(|p| ps2_core::disc::Disc::open(std::path::Path::new(p)).unwrap_or_else(|e| panic!("disc: {e}")));
     let mut disc = disc;
     if let Some(d) = &disc {

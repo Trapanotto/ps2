@@ -53,7 +53,8 @@ async function fresh(jitOn) {
   }
   if (process.env.FASTBOOT) x.ps2_fast_boot(1);
   x.ps2_jit_enable(jitOn ? 1 : 0);
-  // JIT_CONFIG=key=value,...: ps2_jit_config (0 threshold, 1 batch, 2 share).
+  // JIT_CONFIG=key=value,...: ps2_jit_config (0 threshold, 1 batch, 2 share, ..., 9 float mode:
+  // 0 fast, 1 accurate).
   for (const kv of (process.env.JIT_CONFIG || '').split(',').filter(Boolean)) {
     const [k, v] = kv.split('=').map(Number);
     x.ps2_jit_config(k, v);

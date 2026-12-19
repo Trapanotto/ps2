@@ -244,7 +244,9 @@ impl System {
         // `hle::boot` resets the EE: front-end JIT settings survive (as in `boot_bios`).
         let j = &self.ee.jit;
         let jit = (j.enabled, j.threshold, j.batch, j.share, j.names, j.frame_budget);
+        let fa = self.ee.float_accurate;
         hle::boot(&mut self.ee, &mut self.bus, entry);
+        self.set_float_accurate(fa);
         let n = &mut self.ee.jit;
         (n.enabled, n.threshold, n.batch, n.share, n.names, n.frame_budget) = jit;
         Ok(())
@@ -259,6 +261,7 @@ impl System {
         let disc = self.bus.iop.cdvd.disc.take();
         let timing = self.bus.iop.cdvd.timing;
         let fast_boot = self.fast_boot.enabled;
+        let fa = self.ee.float_accurate;
         let debug_break = self.fast_boot.debug_break;
         *self = Self::new();
         let n = &mut self.ee.jit;
@@ -268,11 +271,32 @@ impl System {
             iop::cdvd::insert(&mut self.bus, *d, false);
         }
         self.fast_boot.enabled = fast_boot;
+        self.set_float_accurate(fa);
         self.fast_boot.debug_break = debug_break;
         crate::fastboot::arm(self);
         self.bus.bios = data.to_vec();
         self.bus.bios.resize(crate::bus::BIOS_SIZE, 0);
         self.iop_enabled = true;
+    }
+
+    /// Float mode of the EE FPU and both VUs: `false` = fast (the default: host round to
+    /// nearest, no adder alignment), `true` = accurate (FMAC results truncated, adder operands
+    /// aligned with one guard bit; see `crate::vu::float`). The well-founded fixes (MAX/MIN,
+    /// FPU flags, SQRT(-0)) apply in both modes. Changing the mode drops compiled EE and VU1
+    /// code (the translators bake the mode in). Survives `boot_bios` / `load_elf`.
+    pub fn set_float_accurate(&mut self, on: bool) {
+        let changed = self.ee.float_accurate != on || self.bus.vu1.float_accurate != on || self.bus.vu0.float_accurate != on;
+        self.ee.float_accurate = on;
+        self.bus.vu0.float_accurate = on;
+        self.bus.vu1.float_accurate = on;
+        if changed {
+            self.ee.jit.flush();
+            self.bus.vu1.jit.flush();
+        }
+    }
+
+    pub fn float_accurate(&self) -> bool {
+        self.ee.float_accurate
     }
 
     /// Puts a disc into the drive. While a BIOS is running this behaves like closing the tray

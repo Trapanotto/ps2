@@ -112,6 +112,8 @@ pub struct Addrs {
     /// Region-owned: the instruction array and the per-block generations.
     pub ins: u32,
     pub jgen: u32,
+    /// Float mode the code is generated for (`Ee::float_accurate`; not an address).
+    pub float_accurate: bool,
 }
 
 /// Debug knob for the fuzzer: deliberately mistranslate one instruction kind.
@@ -1890,12 +1892,17 @@ impl Em<'_> {
         };
         let fmt = (i.op >> 21) & 31;
         if fmt == 0x14 {
-            // CVT.S.W: exact in f64, truncated to f32 precision (round toward zero).
+            // CVT.S.W: accurate: exact in f64, truncated to f32 precision (round toward zero);
+            // fast: rounded to nearest.
             self.ee();
             self.ee();
-            self.f.mem(I32_LOAD, fpr(fs)).op(F64_CONVERT_I32_S).op(I64_REINTERPRET_F64);
-            self.f.i64c(super::vfloat::RZ64).op(I64_AND).op(F64_REINTERPRET_I64);
-            self.f.op(F32_DEMOTE_F64).op(I32_REINTERPRET_F32);
+            if self.a.float_accurate {
+                self.f.mem(I32_LOAD, fpr(fs)).op(F64_CONVERT_I32_S).op(I64_REINTERPRET_F64);
+                self.f.i64c(super::vfloat::RZ64).op(I64_AND).op(F64_REINTERPRET_I64);
+                self.f.op(F32_DEMOTE_F64).op(I32_REINTERPRET_F32);
+            } else {
+                self.f.mem(I32_LOAD, fpr(fs)).op(F32_CONVERT_I32_S).op(I32_REINTERPRET_F32);
+            }
             self.f.mem(I32_STORE, fpr(fd));
             return;
         }
@@ -1916,6 +1923,51 @@ impl Em<'_> {
                 self.ee();
                 self.ee();
                 self.f.mem(I32_LOAD, fpr(fs)).mem(I32_STORE, fpr(fd));
+            }
+            f if !self.a.float_accurate => {
+                // Fast float mode (`fpu::mk_fast`): f32 arithmetic rounded to nearest.
+                clear_ou(self);
+                let (la, lb) = (self.l_a, self.l_p);
+                self.fpu_cv(fs);
+                if f == 2 {
+                    self.f.op(I32_REINTERPRET_F32).tee(la).op(F32_REINTERPRET_I32);
+                }
+                self.fpu_cv(ft);
+                if f == 2 {
+                    self.f.op(I32_REINTERPRET_F32).tee(lb).op(F32_REINTERPRET_I32);
+                }
+                self.f.op(match f {
+                    0 => F32_ADD,
+                    1 => F32_SUB,
+                    _ => F32_MUL,
+                });
+                self.f.op(I32_REINTERPRET_F32).tee(self.l_u);
+                // overflow -> +-MAX (O, SO); zero / denormal -> +-0, U / SU if the exact
+                // result is not zero (a denormal sum; a product of two non-zero operands)
+                self.f.i32c(23).op(I32_SHR_U).u32c(0xFF).op(I32_AND).tee(self.l_w);
+                self.f.u32c(0xFF).op(I32_EQ);
+                self.f.if_();
+                self.fcr31_or(O | SO);
+                self.f.get(self.l_u).u32c(0x8000_0000).op(I32_AND).u32c(0x7F7F_FFFF).op(I32_OR).set(self.l_u);
+                self.f.else_();
+                self.f.get(self.l_w).op(I32_EQZ);
+                self.f.if_();
+                if f == 2 {
+                    // cv operands are zero or normal: both non-zero <=> (x << 1) != 0
+                    self.f.get(la).i32c(1).op(I32_SHL).op(I32_EQZ);
+                    self.f.get(lb).i32c(1).op(I32_SHL).op(I32_EQZ);
+                    self.f.op(I32_OR).op(I32_EQZ);
+                } else {
+                    self.f.get(self.l_u).u32c(0x007F_FFFF).op(I32_AND);
+                }
+                self.f.if_();
+                self.fcr31_or(U | SU);
+                self.f.end();
+                self.f.get(self.l_u).u32c(0x8000_0000).op(I32_AND).set(self.l_u);
+                self.f.end();
+                self.f.end();
+                self.ee();
+                self.f.get(self.l_u).mem(I32_STORE, fpr(fd));
             }
             f => {
                 clear_ou(self);

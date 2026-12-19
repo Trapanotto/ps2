@@ -5,12 +5,13 @@
 //! generated code works on whole VF registers with WebAssembly SIMD:
 //!
 //! * operands go through `float::cv` (exponent 255 -> +-MAX, denormals -> signed zero);
-//! * FMAC arithmetic is computed exactly in f64 (two `f64x2` halves; ADD / SUB with the
-//!   guard-bit alignment of `float::align`, see `vfloat::vadd`) like `Vu::arith`, then
-//!   `float::clamp_rz` (truncation, underflow judged on the f64 value) gives the result bits
-//!   and the Z / S / U / O lane flags, packed into the MAC flags with one narrow + shuffle +
-//!   bitmask;
-//! * MADD / MSUB truncate and clamp the product first (`fix_rz`);
+//! * FMAC arithmetic is computed in f64 (two `f64x2` halves; in the accurate float mode ADD /
+//!   SUB use the guard-bit alignment of `float::align`, see `vfloat::vadd`) like
+//!   `Vu::arith`, then `float::fmac` (accurate: truncation; fast: round to nearest; underflow
+//!   judged on the f64 value) gives the result bits and the Z / S / U / O lane flags, packed
+//!   into the MAC flags with one narrow + shuffle + bitmask;
+//! * MADD / MSUB round and clamp the product first (`float::fix`);
+//! * the float mode is fixed when the code is generated (`Addrs::float_accurate`);
 //! * MAX / MINI compare raw words as sign-magnitude integers (`float::smkey`);
 //! * results are blended into the destination by the dest mask; VF00 is never written.
 //!
@@ -220,7 +221,7 @@ impl Em<'_> {
             mac: self.l_u,
             zsuo: self.l_w,
         };
-        vfloat::vclamp(&mut self.f, lo, hi, dm, c);
+        vfloat::vclamp(&mut self.f, lo, hi, dm, c, self.a.float_accurate);
     }
 
     /// MAC <- `l_u`; status Z/S/U/O <- `l_w` (and their sticky copies), as `apply_flags`.
@@ -342,7 +343,7 @@ impl Em<'_> {
                         self.vwrite(dst, d);
                         return;
                     }
-                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp),
+                    Ar::Add | Ar::Sub => vfloat::vadd(&mut self.f, a, b, k == Ar::Sub, lo, hi, tmp, self.a.float_accurate),
                     Ar::Mul => {
                         self.lo(a);
                         self.lo(b);
@@ -364,7 +365,7 @@ impl Em<'_> {
                         self.f.vmem(V128_LOAD, off::VU_ACC as u32);
                         self.cvv();
                         self.f.set(a);
-                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp);
+                        vfloat::vadd(&mut self.f, a, c, k == Ar::Msub, lo, hi, tmp, self.a.float_accurate);
                     }
                 }
                 self.vclamp(lo, hi, Some(d));
@@ -382,7 +383,7 @@ impl Em<'_> {
             }
             V::Itof(s) => {
                 self.vload(fs);
-                vfloat::itof_rz(&mut self.f, self.lv[0]);
+                vfloat::itof(&mut self.f, self.lv[0], self.a.float_accurate);
                 if s != 0 {
                     self.f.vconst([(127 - s) << 23; 4]).v(F32X4_MUL);
                 }

@@ -1,7 +1,8 @@
 //! PS2 float conventions for the VUs (same rules as the EE FPU, see src/ee/fpu.rs):
 //! exponent 255 operands read as +-FLT_MAX, denormal operands read as signed zero; results
 //! overflowing clamp to +-FLT_MAX (O flag), underflowing results become signed zero (U and Z).
-//! FMAC results are rounded toward zero (see `rz`); FDIV and EFU results to nearest.
+//! FMAC results are rounded toward zero in the accurate float mode (see `rz`) and to nearest
+//! in the fast mode (the default; see `fmac`); FDIV and EFU results always to nearest.
 
 pub const MAXF: u32 = 0x7F7F_FFFF;
 
@@ -105,13 +106,6 @@ pub fn clamp_rz(r: f64) -> (u32, u32) {
     clamp64(rz(r))
 }
 
-/// Truncate and flush/clamp an exact product to the PS2 float range (no flags): the
-/// product stage of MADD / MSUB / OPMSUB.
-#[inline]
-pub fn fix_rz(r: f64) -> f32 {
-    f32::from_bits(clamp_rz(r).0)
-}
-
 /// Operand alignment of the PS2 adders before ADD / SUB (and the accumulate step of MADD /
 /// MSUB): the operand with the smaller exponent keeps only the bits down to one position
 /// below the last mantissa bit of the larger one (a single guard bit, no sticky bit); with an
@@ -153,4 +147,49 @@ pub fn add_exact(a: f32, b: f32, sub: bool) -> f64 {
 #[inline]
 pub fn smkey(x: u32) -> i32 {
     (x ^ (((x as i32) >> 31) as u32 >> 1)) as i32
+}
+
+// ---- float modes -------------------------------------------------------------------------
+//
+// `acc` = accurate mode (`System::set_float_accurate`): truncation and guard-bit alignment as
+// above. Fast mode (`acc` false) rounds every FMAC result to nearest like the host (exact f64
+// result, one rounding to f32) and adds without alignment; underflow is still judged on the
+// exact value (`clamp64`).
+
+/// FMAC result -> (PS2 bits, Z/S/U/O flags) in the given mode.
+#[inline]
+pub fn fmac(r: f64, acc: bool) -> (u32, u32) {
+    if acc {
+        clamp_rz(r)
+    } else {
+        clamp64(r)
+    }
+}
+
+/// Product stage of MADD / MSUB / OPMSUB (no flags) in the given mode.
+#[inline]
+pub fn fix(r: f64, acc: bool) -> f32 {
+    f32::from_bits(fmac(r, acc).0)
+}
+
+/// `a + b` / `a - b` of two `cv` values before rounding, in the given mode.
+#[inline]
+pub fn add(a: f32, b: f32, sub: bool, acc: bool) -> f64 {
+    if acc {
+        add_exact(a, b, sub)
+    } else if sub {
+        a as f64 - b as f64
+    } else {
+        a as f64 + b as f64
+    }
+}
+
+/// Integer (exact in f64) -> f32 in the given mode (ITOF, CVT.S.W).
+#[inline]
+pub fn to_f32(r: f64, acc: bool) -> f32 {
+    if acc {
+        rz(r) as f32
+    } else {
+        r as f32
+    }
 }

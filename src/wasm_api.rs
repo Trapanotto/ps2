@@ -337,7 +337,9 @@ pub extern "C" fn ps2_jit_enable(on: i32) {
 /// 3 = name region functions after their seed pc (profiling), 4 = count transitions in
 /// generated code (`emit::COUNTERS`, profiling), 5 = record chain-end reasons (stats 32..63),
 /// 6 = KiB of generated code compiled per frame at most (0: unlimited), 7 = VU1 recompiler
-/// on / off (off drops its code), 8 = VU1 runs of an entry before it is compiled.
+/// on / off (off drops its code), 8 = VU1 runs of an entry before it is compiled, 9 = float
+/// mode: 0 fast (default), 1 accurate (`System::set_float_accurate`; drops compiled code; also
+/// the mode of the machines the fuzzers, the float table aside, and `ps2_vu1_bench` build).
 #[no_mangle]
 pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
     with(|s| {
@@ -347,6 +349,11 @@ pub extern "C" fn ps2_jit_config(key: u32, value: u32) {
                 if value == 0 {
                     s.bus.vu1.jit.flush();
                 }
+                return;
+            }
+            9 => {
+                s.set_float_accurate(value != 0);
+                crate::vu::jit::fuzz::FLOAT_ACCURATE.store(value != 0, core::sync::atomic::Ordering::Relaxed);
                 return;
             }
             8 => {
@@ -491,8 +498,8 @@ pub extern "C" fn ps2_vu1_jit_selftest(runs: u32) -> u32 {
 /// interpreter, EE JIT, VU1 interpreter, VU1 JIT. Returns the number of failing checks; the
 /// message holds the counts and the first failures.
 #[no_mangle]
-pub extern "C" fn ps2_float_table() -> u32 {
-    let r = crate::vu::jit::ftable::run();
+pub extern "C" fn ps2_float_table(accurate: u32) -> u32 {
+    let r = crate::vu::jit::ftable::run(accurate != 0);
     *JIT_MSG.lock().unwrap_or_else(|e| e.into_inner()) = format!(
         "{} checks, {} failing | EE JIT region calls {} | VU1 JIT pairs {} | {}",
         r.checks, r.failures, r.ee_jit_calls, r.vu1_jit_pairs, r.first

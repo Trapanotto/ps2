@@ -71,16 +71,18 @@ pub struct ClampLocals {
     pub zsuo: u32,
 }
 
-/// `float::clamp_rz` of the (exact) f64x2 halves in locals `lo` / `hi` (truncated in place):
+/// `float::fmac` of the (exact) f64x2 halves in locals `lo` / `hi` (with `acc`, the accurate
+/// float mode, `float::clamp_rz`: truncated in place; else `float::clamp64`):
 /// pushes the result bits.
 /// With a dest mask, also leaves the MAC flags in `c.mac` and the Z/S/U/O summary in
 /// `c.zsuo`.
-pub fn vclamp(f: &mut Func, lo: u32, hi: u32, dm: Option<u8>, c: ClampLocals) {
+pub fn vclamp(f: &mut Func, lo: u32, hi: u32, dm: Option<u8>, c: ClampLocals, acc: bool) {
     let [t0, t1] = c.t;
     let [v, tiny, m0e, mo, mz] = c.s;
-    // Round toward zero (`float::rz`): clear the f64 mantissa bits below f32 precision, so
-    // the demotion below is exact for every normal result.
-    for x in [lo, hi] {
+    // Accurate: round toward zero (`float::rz`): clear the f64 mantissa bits below f32
+    // precision, so the demotion below is exact for every normal result. Fast: the demotion
+    // rounds to nearest.
+    for x in [lo, hi].into_iter().filter(|_| acc) {
         f.get(x).vconst(RZM).v(V128_AND).set(x);
     }
     f.get(lo).v(F32X4_DEMOTE_F64X2_ZERO).get(hi).v(F32X4_DEMOTE_F64X2_ZERO).shuffle(JOIN).set(v);
@@ -111,8 +113,9 @@ pub fn vclamp(f: &mut Func, lo: u32, hi: u32, dm: Option<u8>, c: ClampLocals) {
     }
 }
 
-/// `float::add_exact` of the `cv` f32x4 values in v128 locals `a` and `b` (`a - b` with
-/// `sub`): f64x2 halves into locals `lo` / `hi`. `t`: four v128 scratch locals.
+/// `float::add` of the `cv` f32x4 values in v128 locals `a` and `b` (`a - b` with `sub`) in
+/// the float mode (`acc`): f64x2 halves into locals `lo` / `hi`. `t`: four v128 scratch
+/// locals (accurate mode). Fast mode adds the promoted halves.
 ///
 /// The guard-bit alignment is done in the float domain (wasm SIMD has no per-lane variable
 /// shift): with `q` = 2^-24 times the larger operand's power of two (the weight of the guard
@@ -120,7 +123,17 @@ pub fn vclamp(f: &mut Func, lo: u32, hi: u32, dm: Option<u8>, c: ClampLocals) {
 /// off (and leaves the larger operand unchanged). `1 / q` is formed by negating the f64
 /// exponent with an integer subtraction; with two zero operands `q` = 0 and `1 / q` = 2^1023,
 /// which keeps the zeros (and their signs).
-pub fn vadd(f: &mut Func, a: u32, b: u32, sub: bool, lo: u32, hi: u32, t: [u32; 4]) {
+pub fn vadd(f: &mut Func, a: u32, b: u32, sub: bool, lo: u32, hi: u32, t: [u32; 4], acc: bool) {
+    let op = if sub { F64X2_SUB } else { F64X2_ADD };
+    if !acc {
+        self::lo(f, a);
+        self::lo(f, b);
+        f.v(op).set(lo);
+        self::hi(f, a);
+        self::hi(f, b);
+        f.v(op).set(hi);
+        return;
+    }
     let [pa, pb, q, inv] = t;
     for (half, out) in [(false, lo), (true, hi)] {
         let push = |f: &mut Func, x: u32| if half { self::hi(f, x) } else { self::lo(f, x) };
@@ -136,13 +149,17 @@ pub fn vadd(f: &mut Func, a: u32, b: u32, sub: bool, lo: u32, hi: u32, t: [u32; 
         for x in [pa, pb] {
             f.get(x).get(inv).v(F64X2_MUL).v(F64X2_TRUNC);
         }
-        f.v(if sub { F64X2_SUB } else { F64X2_ADD }).get(q).v(F64X2_MUL).set(out);
+        f.v(op).get(q).v(F64X2_MUL).set(out);
     }
 }
 
-/// i32x4 on the stack -> f32x4, rounded toward zero (ITOF before its scale; uses v128 local
-/// `t`).
-pub fn itof_rz(f: &mut Func, t: u32) {
+/// i32x4 on the stack -> f32x4 (ITOF before its scale): rounded toward zero in the accurate
+/// float mode (`acc`; uses v128 local `t`), to nearest in fast mode.
+pub fn itof(f: &mut Func, t: u32, acc: bool) {
+    if !acc {
+        f.v(F32X4_CONVERT_I32X4_S);
+        return;
+    }
     f.set(t);
     f.get(t).v(F64X2_CONVERT_LOW_I32X4_S).vconst(RZM).v(V128_AND).v(F32X4_DEMOTE_F64X2_ZERO);
     f.get(t).get(t).shuffle(HI_SH).v(F64X2_CONVERT_LOW_I32X4_S).vconst(RZM).v(V128_AND).v(F32X4_DEMOTE_F64X2_ZERO);
