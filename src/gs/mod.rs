@@ -25,6 +25,8 @@ mod transfer;
 pub mod vram;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod xfertest;
 
 use draw::Vertex;
 use gif::GifPath;

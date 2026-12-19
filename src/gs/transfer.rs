@@ -183,7 +183,26 @@ impl Gs {
             // 3-byte pixels straddle 64-bit words: assemble them first.
             let mut px: Vec<u32> = Vec::with_capacity(data.len() / 3 + 2);
             let (mut carry, mut nc) = (t.carry, t.ncarry);
-            for &b in data {
+            let mut rest = data;
+            // Finish a pixel left over from the previous call byte-wise.
+            while nc != 0 && !rest.is_empty() {
+                carry |= (rest[0] as u32) << (nc * 8);
+                nc += 1;
+                rest = &rest[1..];
+                if nc == 3 {
+                    px.push(carry);
+                    carry = 0;
+                    nc = 0;
+                }
+            }
+            // 24 bytes are 8 pixels.
+            let mut groups = rest.chunks_exact(24);
+            for c in &mut groups {
+                for k in 0..8 {
+                    px.push(c[3 * k] as u32 | (c[3 * k + 1] as u32) << 8 | (c[3 * k + 2] as u32) << 16);
+                }
+            }
+            for &b in groups.remainder() {
                 carry |= (b as u32) << (nc * 8);
                 nc += 1;
                 if nc == 3 {
@@ -289,76 +308,87 @@ impl<'a> Src<'a> {
 fn write_chunk(m: &mut [u32; VRAM_WORDS], psm: u32, row: &RowAddr, xa: u32, px: &[u32]) -> (u32, u32) {
     let mut lo = u32::MAX;
     let mut hi = 0u32;
+    // Sub-word formats: `$at` addresses units, `$f(word index, unit address, pixel)` stores.
     macro_rules! each {
-        ($at:ident, $f:expr) => {{
+        ($at:expr, $f:expr) => {{
             for (i, &v) in px.iter().enumerate() {
-                let a = row.$at(xa + i as u32);
+                let a = $at(xa + i as u32);
                 lo = lo.min(a);
                 hi = hi.max(a);
                 $f(a, v);
             }
         }};
     }
-    let widx = |a: u32| a as usize & (VRAM_WORDS - 1);
+    const WM: usize = VRAM_WORDS - 1;
     match psm {
-        PSMCT24 | PSMZ24 => each!(at32, |a: u32, v: u32| {
-            let w = &mut m[widx(a)];
-            *w = (*w & 0xFF00_0000) | (v & 0xFF_FFFF);
+        PSMCT24 | PSMZ24 => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0xFF00_0000) | (v & 0xFF_FFFF)),
+        PSMT8H => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0x00FF_FFFF) | (v << 24)),
+        PSMT4HL => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0xF0FF_FFFF) | ((v & 0xF) << 24)),
+        PSMT4HH => words8(m, row, xa, px, &mut lo, &mut hi, |old, v| (old & 0x0FFF_FFFF) | ((v & 0xF) << 28)),
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => each!(|x| row.at_g::<6, 7>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 1) as usize & WM];
+            let s = (a & 1) << 4;
+            *w = (*w & !(0xFFFF << s)) | ((v & 0xFFFF) << s);
         }),
-        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => each!(at, |a: u32, v: u32| wr16(&mut m[..], a, v)),
-        PSMT8 => each!(at, |a: u32, v: u32| wr8(&mut m[..], a, v)),
-        PSMT4 => each!(at, |a: u32, v: u32| wr4(&mut m[..], a, v)),
-        PSMT8H => each!(at32, |a: u32, v: u32| {
-            let w = &mut m[widx(a)];
-            *w = (*w & 0x00FF_FFFF) | (v << 24);
+        PSMT8 => each!(|x| row.at_g::<7, 8>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 2) as usize & WM];
+            let s = (a & 3) << 3;
+            *w = (*w & !(0xFF << s)) | ((v & 0xFF) << s);
         }),
-        PSMT4HL => each!(at32, |a: u32, v: u32| {
-            let w = &mut m[widx(a)];
-            *w = (*w & 0xF0FF_FFFF) | ((v & 0xF) << 24);
+        PSMT4 => each!(|x| row.at_g::<7, 9>(x), |a: u32, v: u32| {
+            let w = &mut m[(a >> 3) as usize & WM];
+            let s = (a & 7) << 2;
+            *w = (*w & !(0xF << s)) | ((v & 0xF) << s);
         }),
-        PSMT4HH => each!(at32, |a: u32, v: u32| {
-            let w = &mut m[widx(a)];
-            *w = (*w & 0x0FFF_FFFF) | ((v & 0xF) << 28);
-        }),
-        _ => {
-            // 32-bit layouts. A pixel row of an 8x8 block is 8 words in 4 adjacent pairs, 4
-            // words apart (words 0, 4, 8, 12 from the row start), and a block never straddles
-            // a page, so whole aligned 8-pixel groups need a single address computation.
-            let n = px.len();
-            let mut i = 0usize;
-            while i < n && (xa + i as u32) & 7 != 0 {
-                let a = row.at32(xa + i as u32);
-                m[widx(a)] = px[i];
-                lo = lo.min(a);
-                hi = hi.max(a);
-                i += 1;
-            }
-            while i + 8 <= n {
-                let a = row.at32(xa + i as u32);
-                let d: &mut [u32; 14] = (&mut m[a as usize..a as usize + 14]).try_into().unwrap();
-                let s: &[u32; 8] = px[i..i + 8].try_into().unwrap();
-                d[0] = s[0];
-                d[1] = s[1];
-                d[4] = s[2];
-                d[5] = s[3];
-                d[8] = s[4];
-                d[9] = s[5];
-                d[12] = s[6];
-                d[13] = s[7];
-                lo = lo.min(a);
-                hi = hi.max(a);
-                i += 8;
-            }
-            while i < n {
-                let a = row.at32(xa + i as u32);
-                m[widx(a)] = px[i];
-                lo = lo.min(a);
-                hi = hi.max(a);
-                i += 1;
-            }
-        }
+        _ => words8(m, row, xa, px, &mut lo, &mut hi, |_, v| v),
     }
     (lo, hi)
+}
+
+/// Word-unit formats (the 32-bit layouts and the formats that own part of a word).
+/// A pixel row of an 8x8 block is 8 words in 4 adjacent pairs, 4 words apart (words 0, 4, 8, 12
+/// from the row start), and a block never straddles a page, so whole aligned 8-pixel groups need
+/// a single address computation. `f(old word, pixel)` gives the new word.
+#[inline(always)]
+fn words8<F: Fn(u32, u32) -> u32>(
+    m: &mut [u32; VRAM_WORDS],
+    row: &RowAddr,
+    xa: u32,
+    px: &[u32],
+    lo: &mut u32,
+    hi: &mut u32,
+    f: F,
+) {
+    const WM: usize = VRAM_WORDS - 1;
+    let n = px.len();
+    let mut i = 0usize;
+    while i < n && (xa + i as u32) & 7 != 0 {
+        let a = row.at32(xa + i as u32);
+        let w = &mut m[a as usize & WM];
+        *w = f(*w, px[i]);
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 1;
+    }
+    while i + 8 <= n {
+        let a = row.at32(xa + i as u32);
+        let d: &mut [u32; 14] = (&mut m[a as usize..a as usize + 14]).try_into().unwrap();
+        let s: &[u32; 8] = px[i..i + 8].try_into().unwrap();
+        for (k, &o) in [0usize, 1, 4, 5, 8, 9, 12, 13].iter().enumerate() {
+            d[o] = f(d[o], s[k]);
+        }
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 8;
+    }
+    while i < n {
+        let a = row.at32(xa + i as u32);
+        let w = &mut m[a as usize & WM];
+        *w = f(*w, px[i]);
+        *lo = (*lo).min(a);
+        *hi = (*hi).max(a);
+        i += 1;
+    }
 }
 
 /// Reference implementation: one pixel at a time through `Swizzle::addr`.
