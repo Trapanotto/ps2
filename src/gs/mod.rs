@@ -22,6 +22,7 @@ mod regs;
 pub mod replay;
 mod span;
 mod transfer;
+mod tri;
 pub mod vram;
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,7 @@ const CSR_HSINT: u32 = 1 << 2;
 const CSR_VSINT: u32 = 1 << 3;
 
 /// Per-context drawing registers (raw 64-bit values, decoded at draw setup).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Context {
     pub xyoffset: u64,
     pub tex0: u64,
@@ -148,6 +149,13 @@ pub struct Gs {
     /// Tests: use the per-word reference GIF / image transfer code.
     #[cfg(test)]
     pub(crate) use_ref: bool,
+    /// Diagnostics / tests: draw triangles with the per-pixel reference loop, but consult the
+    /// texture cache like the row pipeline (	ri) does, so both leave identical state.
+    pub tri_reference: bool,
+    /// Last decoded drawing state (see setup_draw).
+    draw_cache: Option<(draw::DrawKey, pixel::DrawCtx)>,
+    /// Row buffers of the triangle pipeline.
+    tri_bufs: tri::Bufs,
     /// Decoded textures and VRAM write tracking.
     texcache: texcache::TexCache,
     /// WebGPU renderer: record commands instead of rasterising (see the gpu module).
@@ -173,6 +181,9 @@ impl Gs {
             generic_only: false,
             #[cfg(test)]
             use_ref: false,
+            tri_reference: false,
+            draw_cache: None,
+            tri_bufs: tri::Bufs::default(),
             texcache: texcache::TexCache::default(),
             gpu: None,
             busdir: 0,

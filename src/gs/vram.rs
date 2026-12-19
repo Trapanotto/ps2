@@ -157,6 +157,12 @@ impl Swizzle {
         (1 << self.pw_shift, 1 << self.ph_shift)
     }
 
+    /// log2 of the page size in pixels (width, height).
+    #[inline(always)]
+    pub fn page_shifts(&self) -> (u32, u32) {
+        (self.pw_shift, self.ph_shift)
+    }
+
     /// True for the PSMCT32 / PSMZ32 page geometry (64x32 pixels, word units).
     pub fn is32(&self) -> bool {
         self.pw_shift == 6 && self.ph_shift == 5 && self.unit_shift == 6
