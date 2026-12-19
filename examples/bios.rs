@@ -493,7 +493,8 @@ fn main() {
     }
     {
         let m = &sys.bus.iop.spu2.mix;
-        println!("--- audio: {} samples, hash {:016x}, key-ons {}/{}, irqs {}", m.samples, m.hash, m.cores[0].keyons, m.cores[1].keyons, m.irq_count);
+        println!("--- audio: {} samples, hash {:016x}, key-ons {}/{}, irqs {}, ADMA blocks {}/{} underruns {}/{}", m.samples, m.hash, m.cores[0].keyons, m.cores[1].keyons, m.irq_count,
+            m.cores[0].adma.blocks, m.cores[1].adma.blocks, m.cores[0].adma.underruns, m.cores[1].adma.underruns);
     }
     if let Some(name) = &wav {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("audio");
