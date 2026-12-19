@@ -1169,17 +1169,26 @@ fn tri_diff_rounds() -> u64 {
 /// One random triangle vertex list for `triangle_rows_match_reference`: (x, y) in 1/16 pixel
 /// relative to the drawing offset.
 fn tri_diff_vertices(r: &mut Rng, n: usize) -> Vec<(i64, i64)> {
-    let class = r.below(10);
+    let class = r.below(12);
     let (cx, cy) = (r.below(420 * 16) as i64 - 20 * 16, r.below(340 * 16) as i64 - 20 * 16);
-    let spread: i64 = match class {
-        0 => 2 * 16,          // sub-pixel / tiny
-        1..=3 => 24 * 16,     // small
-        4..=7 => 150 * 16,    // medium
-        _ => 1500 * 16,       // huge (also far outside the scissor)
+    let (sx, sy): (i64, i64) = match class {
+        0 => (2 * 16, 2 * 16),         // sub-pixel / tiny
+        1..=3 => (24 * 16, 24 * 16),   // small
+        4..=7 => (150 * 16, 150 * 16), // medium
+        8 | 9 => (3 * 16, 60 * 16),    // thin and tall
+        _ => (1500 * 16, 1500 * 16),   // huge (also far outside the scissor)
     };
     let mut v: Vec<(i64, i64)> = (0..n)
-        .map(|_| (cx + r.below(2 * spread as u64) as i64 - spread, cy + r.below(2 * spread as u64) as i64 - spread))
+        .map(|_| (cx + r.below(2 * sx as u64) as i64 - sx, cy + r.below(2 * sy as u64) as i64 - sy))
         .collect();
+    if class == 9 {
+        // Slanted sliver: long thin triangles (rows far apart at x far apart).
+        let dy = r.below(120 * 16) as i64 - 60 * 16;
+        // Often along the direction in which narrow buffers repeat (x - 64 * width per 32 rows).
+        let dx = if r.below(2) == 0 { r.below(300 * 16) as i64 - 150 * 16 } else { -dy * [2, 4, 12][r.below(3) as usize] };
+        v[1] = (v[0].0 + dx, v[0].1 + dy);
+        v[2] = (v[1].0 + r.below(6 * 16) as i64 - 3 * 16, v[1].1 + r.below(6 * 16) as i64 - 3 * 16);
+    }
     match r.below(12) {
         // Degenerate: two equal vertices, or collinear.
         0 => v[1] = v[0],
@@ -1243,13 +1252,20 @@ fn triangle_rows_match_reference() {
         let mut regs: Vec<(u8, u64)> = Vec::new();
         // Frame: usually at 0 (or inside a texture: render to texture), width 6.
         let fpsm = [PSMCT32, PSMCT32, PSMCT24, PSMCT16, PSMCT16S][r.below(5) as usize] as u64;
-        let fbp = if r.below(25) == 0 { [0x2000u64, 0x2400, 0x3400][r.below(3) as usize] >> 5 } else { 0 };
+        // Sometimes inside a texture, or at the end of VRAM (rows wrap around).
+        let fbp = match r.below(40) {
+            0 | 1 => [0x2000u64, 0x2400, 0x3400][r.below(3) as usize] >> 5,
+            2 => 0x3F00 >> 5,
+            _ => 0,
+        };
+        // A narrow buffer: wider triangles wrap into the page row below.
+        let fbw = [1u64, 2, 6, 6, 6, 6][r.below(6) as usize];
         let fbmsk = match r.below(8) {
             0 => r.next() & 0xFFFF_FFFF,
             1 => 0xFF00_0000,
             _ => 0,
         };
-        regs.push((FRAME_1, fbp | 6 << 16 | fpsm << 24 | fbmsk << 32));
+        regs.push((FRAME_1, fbp | fbw << 16 | fpsm << 24 | fbmsk << 32));
         let zpsm = [0u64, 1, 2, 10][r.below(4) as usize];
         let zbp = if r.below(30) == 0 { fbp } else { 0x800 >> 5 };
         regs.push((ZBUF_1, zbp | zpsm << 24 | (r.below(3) == 0) as u64 * (1 << 32)));
@@ -1360,4 +1376,37 @@ fn triangle_rows_match_reference() {
     eprintln!("triangle_rows_match_reference: {rounds} rounds, {drawn} pixels; row pipeline / declined (all tests so far): {} / {}", pc(2), pc(3));
     // The run must actually draw (a sanity check on the generator).
     assert!(drawn > rounds * 200, "only {drawn} pixels drawn");
+}
+
+/// Narrow buffers repeat every 32 rows 64 pixels further left: slanted slivers along that
+/// direction cover pixels of distinct rows with the same frame and Z address. The row pipeline
+/// must keep the reference order for them (depth test after the depth write of the earlier row).
+#[test]
+fn triangle_rows_aliasing_rows_match_reference() {
+    let mut r = Rng(0x5DEE_CE66_D1CE_4E5B);
+    let mut gs = [setup(), setup()];
+    gs[1].tri_reference = true;
+    for round in 0..400 {
+        let fbw = 1 + r.below(2);
+        let mut regs = vec![
+            (FRAME_1, fbw << 16),
+            (ZBUF_1, 0x800 >> 5),
+            (TEST_1, 1 << 16 | (2 + r.below(2)) << 17),
+            (SCISSOR_1, scissor(0, 0, 383, 319)),
+            (PRIM, 3 | 0x08),
+        ];
+        let (x, y) = (100 + r.below(150) as i64, 10 + r.below(200) as i64);
+        let dy = 32 + r.below(40) as i64;
+        let dx = -dy * 2 * fbw as i64;
+        let vs = [(x * 16, y * 16), ((x + dx) * 16, (y + dy) * 16), ((x + dx) * 16 + 40, (y + dy) * 16 - 20)];
+        for (vx, vy) in vs {
+            regs.push((RGBAQ, rgba(r.next() as u8, r.next() as u8, r.next() as u8, 0x80)));
+            regs.push((XYZ2, (vx.max(0) as u64) | (vy.max(0) as u64) << 16 | (r.below(1 << 20) << 32)));
+        }
+        let pk = ad(&regs);
+        for g in gs.iter_mut() {
+            g.gif_transfer(&pk);
+        }
+        assert!(gs[0].vram == gs[1].vram, "round {round}: vram differs from the reference");
+    }
 }
