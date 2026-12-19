@@ -1537,3 +1537,8 @@ impl Em<'_> {
 fn first(d: u8) -> u32 {
     (0..4).find(|&i| d & (8 >> i) != 0).unwrap_or(0)
 }
+
+/// Coverage tooling (`crate::coverage`): the upper instruction is translated as a no-op.
+pub(crate) fn coverage_upper_nop(op: u32) -> bool {
+    matches!(udecode(op), U::Nop)
+}

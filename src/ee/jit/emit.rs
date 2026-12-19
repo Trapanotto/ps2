@@ -2146,3 +2146,18 @@ impl Em<'_> {
         }
     }
 }
+
+/// Coverage tooling (`crate::coverage`): how the translator handles an instruction.
+pub(crate) fn coverage_kind(i: &Ins) -> &'static str {
+    match kind(i) {
+        Kind::Inline => "inline",
+        Kind::Fpu => "helper:fpu",
+        Kind::Mmi => "helper:mmi",
+        Kind::Call => "helper:generic-call",
+    }
+}
+
+/// Coverage tooling: can a block containing `i` be translated at all?
+pub(crate) fn coverage_translatable(i: &Ins) -> bool {
+    translatable(std::slice::from_ref(i))
+}
