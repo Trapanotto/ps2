@@ -344,6 +344,18 @@ impl Gs {
     /// paths do not corrupt each other (the real GIF arbitrates at packet boundaries).
     pub fn gif_transfer_path(&mut self, path: usize, data: &[u8]) {
         let path = path.clamp(1, 3);
+        if path == 1 {
+            // Every XGKICK starts a new PATH1 transfer at a GIFtag. A previous kick whose data
+            // ran out before an EOP tag (the sender gives up after one pass over VU1 memory)
+            // must not leave PATH1 inside a packet, or the next kick's tag would be read as
+            // data (seen with the BIOS: a kick at boot without EOP made a much later kick
+            // write vertex data to SCANMSK / PABE through A+D, striping the Browser screens).
+            if self.gif_path == 1 {
+                self.gif = GifPath::default();
+            } else {
+                self.gif_saved[1] = GifPath::default();
+            }
+        }
         if let Some(r) = &mut self.rec {
             r.push(REC_GIF);
             r.push(path as u8);
