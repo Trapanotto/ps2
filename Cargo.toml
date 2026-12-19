@@ -8,6 +8,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 
+[features]
+# Stage profiler (src/sprof.rs): exclusive time per emulator stage; wasm32 builds import
+# env.prof_now.
+stageprof = []
+
 [profile.release]
 opt-level = 3
 lto = true

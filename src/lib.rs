@@ -19,6 +19,7 @@ pub mod iop;
 pub mod scheduler;
 pub mod system;
 pub mod sif;
+pub mod sprof;
 pub mod timers;
 pub mod tlbtest;
 pub mod vif;

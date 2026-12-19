@@ -351,6 +351,7 @@ impl System {
             let t = stamp(self.prof.enabled);
             self.phase(PH_EE);
             let mut iop_parked = false;
+            let _p = crate::sprof::enter(crate::sprof::EE_INTERP);
             let cycles = match mode {
                 EeMode::Step => {
                     crate::ee::cop0::watch(&self.ee, &self.bus);
@@ -366,6 +367,7 @@ impl System {
                 }
                 EeMode::Block => self.ee.run(&mut self.bus, next, u64::MAX, u64::MAX),
             };
+            drop(_p);
             lap(t, &mut self.prof.ns_ee);
             self.phase(PH_OTHER);
             self.prof.ee_calls += 1;
@@ -391,6 +393,7 @@ impl System {
             self.prof.events[event_index(ev)] += 1;
             self.bus.iop_epoch = self.bus.iop_epoch.wrapping_add(1);
             self.phase(PH_EV);
+            let _p = crate::sprof::enter(crate::sprof::EVENT);
             self.handle_event(ts, ev);
             self.phase(PH_OTHER);
             lap(t, &mut self.prof.ns_ev);
@@ -411,6 +414,7 @@ impl System {
         if n > 0 {
             let t = stamp(self.prof.enabled);
             self.phase(PH_IOP);
+            let _p = crate::sprof::enter(crate::sprof::IOP);
             let c = self.iop.run(&mut self.bus, n as u32);
             self.phase(PH_OTHER);
             lap(t, &mut self.prof.ns_iop);
@@ -461,7 +465,11 @@ impl System {
             }
         }
         // Compile hot EE code queued during the frame (JIT builds only).
-        self.ee.jit_flush_queue(&mut self.bus);
+        {
+            let _p = crate::sprof::enter(crate::sprof::EE_COMPILE);
+            self.ee.jit_flush_queue(&mut self.bus);
+        }
+        let _p = crate::sprof::enter(crate::sprof::DISPLAY);
         self.phase(PH_DISPLAY);
         let (w, h) = self.bus.gs.render_display(&mut self.fb);
         self.phase(PH_OTHER);

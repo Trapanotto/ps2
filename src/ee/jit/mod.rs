@@ -451,6 +451,11 @@ impl JitState {
         }
     }
 
+    /// Seeds waiting to be compiled (diagnostics).
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
     fn budget_left(&self) -> bool {
         self.frame_budget == 0 || self.frame_bytes < self.frame_budget
     }
@@ -597,7 +602,10 @@ impl Ee {
         self.jit.stats.calls += 1;
         self.jio.reason = 0;
         self.jio.depth = 0;
-        let n = call_region(fidx, self, bus, now, lim, stop, b, flags);
+        let n = {
+            let _p = crate::sprof::enter(crate::sprof::EE_JIT);
+            call_region(fidx, self, bus, now, lim, stop, b, flags)
+        };
         self.jit.stats.hops += self.jio.depth as u64;
         self.jit.stats.cycles += n - now;
         let k = self.jio.kind as usize;

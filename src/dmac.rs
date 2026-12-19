@@ -232,6 +232,7 @@ fn is_spr(addr: u32) -> bool {
 
 /// Called by the bus after every DMAC register write: start any channel that became ready.
 pub fn service(bus: &mut Bus) {
+    let _p = crate::sprof::enter(crate::sprof::DMA);
     for c in 0..NUM_CHANNELS {
         let ch = &bus.dmac.chans[c];
         if ch.chcr & CHCR_STR == 0 {
@@ -471,6 +472,7 @@ pub(crate) fn from_ipu_drain(bus: &mut Bus) {
 
 /// `Event::Dmac(ch)` fired (transfer completion timing).
 pub fn on_event(bus: &mut Bus, ch: u8) {
+    let _p = crate::sprof::enter(crate::sprof::DMA);
     let c = ch as usize;
     if c >= NUM_CHANNELS || !bus.dmac.chans[c].busy {
         return;
